@@ -1,0 +1,4 @@
+[package]
+name = "core-protocol"
+edition.workspace = true
+version.workspace = true

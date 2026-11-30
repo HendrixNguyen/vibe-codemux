@@ -1,0 +1,8 @@
+[package]
+name = "ui-app"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "fleet-ui"
+path = "src/main.rs"

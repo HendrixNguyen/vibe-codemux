@@ -1,0 +1,8 @@
+[package]
+name = "fleet-ctl"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "fleet-ctl"
+path = "src/main.rs"
