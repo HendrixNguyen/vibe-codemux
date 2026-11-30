@@ -1,0 +1,8 @@
+[package]
+name = "daemon"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "fleet-daemon"
+path = "src/main.rs"
