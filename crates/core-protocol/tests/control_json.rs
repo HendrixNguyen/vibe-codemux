@@ -1,0 +1,160 @@
+use std::fmt::Debug;
+
+use core_protocol::{ClientRequest, ControlMessage, PROTOCOL_VERSION, ServerEvent, TriageAction};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+fn assert_message<T>(payload: T, expected_json: Value)
+where
+    T: Debug + PartialEq + Serialize + DeserializeOwned,
+{
+    let message = ControlMessage::new(payload);
+    let json = serde_json::to_string(&message).expect("encode control message");
+    assert_eq!(
+        serde_json::from_str::<Value>(&json).expect("parse wire JSON"),
+        expected_json
+    );
+    assert_eq!(
+        serde_json::from_value::<ControlMessage<T>>(expected_json).expect("decode control message"),
+        message
+    );
+}
+
+#[test]
+fn create_ticket_preserves_parent_and_accepts_a_root_ticket() {
+    let mut wire = json!({
+        "protocol_version": 1,
+        "request": "create_ticket",
+        "title": "Run workspace tests",
+        "harness_id": "codex",
+        "base_branch": "main",
+        "prompt": "Run the tests and report the result."
+    });
+    for parent_id in [None, Some("T-100")] {
+        if let Some(parent) = parent_id {
+            wire["parent_id"] = json!(parent);
+        }
+        assert_message(
+            ClientRequest::CreateTicket {
+                title: "Run workspace tests".into(),
+                harness_id: "codex".into(),
+                base_branch: "main".into(),
+                prompt: "Run the tests and report the result.".into(),
+                parent_id: parent_id.map(str::to_owned),
+            },
+            wire.clone(),
+        );
+    }
+}
+
+#[test]
+fn pty_input_round_trips_non_text_bytes() {
+    assert_message(
+        ClientRequest::PtyInputBytes {
+            ticket_id: "T-104".into(),
+            raw_bytes: vec![0, 3, 27, 255],
+        },
+        json!({
+            "protocol_version": 1,
+            "request": "pty_input_bytes",
+            "ticket_id": "T-104",
+            "raw_bytes": [0, 3, 27, 255]
+        }),
+    );
+}
+
+#[test]
+fn pty_resize_preserves_rows_and_columns() {
+    assert_message(
+        ClientRequest::PtyResize {
+            ticket_id: "T-104".into(),
+            rows: 42,
+            cols: 300,
+        },
+        json!({
+            "protocol_version": 1,
+            "request": "pty_resize",
+            "ticket_id": "T-104",
+            "rows": 42,
+            "cols": 300
+        }),
+    );
+}
+
+#[test]
+fn triage_request_round_trips_every_action() {
+    let actions = [
+        (TriageAction::ApproveTool, json!({"type": "approve_tool"})),
+        (TriageAction::RejectTool, json!({"type": "reject_tool"})),
+        (
+            TriageAction::SendReply("Tiếp tục\r\n".into()),
+            json!({"type": "send_reply", "text": "Tiếp tục\r\n"}),
+        ),
+        (TriageAction::TriggerMerge, json!({"type": "trigger_merge"})),
+        (TriageAction::AbortTicket, json!({"type": "abort_ticket"})),
+    ];
+
+    for (action, wire_action) in actions {
+        assert_message(
+            ClientRequest::TriageAction {
+                ticket_id: "T-104".into(),
+                action,
+            },
+            json!({
+                "protocol_version": 1,
+                "request": "triage_action",
+                "ticket_id": "T-104",
+                "action": wire_action
+            }),
+        );
+    }
+}
+
+#[test]
+fn ticket_updated_keeps_the_spec_event_shape_and_adds_version() {
+    let ticket = json!({
+        "id": "T-104",
+        "parent_id": "T-100",
+        "title": "Implement JWT middleware & unit tests",
+        "harness_id": "codex",
+        "branch_name": "fleet/t-104-jwt-middleware",
+        "lane": {"type": "InReview", "verifier": "cargo test", "attempt": 1},
+        "diff": {"added": 148, "removed": 12, "files_changed": 3},
+        "telemetry": {"cost_usd": 0.084, "cache_hit_ratio": 0.962}
+    });
+    let event = ServerEvent::TicketUpdated {
+        ticket: serde_json::from_value(ticket.clone()).expect("decode AFM-2 ticket payload"),
+    };
+    assert_message(
+        event,
+        json!({"protocol_version": 1, "event": "ticket_updated", "ticket": ticket}),
+    );
+}
+
+#[test]
+fn received_version_is_preserved_for_the_caller() {
+    let wire = json!({
+        "protocol_version": PROTOCOL_VERSION + 1,
+        "request": "pty_resize",
+        "ticket_id": "T-104",
+        "rows": 42,
+        "cols": 120
+    });
+    let message = serde_json::from_value::<ControlMessage<ClientRequest>>(wire.clone()).unwrap();
+    assert_eq!(message.protocol_version, PROTOCOL_VERSION + 1);
+    assert_eq!(serde_json::to_value(message).unwrap(), wire);
+}
+
+#[test]
+fn message_requires_a_version_and_a_known_discriminator() {
+    let missing_version = json!({
+        "request": "pty_resize", "ticket_id": "T-104", "rows": 42, "cols": 120
+    });
+    assert!(serde_json::from_value::<ControlMessage<ClientRequest>>(missing_version).is_err());
+
+    let unknown_request = json!({"protocol_version": 1, "request": "unknown"});
+    assert!(serde_json::from_value::<ControlMessage<ClientRequest>>(unknown_request).is_err());
+
+    let unknown_event = json!({"protocol_version": 1, "event": "unknown"});
+    assert!(serde_json::from_value::<ControlMessage<ServerEvent>>(unknown_event).is_err());
+}
