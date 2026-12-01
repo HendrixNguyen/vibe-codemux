@@ -12,6 +12,16 @@ max_depth = 1
 max_concurrent_workers = 5
 ```
 
+## Manual preview
+
+From the repository root, load a sample project config:
+
+```sh
+cargo run -p core-protocol --example project_config_demo --locked -- crates/core-protocol/examples/fixtures/project-config
+```
+
+Expect the configured branch `release/stable`, command, and junction paths, with default limits of `1` and `5`. To try your own TOML, pass the repository root containing `.fleet/config.toml`, not the path to the file. The demo only reads the file and prints the settings.
+
 ## TDD evidence
 
 Command: `cargo test -p core-protocol --lib --locked project_config_tests`.
