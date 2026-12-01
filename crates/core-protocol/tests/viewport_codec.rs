@@ -8,8 +8,8 @@ use tokio_util::codec::{Decoder, Encoder, FramedRead, FramedWrite};
 
 // 31 payload bytes: cursor, row count, run count, then RGB/flags/text per run.
 const GOLDEN: &[u8] = &[
-    0, 0, 0, 31, 0, 7, 0, 2, 0, 1, 0, 2, 1, 2, 3, 4, 5, 6, 1, 0, 1, b'A', 7, 8, 9,
-    10, 11, 12, 2, 0, 4, 0xf0, 0x9f, 0x99, 0x82,
+    0, 0, 0, 31, 0, 7, 0, 2, 0, 1, 0, 2, 1, 2, 3, 4, 5, 6, 1, 0, 1, b'A', 7, 8, 9, 10, 11, 12, 2,
+    0, 4, 0xf0, 0x9f, 0x99, 0x82,
 ];
 
 fn snapshot() -> Vt100Snapshot {
@@ -17,8 +17,20 @@ fn snapshot() -> Vt100Snapshot {
         cursor_x: 7,
         cursor_y: 2,
         rows: vec![vec![
-            StyledRun { foreground: [1, 2, 3], background: [4, 5, 6], bold: true, italic: false, text: "A".into() },
-            StyledRun { foreground: [7, 8, 9], background: [10, 11, 12], bold: false, italic: true, text: "🙂".into() },
+            StyledRun {
+                foreground: [1, 2, 3],
+                background: [4, 5, 6],
+                bold: true,
+                italic: false,
+                text: "A".into(),
+            },
+            StyledRun {
+                foreground: [7, 8, 9],
+                background: [10, 11, 12],
+                bold: false,
+                italic: true,
+                text: "🙂".into(),
+            },
         ]],
     }
 }
@@ -26,14 +38,19 @@ fn snapshot() -> Vt100Snapshot {
 #[test]
 fn encodes_golden_snapshot() {
     let mut buf = BytesMut::new();
-    ViewportCodec::default().encode(snapshot(), &mut buf).unwrap();
+    ViewportCodec::default()
+        .encode(snapshot(), &mut buf)
+        .unwrap();
     assert_eq!(&buf[..], GOLDEN);
 }
 
 #[test]
 fn decodes_golden_snapshot() {
     let mut buf = BytesMut::from(GOLDEN);
-    assert_eq!(ViewportCodec::default().decode(&mut buf).unwrap(), Some(snapshot()));
+    assert_eq!(
+        ViewportCodec::default().decode(&mut buf).unwrap(),
+        Some(snapshot())
+    );
     assert!(buf.is_empty());
 }
 
@@ -50,7 +67,9 @@ fn handles_every_split_of_golden_frame() {
 }
 
 fn invalid(bytes: &[u8]) {
-    let error = ViewportCodec::default().decode(&mut BytesMut::from(bytes)).unwrap_err();
+    let error = ViewportCodec::default()
+        .decode(&mut BytesMut::from(bytes))
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
 }
 
@@ -74,7 +93,10 @@ async fn distinguishes_clean_eof_from_truncation() {
     for complete in [false, true] {
         let (mut writer, reader) = duplex(256);
         let mut frames = FramedRead::new(reader, ViewportCodec::default());
-        writer.write_all(&[GOLDEN, GOLDEN, &GOLDEN[..7]].concat()).await.unwrap();
+        writer
+            .write_all(&[GOLDEN, GOLDEN, &GOLDEN[..7]].concat())
+            .await
+            .unwrap();
         for _ in 0..2 {
             assert_eq!(frames.next().await.unwrap().unwrap(), snapshot());
         }
@@ -85,7 +107,10 @@ async fn distinguishes_clean_eof_from_truncation() {
         if complete {
             assert_eq!(frames.next().await.unwrap().unwrap(), snapshot());
         } else {
-            assert_eq!(frames.next().await.unwrap().unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            assert_eq!(
+                frames.next().await.unwrap().unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
         }
         assert!(frames.next().await.is_none());
     }
@@ -97,17 +122,39 @@ async fn async_writer_emits_golden_frame() {
     use tokio::io::AsyncReadExt;
     let (writer, mut reader) = duplex(128);
     let mut frames = FramedWrite::new(writer, ViewportCodec::default());
-    futures_util::SinkExt::send(&mut frames, snapshot()).await.unwrap();
+    futures_util::SinkExt::send(&mut frames, snapshot())
+        .await
+        .unwrap();
     let mut bytes = [0; GOLDEN.len()];
     reader.read_exact(&mut bytes).await.unwrap();
     assert_eq!(bytes, GOLDEN);
 }
 
 fn snapshots() -> impl Strategy<Value = Vt100Snapshot> {
-    let run = (any::<[u8; 3]>(), any::<[u8; 3]>(), any::<bool>(), any::<bool>(), ".{0,16}")
-        .prop_map(|(foreground, background, bold, italic, text)| StyledRun { foreground, background, bold, italic, text });
-    (any::<u16>(), any::<u16>(), prop::collection::vec(prop::collection::vec(run, 0..4), 0..4))
-        .prop_map(|(cursor_x, cursor_y, rows)| Vt100Snapshot { cursor_x, cursor_y, rows })
+    let run = (
+        any::<[u8; 3]>(),
+        any::<[u8; 3]>(),
+        any::<bool>(),
+        any::<bool>(),
+        ".{0,16}",
+    )
+        .prop_map(|(foreground, background, bold, italic, text)| StyledRun {
+            foreground,
+            background,
+            bold,
+            italic,
+            text,
+        });
+    (
+        any::<u16>(),
+        any::<u16>(),
+        prop::collection::vec(prop::collection::vec(run, 0..4), 0..4),
+    )
+        .prop_map(|(cursor_x, cursor_y, rows)| Vt100Snapshot {
+            cursor_x,
+            cursor_y,
+            rows,
+        })
 }
 
 proptest! {

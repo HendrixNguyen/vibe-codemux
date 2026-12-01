@@ -195,7 +195,8 @@ fn read_array<const N: usize>(payload: &mut &[u8]) -> Result<[u8; N], Error> {
 }
 
 fn wire_count(len: usize) -> Result<u16, Error> {
-    u16::try_from(len).map_err(|_| Error::new(ErrorKind::InvalidInput, "viewport field exceeds u16"))
+    u16::try_from(len)
+        .map_err(|_| Error::new(ErrorKind::InvalidInput, "viewport field exceeds u16"))
 }
 
 fn add_size(size: u32, extra: u32, limit: u32) -> Result<u32, Error> {
@@ -253,6 +254,9 @@ mod tests {
         assert_eq!(&oversized[..4], &[0, 0, 0, 19]);
         let error = codec.decode(&mut oversized).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), "viewport payload exceeds frame size limit");
+        assert_eq!(
+            error.to_string(),
+            "viewport payload exceeds frame size limit"
+        );
     }
 }
