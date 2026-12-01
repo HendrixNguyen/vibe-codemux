@@ -18,6 +18,16 @@ cost_tier = "medium"
 log_parser = "codex-log" # optional
 ```
 
+## Manual preview
+
+From the repository root, load both sample files without touching your home or repository configuration:
+
+```sh
+cargo run -p daemon --example harness_config_demo --locked -- crates/daemon/examples/fixtures/harness-config/home crates/daemon/examples/fixtures/harness-config/repo
+```
+
+Expect `codex` to use `codex-project`, `local-agent` to survive from the global file, and the other built-ins to remain. To try your own TOML, pass the home directory and repository root containing the files, not the paths to the files themselves. The demo only reads files and prints profiles.
+
 ## TDD evidence
 
 `cargo test -p daemon --test harness_config --locked` failed at **RED `c909523`** with `E0432` because the daemon loader API did not exist. At **GREEN `a852344`**, it passed all seven [integration tests](../../crates/daemon/tests/harness_config.rs).

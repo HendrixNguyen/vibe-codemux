@@ -1,0 +1,6 @@
+[harnesses.codex]
+binary = "codex-project"
+interactive_args = []
+headless_args = ["exec", "{prompt}"]
+strengths = ["project-testing"]
+cost_tier = "medium"
