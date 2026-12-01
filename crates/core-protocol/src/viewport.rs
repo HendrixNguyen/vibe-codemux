@@ -1,0 +1,220 @@
+use bytes::{Buf, BufMut, BytesMut};
+use std::io::{Error, ErrorKind};
+use tokio_util::codec::{Decoder, Encoder};
+
+const PREFIX_LEN: usize = 4;
+const SNAPSHOT_HEADER_LEN: usize = 6;
+const RUN_HEADER_LEN: usize = 9;
+const BOLD: u8 = 1;
+const ITALIC: u8 = 2;
+
+/// One contiguous run of UTF-8 terminal text with a shared style.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledRun {
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+    pub bold: bool,
+    pub italic: bool,
+    pub text: String,
+}
+
+/// A viewport in row order, with a zero-based cursor (column, row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vt100Snapshot {
+    pub cursor_x: u16,
+    pub cursor_y: u16,
+    pub rows: Vec<Vec<StyledRun>>,
+}
+
+/// Length-prefixed binary viewport frames for Tokio's framed readers and writers.
+///
+/// All integers are big-endian. A `u32` payload length (excluding the prefix)
+/// precedes `u16` cursor x, cursor y, and row count. Each row starts with a
+/// `u16` run count. Each run contains foreground RGB, background RGB, one
+/// flags byte (bit 0 bold, bit 1 italic), a `u16` UTF-8 byte count, and text.
+/// Unknown flag bits and trailing payload bytes are invalid. A malformed frame
+/// is a stream error; callers should not try to resynchronize after one.
+#[derive(Debug, Clone)]
+pub struct ViewportCodec {
+    max_payload_len: u32,
+}
+
+impl Default for ViewportCodec {
+    fn default() -> Self {
+        Self::new(1024 * 1024)
+    }
+}
+
+impl ViewportCodec {
+    /// Set the inclusive payload limit (prefix excluded) for reads and writes.
+    pub fn new(max_payload_len: u32) -> Self {
+        Self { max_payload_len }
+    }
+
+    fn encoded_size(&self, snapshot: &Vt100Snapshot) -> Result<u32, Error> {
+        let limit = self.max_payload_len;
+        let mut size = SNAPSHOT_HEADER_LEN as u32;
+        if size > limit {
+            return Err(too_large(ErrorKind::InvalidInput));
+        }
+        wire_count(snapshot.rows.len())?;
+        for row in &snapshot.rows {
+            wire_count(row.len())?;
+            size = add_size(size, 2, limit)?;
+            for run in row {
+                let text_len = u32::from(wire_count(run.text.len())?);
+                size = add_size(size, RUN_HEADER_LEN as u32 + text_len, limit)?;
+            }
+        }
+        Ok(size)
+    }
+}
+
+impl Encoder<Vt100Snapshot> for ViewportCodec {
+    type Error = Error;
+
+    fn encode(&mut self, snapshot: Vt100Snapshot, dst: &mut BytesMut) -> Result<(), Error> {
+        let size = self.encoded_size(&snapshot)?;
+        let frame_len = frame_len(size, ErrorKind::InvalidInput)?;
+        dst.reserve(frame_len);
+        dst.put_u32(size);
+        dst.put_u16(snapshot.cursor_x);
+        dst.put_u16(snapshot.cursor_y);
+        // encoded_size checked every count before the destination was changed.
+        dst.put_u16(snapshot.rows.len() as u16);
+        for row in snapshot.rows {
+            dst.put_u16(row.len() as u16);
+            for run in row {
+                dst.extend_from_slice(&run.foreground);
+                dst.extend_from_slice(&run.background);
+                let flags = u8::from(run.bold) | (u8::from(run.italic) << 1);
+                dst.put_u8(flags);
+                dst.put_u16(run.text.len() as u16);
+                dst.extend_from_slice(run.text.as_bytes());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Decoder for ViewportCodec {
+    type Item = Vt100Snapshot;
+    type Error = Error;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Error> {
+        let Some(prefix) = src.first_chunk::<PREFIX_LEN>() else {
+            return Ok(None);
+        };
+        let size = u32::from_be_bytes(*prefix);
+        if size > self.max_payload_len {
+            return Err(too_large(ErrorKind::InvalidData));
+        }
+        if size < SNAPSHOT_HEADER_LEN as u32 {
+            return Err(invalid("viewport payload is shorter than its header"));
+        }
+        let end = frame_len(size, ErrorKind::InvalidData)?;
+        // Do not reserve based on the advertised length. Wait for actual bytes.
+        let Some(payload) = src.get(PREFIX_LEN..end) else {
+            return Ok(None);
+        };
+        let snapshot = decode_payload(payload)?;
+        src.advance(end);
+        Ok(Some(snapshot))
+    }
+
+    fn decode_eof(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Error> {
+        match self.decode(src)? {
+            None if !src.is_empty() => Err(Error::new(
+                ErrorKind::UnexpectedEof,
+                "truncated viewport frame",
+            )),
+            result => Ok(result),
+        }
+    }
+}
+
+fn decode_payload(mut payload: &[u8]) -> Result<Vt100Snapshot, Error> {
+    let cursor_x = read_u16(&mut payload)?;
+    let cursor_y = read_u16(&mut payload)?;
+    let row_count = usize::from(read_u16(&mut payload)?);
+    if row_count > payload.len() / 2 {
+        return Err(invalid("viewport row count exceeds remaining payload"));
+    }
+    let mut rows = Vec::with_capacity(row_count);
+    for _ in 0..row_count {
+        let run_count = usize::from(read_u16(&mut payload)?);
+        if run_count > payload.len() / RUN_HEADER_LEN {
+            return Err(invalid("viewport run count exceeds remaining payload"));
+        }
+        let mut row = Vec::with_capacity(run_count);
+        for _ in 0..run_count {
+            let foreground = read_array(&mut payload)?;
+            let background = read_array(&mut payload)?;
+            let [flags] = read_array(&mut payload)?;
+            if flags & !(BOLD | ITALIC) != 0 {
+                return Err(invalid("unknown viewport run flags"));
+            }
+            let len = usize::from(read_u16(&mut payload)?);
+            let (text, rest) = payload
+                .split_at_checked(len)
+                .ok_or_else(|| invalid("viewport text length exceeds remaining payload"))?;
+            let text = std::str::from_utf8(text)
+                .map_err(|_| invalid("viewport text is not UTF-8"))?
+                .to_owned();
+            payload = rest;
+            row.push(StyledRun {
+                foreground,
+                background,
+                bold: flags & BOLD != 0,
+                italic: flags & ITALIC != 0,
+                text,
+            });
+        }
+        rows.push(row);
+    }
+    if !payload.is_empty() {
+        return Err(invalid("trailing bytes in viewport payload"));
+    }
+    Ok(Vt100Snapshot {
+        cursor_x,
+        cursor_y,
+        rows,
+    })
+}
+
+fn read_u16(payload: &mut &[u8]) -> Result<u16, Error> {
+    read_array(payload).map(u16::from_be_bytes)
+}
+
+fn read_array<const N: usize>(payload: &mut &[u8]) -> Result<[u8; N], Error> {
+    let (bytes, rest) = payload
+        .split_first_chunk::<N>()
+        .ok_or_else(|| invalid("truncated viewport field"))?;
+    *payload = rest;
+    Ok(*bytes)
+}
+
+fn wire_count(len: usize) -> Result<u16, Error> {
+    u16::try_from(len).map_err(|_| Error::new(ErrorKind::InvalidInput, "viewport field exceeds u16"))
+}
+
+fn add_size(size: u32, extra: u32, limit: u32) -> Result<u32, Error> {
+    size.checked_add(extra)
+        .filter(|&next| next <= limit)
+        .ok_or_else(|| too_large(ErrorKind::InvalidInput))
+}
+
+fn frame_len(size: u32, kind: ErrorKind) -> Result<usize, Error> {
+    usize::try_from(size)
+        .ok()
+        .and_then(|size| size.checked_add(PREFIX_LEN))
+        .ok_or_else(|| too_large(kind))
+}
+
+fn too_large(kind: ErrorKind) -> Error {
+    Error::new(kind, "viewport payload exceeds frame size limit")
+}
+
+fn invalid(message: &'static str) -> Error {
+    Error::new(ErrorKind::InvalidData, message)
+}
