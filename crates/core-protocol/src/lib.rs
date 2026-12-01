@@ -1,6 +1,8 @@
 //! Shared ticket types, control messages, and terminal frame formats.
 
 mod control;
+#[cfg(test)]
+mod project_config_tests;
 mod ticket;
 mod viewport;
 
