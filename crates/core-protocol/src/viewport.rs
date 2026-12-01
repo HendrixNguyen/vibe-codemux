@@ -218,3 +218,41 @@ fn too_large(kind: ErrorKind) -> Error {
 fn invalid(message: &'static str) -> Error {
     Error::new(ErrorKind::InvalidData, message)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_payload_at_limit_and_rejects_one_byte_over() {
+        let snapshot = |text: &str| Vt100Snapshot {
+            cursor_x: 0,
+            cursor_y: 0,
+            rows: vec![vec![StyledRun {
+                foreground: [255, 255, 255],
+                background: [0, 0, 0],
+                bold: false,
+                italic: false,
+                text: text.into(),
+            }]],
+        };
+        let mut codec = ViewportCodec::new(18); // 6 header + 2 row + 9 run + 1 text
+        let mut exact = BytesMut::new();
+        codec.encode(snapshot("A"), &mut exact).unwrap();
+        assert_eq!(&exact[..4], &[0, 0, 0, 18]);
+        assert_eq!(codec.decode(&mut exact).unwrap(), Some(snapshot("A")));
+
+        let error = codec.encode(snapshot("AB"), &mut exact).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(exact.is_empty());
+
+        let mut oversized = BytesMut::new();
+        ViewportCodec::default()
+            .encode(snapshot("AB"), &mut oversized)
+            .unwrap();
+        assert_eq!(&oversized[..4], &[0, 0, 0, 19]);
+        let error = codec.decode(&mut oversized).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "viewport payload exceeds frame size limit");
+    }
+}
