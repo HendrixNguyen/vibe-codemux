@@ -1,10 +1,14 @@
-//! Shared ticket types, control messages, and terminal frame formats.
+//! Shared ticket types, control messages, terminal frames, and project configuration.
 
 mod control;
+mod project_config;
+#[cfg(test)]
+mod project_config_tests;
 mod ticket;
 mod viewport;
 
 pub use control::{ClientRequest, ControlMessage, PROTOCOL_VERSION, ServerEvent, TriageAction};
+pub use project_config::{ProjectConfig, ProjectConfigError};
 pub use ticket::{
     CostTier, DiffFile, HarnessProfile, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
 };

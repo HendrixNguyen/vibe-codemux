@@ -1,0 +1,4 @@
+base_branch = "release/stable"
+verify_cmd = "cargo test --quiet"
+junction_paths = ["node_modules", ".venv"]
+# Both worker limits are omitted to demonstrate the defaults.
