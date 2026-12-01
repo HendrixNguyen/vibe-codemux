@@ -1,0 +1,13 @@
+[harnesses.codex]
+binary = "codex-global"
+interactive_args = []
+headless_args = ["exec", "{prompt}"]
+strengths = ["implementation"]
+cost_tier = "medium"
+
+[harnesses.local-agent]
+binary = "local-agent"
+interactive_args = []
+headless_args = ["{prompt}"]
+strengths = ["local-testing"]
+cost_tier = "low"

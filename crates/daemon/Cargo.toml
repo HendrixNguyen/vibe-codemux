@@ -6,3 +6,11 @@ version.workspace = true
 [[bin]]
 name = "fleet-daemon"
 path = "src/main.rs"
+
+[dependencies]
+core-protocol = { path = "../core-protocol" }
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+
+[dev-dependencies]
+tempfile = "3"
