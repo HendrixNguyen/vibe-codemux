@@ -19,7 +19,7 @@ pub enum HarnessConfigError {
         path: PathBuf,
         /// One-based line number in the original file.
         line: usize,
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
 }
 
@@ -38,7 +38,7 @@ impl Error for HarnessConfigError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Read { source, .. } => Some(source),
-            Self::Toml { source, .. } => Some(source),
+            Self::Toml { source, .. } => Some(source.as_ref()),
         }
     }
 }
@@ -75,7 +75,11 @@ pub fn load_harnesses(
                 .iter()
                 .filter(|&&b| b == b'\n')
                 .count();
-            HarnessConfigError::Toml { path, line, source }
+            HarnessConfigError::Toml {
+                path,
+                line,
+                source: Box::new(source),
+            }
         })?;
         profiles.extend(config.harnesses);
     }
