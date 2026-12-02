@@ -3,6 +3,12 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { chromium } = require('playwright');
 
+async function checkAxe(page, label) {
+  if (!(await page.evaluate(() => Boolean(window.axe)))) await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') });
+  const { violations } = await page.evaluate(() => window.axe.run());
+  assert.deepEqual(violations.map(({ id, nodes }) => [id, nodes.map((node) => node.target)]), [], label);
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
@@ -272,12 +278,10 @@ const { chromium } = require('playwright');
     assert.equal(await usage.isVisible(), false);
     assert.deepEqual(errors, []);
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') });
     for (const state of ['board and drawer', 'new ticket dialog', 'new workspace dialog']) {
       if (state === 'new ticket dialog') await page.getByRole('button', { name: /New Ticket/ }).click();
       if (state === 'new workspace dialog') await board.getByRole('button', { name: '+ Workspace' }).click();
-      const { violations } = await page.evaluate(() => window.axe.run());
-      assert.deepEqual(violations.map(({ id, nodes }) => [id, nodes.map((node) => node.target)]), [], state);
+      await checkAxe(page, state);
       if (state !== 'board and drawer') await page.getByRole('button', { name: 'Cancel' }).click();
     }
     assert.deepEqual(errors, []);
@@ -289,6 +293,58 @@ const { chromium } = require('playwright');
     assert.equal(await workspace.inputValue(), 'sports-feed');
     assert.equal(await workspace.locator('option').count(), 2);
     assert.equal(await needsYou.locator('[data-ticket="T-104"]').count(), 1);
+
+    const tablet = await browser.newPage({ viewport: { width: 768, height: 900 } });
+    await tablet.goto(pathToFileURL(path.join(__dirname, 'index.html')).href);
+    const approve = tablet.getByRole('complementary', { name: 'Inspection drawer' }).getByRole('button', { name: /Approve/ });
+    assert.equal(await approve.evaluate((node) => getComputedStyle(node).backgroundColor), 'rgb(244, 244, 245)');
+    assert.match(await tablet.locator('#drawer-command').innerText(), /Permission required: cargo test --workspace/);
+    const keysButton = tablet.getByRole('button', { name: 'Keys and shortcuts' });
+    await keysButton.focus();
+    await tablet.keyboard.press('Enter');
+    const shortcuts = tablet.getByRole('dialog', { name: 'Keyboard shortcuts' });
+    assert.match(await shortcuts.innerText(), /Ctrl\+Space/);
+    await checkAxe(tablet, 'keyboard shortcuts dialog at 768px');
+    await tablet.keyboard.press('Escape');
+    assert.equal(await shortcuts.isVisible(), false);
+    assert.equal(await keysButton.evaluate((node) => node === document.activeElement && node.matches(':focus-visible')), true);
+    await tablet.close();
+
+    const mobile = await browser.newPage({ viewport: { width: 375, height: 812 }, isMobile: true, hasTouch: true });
+    await mobile.goto(pathToFileURL(path.join(__dirname, 'index.html')).href);
+    const mobileQueue = mobile.getByRole('region', { name: 'Ticket table' });
+    const mobileDrawer = mobile.getByRole('complementary', { name: 'Inspection drawer' });
+    assert.equal(await mobileQueue.isVisible(), true);
+    assert.equal(await mobileDrawer.isVisible(), false);
+    const mobileTicket = mobileQueue.getByRole('button', { name: /^T-104/ });
+    await mobileTicket.tap();
+    assert.equal(await mobileDrawer.isVisible(), true);
+    assert.equal(await mobileQueue.isVisible(), false);
+    assert.match(await mobileDrawer.innerText(), /Needs you/i);
+    assert.match(await mobileDrawer.locator('#drawer-ticket').innerText(), /Windows process tree kill/);
+    assert.equal(await mobileDrawer.locator('#drawer-ticket').evaluate((node) => getComputedStyle(node).whiteSpace), 'normal');
+    const command = mobile.locator('#drawer-command');
+    assert.match(await command.innerText(), /cargo test --workspace/);
+    assert.ok((await command.boundingBox()).y < 770);
+    const mobileApprove = await mobileDrawer.getByRole('button', { name: /Approve/ }).boundingBox();
+    assert.ok(mobileApprove.y + mobileApprove.height <= 812 - 28);
+    await checkAxe(mobile, 'mobile inspection drawer');
+    await mobileDrawer.getByRole('button', { name: 'Terminal', exact: true }).tap();
+    assert.match(await mobile.getByRole('region', { name: 'Terminal output' }).innerText(), /Allow running/);
+    await mobileDrawer.getByRole('button', { name: 'Git Diff', exact: true }).tap();
+    assert.match(await mobile.getByRole('region', { name: 'Git diff' }).innerText(), /kill_process_tree/);
+    await mobileDrawer.getByRole('button', { name: 'Back to tickets' }).tap();
+    assert.equal(await mobileQueue.isVisible(), true);
+    assert.equal(await mobileDrawer.isVisible(), false);
+    assert.equal(await mobileTicket.evaluate((node) => node === document.activeElement), true);
+    const lowerTicket = mobileQueue.getByRole('button', { name: /^T-102/ });
+    await mobileQueue.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+    const scrollTop = await mobileQueue.evaluate((node) => node.scrollTop);
+    assert.ok(scrollTop > 0);
+    await lowerTicket.tap();
+    await mobileDrawer.getByRole('button', { name: 'Back to tickets' }).tap();
+    assert.equal(await mobileQueue.evaluate((node) => node.scrollTop), scrollTop);
+    await mobile.close();
     console.log('AFM-7 browser smoke passed');
   } finally {
     await browser.close();
