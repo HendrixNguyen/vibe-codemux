@@ -242,19 +242,57 @@ async fn unix_cleanup_preserves_existing_files_and_a_replacement_socket() {
 
     let endpoint = Endpoint::private();
     let path = Path::new(&endpoint.name);
+    let lock_path = path.with_extension("sock.lock");
+    let unrelated = path.with_extension("unrelated");
+    fs::write(&unrelated, "unchanged").unwrap();
+    std::os::unix::fs::symlink(&unrelated, &lock_path).unwrap();
+    assert!(IpcServer::bind(path).is_err());
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "unchanged");
+    fs::remove_file(lock_path).unwrap();
+
     fs::write(path, "existing file").unwrap();
     assert!(IpcServer::bind(path).is_err());
     assert_eq!(fs::read_to_string(path).unwrap(), "existing file");
     fs::remove_file(path).unwrap();
 
-    drop(UnixListener::bind(path).unwrap());
+    std::os::unix::fs::symlink(endpoint._directory.path(), path).unwrap();
+    assert!(IpcServer::bind(path).is_err());
+    assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
+    fs::remove_file(path).unwrap();
+
+    let live = UnixListener::bind(path).unwrap();
+    assert!(IpcServer::bind(path).is_err());
+    assert!(path.exists());
+    drop(live);
+
+    // A stale socket that was not created by fleet is not ours to reclaim.
     assert!(IpcServer::bind(path).is_err());
     assert!(path.exists());
     fs::remove_file(path).unwrap();
+
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "unix_crash_fixture"])
+        .env("AFM9_CRASH_FIXTURE_ENDPOINT", path)
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+    assert!(path.exists(), "forced exit left the socket behind");
 
     let server = IpcServer::bind(path).unwrap();
     fs::remove_file(path).unwrap();
     let _replacement = UnixListener::bind(path).unwrap();
     server.run(async {}).await.unwrap();
     assert!(path.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "subprocess fixture"]
+async fn unix_crash_fixture() {
+    let Some(path) = std::env::var_os("AFM9_CRASH_FIXTURE_ENDPOINT") else {
+        return;
+    };
+    let _server = IpcServer::bind(path).unwrap();
+    // Exit without running destructors, like a daemon crash after binding.
+    std::process::exit(0);
 }

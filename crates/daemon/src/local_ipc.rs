@@ -47,7 +47,8 @@ impl IpcServer {
     /// Binds `endpoint` in a Tokio runtime with I/O and time enabled.
     /// Use [`DEFAULT_ENDPOINT`] for the production name. On Unix, use a path in
     /// a trusted directory such as a private directory or a root-owned sticky `/tmp`.
-    /// An occupied endpoint is an error, including a Unix socket left by a crash.
+    /// An occupied endpoint is an error unless Unix recovery can prove it is
+    /// a socket left by a previous instance of this service with no listener.
     pub fn bind(endpoint: impl AsRef<OsStr>) -> io::Result<Self> {
         let listener = transport::Listener::bind(endpoint.as_ref())?;
         let (frames, _) = broadcast::channel(EVENT_BACKLOG);
