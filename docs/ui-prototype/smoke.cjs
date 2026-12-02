@@ -120,6 +120,29 @@ const { chromium } = require('playwright');
     await palette.getByRole('searchbox').fill('T-102');
     await palette.getByRole('button', { name: /T-102/ }).click();
     assert.match(await drawer.innerText(), /T-102/);
+
+    const workspace = board.getByRole('combobox', { name: 'Workspace' });
+    assert.equal(await workspace.inputValue(), 'sports-feed');
+    await workspace.selectOption('control-plane');
+    assert.match(await page.locator('header').first().innerText(), /control-plane/);
+    assert.match(await page.locator('header').first().innerText(), /develop/);
+    assert.equal(await board.getByRole('button', { name: /^T-104/ }).count(), 0);
+    assert.match(await drawer.innerText(), /T-201/);
+    assert.match(await terminal.innerText(), /deploy history/);
+    assert.match(await usage.innerText(), /T-202/);
+    assert.doesNotMatch(await usage.innerText(), /T-104/);
+    await page.keyboard.press('Control+k');
+    await palette.getByRole('searchbox').fill('T-104');
+    assert.match(await palette.innerText(), /No matching tickets/);
+    await page.keyboard.press('Escape');
+    await usage.getByRole('button', { name: /T-202/ }).click();
+    await workspace.selectOption('sports-feed');
+    assert.match(await drawer.innerText(), /T-102/);
+    assert.equal(await board.locator('[data-lane="in-review"] [data-ticket="T-104"]').count(), 1);
+    await workspace.selectOption('control-plane');
+    assert.match(await drawer.innerText(), /T-202/);
+    await workspace.selectOption('sports-feed');
+
     for (const width of [1440, 768, 375]) {
       await page.setViewportSize({ width, height: 900 });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
