@@ -7,6 +7,9 @@ version.workspace = true
 name = "fleet-daemon"
 path = "src/main.rs"
 
+[features]
+ipc-demo = []
+
 [dependencies]
 core-protocol = { path = "../core-protocol" }
 interprocess = { version = "2.4.11", features = ["tokio"] }

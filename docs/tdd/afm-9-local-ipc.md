@@ -1,6 +1,8 @@
 # AFM-9 local IPC
 
-The [daemon library](../../crates/daemon/src/local_ipc.rs) exposes `IpcServer` and `EventPublisher`. After AFM-8 merges, AFM-9 will bind `IpcServer::bind(DEFAULT_ENDPOINT)` inside a Tokio runtime with I/O and time enabled, retain the handle from `server.publisher()`, and call `server.run(shutdown)` with a future that resolves when the daemon should stop. The standalone fixture does not run `fleet-daemon`. Publish a `core_protocol::ServerEvent` through the handle. `publish` returns the number of subscribed clients at publication time. The listener stops accepting on shutdown, closes and joins the client tasks, and releases the endpoint. Pending writes can be discarded.
+`fleet-daemon` binds its IPC listener before reporting `event=ready`. An occupied endpoint fails startup without leaving the instance lock held. The daemon keeps the lock until shutdown has closed the clients and released the endpoint. Use `--ipc-endpoint NAME` to isolate an instance during testing; `--stop` uses the daemon's state directory.
+
+The [daemon library](../../crates/daemon/src/local_ipc.rs) exposes `IpcServer` and `EventPublisher`. `publish` sends a `core_protocol::ServerEvent` and returns the number of subscribed clients at publication time. Pending writes can be discarded during shutdown. This ticket adds outbound transport, not a ticket engine or inbound RPC. Normal builds do not emit synthetic ticket events.
 
 | Platform | Production endpoint | Access and cleanup |
 | --- | --- | --- |
@@ -23,8 +25,16 @@ The [fixture](../../crates/daemon/tests/local_ipc.rs) opens private test endpoin
 cargo test -p daemon --locked --lib local_ipc
 ```
 
+## Run the real daemon demo
+
+```sh
+cargo test -p daemon --locked --features ipc-demo --test local_ipc detached_daemon_publishes_to_three_clients_and_stops_cleanly -- --nocapture
+```
+
+This starts the actual detached `fleet-daemon` binary with an explicit private endpoint and a bounded fixture event source. Three native clients receive a versioned event; one disconnects and the other two receive another event. `--stop` closes both clients, releases the endpoint and releases the daemon instance lock. The demo feature is opt-in, does not invoke an agent or shell, and is absent from normal builds.
+
 ## Verification
 
-The integration fixture reached RED before implementation with `E0432` for the missing `daemon::local_ipc` module. The in-memory suite reached RED with `E0425` for the missing stream handler. All three in-memory tests passed after extracting the handler used by the listener.
+The startup integration test reached RED because `fleet-daemon` did not accept `--ipc-endpoint`. It now checks a bind failure precedes readiness and leaves no occupied instance lock. The integration fixture reached RED before implementation with `E0432` for the missing `daemon::local_ipc` module. The in-memory suite reached RED with `E0425` for the missing stream handler. All three in-memory tests passed after extracting the handler used by the listener.
 
-On Linux with cached stable Rust, workspace formatting, Clippy, locked build, metadata, and all 39 workspace tests passed, including the three native IPC tests. These exercise the real socket listener; the earlier sandboxed run could not create Unix sockets. Current commit and cross-platform results are tracked on the draft PR.
+On Linux with cached stable Rust, workspace formatting, Clippy, locked build, metadata and tests passed, including native IPC tests and the detached-daemon demo. The earlier sandboxed run could not create Unix sockets. The PR tracks current commit-specific Ubuntu and Windows results.

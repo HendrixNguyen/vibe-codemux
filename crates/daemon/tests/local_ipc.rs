@@ -50,6 +50,44 @@ impl Endpoint {
     }
 }
 
+fn daemon_command(endpoint: &Endpoint, state: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fleet-daemon"));
+    command
+        .arg("--state-dir")
+        .arg(state)
+        .arg("--ipc-endpoint")
+        .arg(&endpoint.name);
+    command
+}
+
+#[tokio::test]
+async fn occupied_endpoint_prevents_readiness_and_releases_instance_lock() {
+    let endpoint = Endpoint::private();
+    let state = endpoint._directory.path().join("daemon-state");
+    let existing = IpcServer::bind(&endpoint.name).unwrap();
+    let failed = daemon_command(&endpoint, &state)
+        .args(["--run-for", "0"])
+        .output()
+        .unwrap();
+    assert!(
+        !failed.status.success() && failed.stdout.is_empty(),
+        "{failed:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("cannot bind IPC endpoint"),
+        "{failed:?}"
+    );
+    assert!(daemon::Lifecycle::try_acquire(&state).unwrap().is_some());
+
+    drop(existing);
+    let restart = daemon_command(&endpoint, &state)
+        .args(["--foreground", "--run-for", "0"])
+        .output()
+        .unwrap();
+    assert!(restart.status.success(), "{restart:?}");
+    assert!(String::from_utf8_lossy(&restart.stdout).contains("event=ready pid="));
+}
+
 fn event(title: &str) -> ServerEvent {
     ServerEvent::TicketUpdated {
         ticket: TaskTicket {
@@ -231,6 +269,69 @@ async fn oversized_event_is_rejected_and_slow_reader_is_disconnected() {
     assert_eq!(publisher.publish(tail.clone()).unwrap(), 1);
     receive(&mut fast, &tail).await;
     stop_server(stop, task).await;
+}
+
+#[cfg(feature = "ipc-demo")]
+#[tokio::test]
+async fn detached_daemon_publishes_to_three_clients_and_stops_cleanly() {
+    struct Running<'a>(&'a Endpoint, std::path::PathBuf);
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, &self.1).arg("--stop").output();
+        }
+    }
+
+    let endpoint = Endpoint::private();
+    let daemon = Running(&endpoint, endpoint._directory.path().join("daemon-state"));
+    let launch = daemon_command(&endpoint, &daemon.1)
+        .args(["--ipc-demo", "--run-for", "20"])
+        .output()
+        .unwrap();
+    assert!(launch.status.success(), "{launch:?}");
+    assert!(String::from_utf8_lossy(&launch.stdout).contains("event=ready pid="));
+
+    let (mut first, mut second, mut third) = tokio::join!(
+        connect(&endpoint.name),
+        connect(&endpoint.name),
+        connect(&endpoint.name)
+    );
+    let ready = event("IPC demo: three clients connected");
+    tokio::join!(
+        receive(&mut first, &ready),
+        receive(&mut second, &ready),
+        receive(&mut third, &ready)
+    );
+    eprintln!("Real daemon delivered a versioned fixture event to three clients.");
+    drop(second);
+    let after = event("IPC demo: one client disconnected");
+    tokio::join!(receive(&mut first, &after), receive(&mut third, &after));
+    eprintln!("Both remaining clients received the update after disconnect.");
+
+    let stop = daemon_command(&endpoint, &daemon.1)
+        .arg("--stop")
+        .output()
+        .unwrap();
+    assert!(stop.status.success(), "{stop:?}");
+    assert!(String::from_utf8_lossy(&stop.stdout).contains("event=shutdown_requested"));
+    for client in [&mut first, &mut third] {
+        let result = timeout(DEADLINE, client.read_u8()).await.unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+    drop((first, third));
+    timeout(DEADLINE, async {
+        loop {
+            if daemon::Lifecycle::try_acquire(&daemon.1).unwrap().is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    #[cfg(unix)]
+    assert!(!std::path::Path::new(&endpoint.name).exists());
+    assert!(IpcServer::bind(&endpoint.name).is_ok());
+    eprintln!("Daemon shutdown closed both clients and released the endpoint and instance lock.");
 }
 
 #[cfg(unix)]

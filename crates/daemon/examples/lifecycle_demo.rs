@@ -16,10 +16,26 @@ fn main() -> io::Result<()> {
         )
     })?;
     let binary = fs::canonicalize(binary)?;
+    #[cfg(unix)]
+    let state = {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?
+    };
+    #[cfg(windows)]
     let state = tempfile::tempdir()?;
+    #[cfg(unix)]
+    let endpoint = state.path().join("ipc.sock").into_os_string();
+    #[cfg(windows)]
+    let endpoint: std::ffi::OsString = format!(r"\\.\pipe\afm8-demo-{}", std::process::id()).into();
     let daemon = || {
         let mut command = Command::new(&binary);
-        command.arg("--state-dir").arg(state.path());
+        command
+            .arg("--state-dir")
+            .arg(state.path())
+            .arg("--ipc-endpoint")
+            .arg(&endpoint);
         command
     };
 

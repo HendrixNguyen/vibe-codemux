@@ -32,3 +32,5 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test the workspace
         run: cargo test --workspace --locked
+      - name: Exercise IPC with a detached daemon and three native clients
+        run: cargo test -p daemon --locked --features ipc-demo --test local_ipc detached_daemon_publishes_to_three_clients_and_stops_cleanly -- --nocapture
