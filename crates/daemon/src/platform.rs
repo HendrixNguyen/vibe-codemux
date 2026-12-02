@@ -54,6 +54,7 @@ mod native {
 #[cfg(windows)]
 mod native {
     use super::*;
+    use std::ffi::c_void;
     use std::os::windows::process::CommandExt;
 
     const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -64,10 +65,16 @@ mod native {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        fn GetStdHandle(kind: u32) -> *mut c_void;
+        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
     }
 
     pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
         const ERROR_ACCESS_DENIED: i32 = 5;
+        // CreateProcess can inherit the launcher's original stdout/stderr
+        // handles even though the child has its own stdio configured. If these
+        // are pipes, the caller would see EOF only when the worker exits.
+        disable_stdio_inheritance()?;
         match command
             .creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB)
             .spawn()
@@ -79,6 +86,28 @@ mod native {
             }
             result => result,
         }
+    }
+
+    fn disable_stdio_inheritance() -> io::Result<()> {
+        const HANDLE_FLAG_INHERIT: u32 = 1;
+        // Win32 STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE.
+        for kind in [-10_i32 as u32, -11_i32 as u32, -12_i32 as u32] {
+            // SAFETY: these selectors are Win32 constants; the process still owns
+            // the returned handles. This changes their flags, not their lifetime.
+            let handle = unsafe { GetStdHandle(kind) };
+            if handle.is_null() {
+                continue;
+            }
+            if handle as usize == usize::MAX {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the handle above remains owned by this single-threaded
+            // launcher. An invalid handle is reported by Win32, not dereferenced.
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 
     pub fn install_shutdown_handlers(detached: bool) -> io::Result<()> {
