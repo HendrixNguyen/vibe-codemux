@@ -1,0 +1,85 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { chromium } = require('playwright');
+
+(async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(3000);
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+    await page.route(/^https?:/, (route) => {
+      errors.push(`Unexpected network request: ${route.request().url()}`);
+      return route.abort();
+    });
+    await page.goto(pathToFileURL(path.join(__dirname, 'index.html')).href);
+    assert.deepEqual(await page.locator('[data-lane]').evaluateAll((lanes) => lanes.map((lane) => lane.dataset.lane)),
+      ['needs-you', 'in-review', 'working', 'ready']);
+    const board = page.getByRole('region', { name: 'Ticket table' });
+    const drawer = page.getByRole('complementary', { name: 'Inspection drawer' });
+    const terminal = page.getByRole('region', { name: 'Terminal output' });
+    const diff = page.getByRole('region', { name: 'Git diff' });
+    const boxes = await Promise.all([board.boundingBox(), drawer.boundingBox(), terminal.boundingBox(), diff.boundingBox()]);
+    assert.ok(Math.abs(boxes[0].width / (boxes[0].width + boxes[1].width) - 0.45) < 0.01);
+    assert.ok(Math.abs(boxes[2].height / (boxes[2].height + boxes[3].height) - 0.55) < 0.01);
+    assert.equal(await page.locator('header').first().evaluate((node) => node.offsetHeight), 48);
+    assert.equal(await page.locator('#status-footer').evaluate((node) => node.offsetHeight), 28);
+    assert.equal(await page.locator('body').evaluate((node) => getComputedStyle(node).backgroundColor), 'rgb(9, 9, 11)');
+    assert.equal(await terminal.evaluate((node) => getComputedStyle(node).backgroundColor), 'rgb(5, 5, 7)');
+    assert.match(await terminal.innerText(), /Allow running/);
+
+    await page.getByRole('button', { name: 'Terminal', exact: true }).click();
+    assert.equal(await diff.isVisible(), false);
+    await page.getByRole('button', { name: 'Git Diff', exact: true }).click();
+    assert.equal(await terminal.isVisible(), false);
+    await page.getByRole('button', { name: 'Split View', exact: true }).click();
+    await page.getByRole('button', { name: /Inspect T-103/ }).click();
+    assert.match(await terminal.innerText(), /14\/18/);
+    assert.match(await diff.innerText(), /forward_auth/);
+    await page.getByRole('button', { name: 'Close inspection drawer' }).click();
+    assert.equal(await drawer.isVisible(), false);
+    await page.keyboard.press('Enter');
+    assert.equal(await drawer.isVisible(), true);
+    await page.keyboard.press('i');
+    assert.match(await drawer.innerText(), /PASSTHROUGH PTY/);
+    await page.keyboard.press('Escape');
+    assert.equal(await drawer.isVisible(), true);
+    await page.keyboard.press('Control+Space');
+    assert.match(await drawer.innerText(), /NORMAL MODE/);
+    await page.keyboard.press('k');
+    assert.match(await drawer.innerText(), /T-104/);
+    await page.locator('[data-lane="needs-you"]').getByRole('button', { name: /Approve/ }).click();
+    assert.equal(await page.locator('[data-lane="needs-you"] [data-ticket]').count(), 0);
+    assert.equal(await page.locator('[data-lane="in-review"] [data-ticket]').count(), 2);
+    assert.match(await terminal.innerText(), /Approval sent/);
+    await page.getByRole('button', { name: /In Review/ }).click();
+    assert.equal(await page.getByRole('button', { name: /Inspect T-104/ }).isVisible(), false);
+    await page.getByRole('button', { name: /In Review/ }).click();
+
+    await page.getByRole('button', { name: /New Ticket/ }).click();
+    const modal = page.getByRole('dialog', { name: 'New ticket' });
+    assert.equal(await modal.isVisible(), true);
+    assert.equal(await modal.getByLabel('Harness').locator('option').count(), 4);
+    assert.equal(await modal.getByLabel('Mode').locator('option').count(), 2);
+    await modal.getByLabel('Task prompt').fill('Example task');
+    await modal.getByRole('button', { name: 'Preview ticket' }).click();
+    assert.equal(await modal.isVisible(), false);
+    assert.match(await page.getByRole('status').innerText(), /No agent was launched/);
+    await page.keyboard.press('Control+k');
+    const palette = page.getByRole('dialog', { name: 'Jump to ticket' });
+    await palette.getByRole('searchbox').fill('T-102');
+    await palette.getByRole('button', { name: /T-102/ }).click();
+    assert.match(await drawer.innerText(), /T-102/);
+    for (const width of [1440, 768, 375]) {
+      await page.setViewportSize({ width, height: 900 });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    }
+    assert.deepEqual(errors, []);
+    console.log('AFM-7 browser smoke passed');
+  } finally {
+    await browser.close();
+  }
+})().catch((error) => { console.error(error); process.exitCode = 1; });
