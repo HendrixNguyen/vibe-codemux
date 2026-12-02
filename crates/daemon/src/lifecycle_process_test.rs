@@ -11,9 +11,6 @@ const ROLE: &str = "FLEET_TEST_FIXTURE_ROLE";
 const DIR: &str = "FLEET_TEST_FIXTURE_DIR";
 const DEADLINE: Duration = Duration::from_secs(10);
 
-#[cfg(windows)]
-mod windows_console;
-
 fn fixture_command(role: &str, directory: &Path) -> Command {
     let mut command = Command::new(env::current_exe().unwrap());
     command
@@ -58,9 +55,22 @@ fn process_fixture() {
     let directory = env::var_os(DIR).unwrap();
     let path = Path::new(&directory);
     match role.as_str() {
-        "launcher" => start_fixture_worker(path),
-        #[cfg(windows)]
-        "console-launcher" => windows_console::run_console_launcher(path),
+        "launcher" => {
+            let mut command = fixture_command("worker", path);
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+            let (mut worker, _) = super::platform::spawn_detached(&mut command).unwrap();
+            let deadline = Instant::now() + DEADLINE;
+            while !path.join("descendant-ready").exists() {
+                assert!(worker.try_wait().unwrap().is_none());
+                if Instant::now() >= deadline {
+                    let _ = worker.kill();
+                    let _ = worker.wait();
+                    panic!("descendant did not report readiness");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            // The supervisor checks the worker and its descendant after this exits.
+        }
         "worker" => {
             let result = fixture_command("descendant", path).status().unwrap();
             assert!(result.success(), "{result:?}");
@@ -72,21 +82,5 @@ fn process_fixture() {
             fs::write(path.join("descendant-done"), []).unwrap();
         }
         _ => panic!("unexpected lifecycle fixture role"),
-    }
-}
-
-fn start_fixture_worker(path: &Path) {
-    let mut command = fixture_command("worker", path);
-    command.stdout(Stdio::null()).stderr(Stdio::null());
-    let (mut worker, _) = super::platform::spawn_detached(&mut command).unwrap();
-    let deadline = Instant::now() + DEADLINE;
-    while !path.join("descendant-ready").exists() {
-        assert!(worker.try_wait().unwrap().is_none());
-        if Instant::now() >= deadline {
-            let _ = worker.kill();
-            let _ = worker.wait();
-            panic!("descendant did not report readiness");
-        }
-        thread::sleep(Duration::from_millis(10));
     }
 }

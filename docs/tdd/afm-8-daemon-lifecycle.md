@@ -74,15 +74,7 @@ After the fixture logs `event=shutdown reason=requested`, rerun the probe. Expec
 
 Each manual run leaves its temporary directory available for log inspection. Remove the directory after its fixtures have exited.
 
-## Automated Win32 console-close probe
-
-The separate **Windows console probe** workflow runs a bounded process-tree fixture on `windows-latest`. It starts the fixture in a disposable `conhost.exe` console, posts `WM_CLOSE` to that window, requires the launcher to record `CTRL_CLOSE_EVENT` and exit, and checks that the detached worker and its actual descendant both complete work after the close. If the runner cannot deliver the close event, the probe fails explicitly rather than reporting a pass. It is not one of the required Rust checks and does not cover Windows Terminal/ConPTY tab closure or its Job Object policy.
-
-To run the probe on a native Windows host with classic console support:
-
-```powershell
-cargo test -p daemon --locked --bin fleet-daemon closing_a_win32_console_preserves_detached_worker_and_descendant -- --ignored --nocapture
-```
+We tried automating this on GitHub's `windows-latest` runner. With a fresh test console, [`WM_CLOSE` did not terminate the launcher](https://github.com/HendrixNguyen/vibe-codemux/actions/runs/46898045944). With an explicit `conhost.exe`, [the launcher exited before publishing its window](https://github.com/HendrixNguyen/vibe-codemux/actions/runs/46898547808). Neither run verified `CTRL_CLOSE_EVENT` and worker survival. The native Windows desktop check above is still needed; the standard Windows Rust checks cover launcher exit, not window closure.
 
 ## Test evidence
 
