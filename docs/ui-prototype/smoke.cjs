@@ -165,6 +165,32 @@ const { chromium } = require('playwright');
     assert.match(await drawer.innerText(), /T-202/);
     await workspace.selectOption('sports-feed');
 
+    await board.getByRole('button', { name: '+ Workspace' }).click();
+    const newWorkspace = page.getByRole('dialog', { name: 'Create workspace' });
+    const workspaceName = newWorkspace.getByLabel('Workspace name');
+    await workspaceName.fill('  OPTISIGNS/SPORTS-FEED-SERVICE  ');
+    await newWorkspace.getByLabel('Repository').fill('example/ops');
+    assert.equal(await newWorkspace.getByLabel('Base branch').inputValue(), 'main');
+    await newWorkspace.getByRole('button', { name: 'Create demo workspace' }).click();
+    assert.match(await workspaceName.evaluate((field) => field.validationMessage), /already in use/);
+    await workspaceName.fill('Demo <Ops>');
+    await newWorkspace.getByRole('button', { name: 'Create demo workspace' }).click();
+    const createdWorkspace = await workspace.inputValue();
+    assert.match(await workspace.locator('option:checked').innerText(), /Demo <Ops>/);
+    assert.match(await page.locator('header').first().innerText(), /example\/ops/);
+    assert.equal(await drawer.isVisible(), false);
+    assert.match(await usage.innerText(), /No agent usage yet/);
+    await board.getByRole('button', { name: 'Create first ticket' }).click();
+    await modal.getByLabel('Task prompt').fill('Set up monitoring');
+    await modal.getByRole('button', { name: 'Create demo ticket' }).click();
+    assert.match(await drawer.innerText(), /Set up monitoring/);
+    assert.match(await usage.innerText(), /Lead agent/);
+    await workspace.selectOption('sports-feed');
+    assert.doesNotMatch(await board.innerText(), /Set up monitoring/);
+    await workspace.selectOption(createdWorkspace);
+    assert.match(await drawer.innerText(), /Set up monitoring/);
+    await workspace.selectOption('sports-feed');
+
     for (const width of [1440, 768, 375]) {
       await page.setViewportSize({ width, height: 900 });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
@@ -179,19 +205,21 @@ const { chromium } = require('playwright');
     assert.deepEqual(errors, []);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') });
-    for (const state of ['board and drawer', 'new ticket dialog']) {
+    for (const state of ['board and drawer', 'new ticket dialog', 'new workspace dialog']) {
       if (state === 'new ticket dialog') await page.getByRole('button', { name: /New Ticket/ }).click();
+      if (state === 'new workspace dialog') await board.getByRole('button', { name: '+ Workspace' }).click();
       const { violations } = await page.evaluate(() => window.axe.run());
       assert.deepEqual(violations.map(({ id, nodes }) => [id, nodes.map((node) => node.target)]), [], state);
+      if (state !== 'board and drawer') await page.getByRole('button', { name: 'Cancel' }).click();
     }
     assert.deepEqual(errors, []);
-    await modal.getByRole('button', { name: 'Cancel' }).click();
     await page.getByRole('button', { name: 'Demo guide' }).click();
     await Promise.all([
       page.waitForEvent('load'),
       guide.getByRole('button', { name: 'Reset demo data' }).click(),
     ]);
     assert.equal(await workspace.inputValue(), 'sports-feed');
+    assert.equal(await workspace.locator('option').count(), 2);
     assert.equal(await needsYou.locator('[data-ticket="T-104"]').count(), 1);
     console.log('AFM-7 browser smoke passed');
   } finally {
