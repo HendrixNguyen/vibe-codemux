@@ -5,11 +5,37 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use daemon::Lifecycle;
-use tempfile::tempdir;
+
+fn tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+    }
+    #[cfg(windows)]
+    {
+        tempfile::tempdir()
+    }
+}
 
 fn daemon(state_dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_fleet-daemon"));
-    command.arg("--state-dir").arg(state_dir);
+    #[cfg(unix)]
+    let endpoint = state_dir.join("ipc.sock").into_os_string();
+    #[cfg(windows)]
+    let endpoint: std::ffi::OsString = format!(
+        r"\\.\pipe\afm8-lifecycle-{}-{}",
+        std::process::id(),
+        state_dir.file_name().unwrap().to_string_lossy()
+    )
+    .into();
+    command
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("--ipc-endpoint")
+        .arg(endpoint);
     command
 }
 

@@ -1,5 +1,8 @@
 mod platform;
 
+#[cfg(feature = "ipc-demo")]
+mod ipc_demo;
+
 #[cfg(test)]
 mod lifecycle_process_test;
 
@@ -14,7 +17,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use daemon::Lifecycle;
+use daemon::local_ipc::{DEFAULT_ENDPOINT, IpcServer};
+use daemon::{Lifecycle, Shutdown};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -30,7 +34,10 @@ enum Mode {
 struct Options {
     mode: Mode,
     state_dir: PathBuf,
+    ipc_endpoint: OsString,
     run_for: Option<Duration>,
+    #[cfg(feature = "ipc-demo")]
+    ipc_demo: bool,
 }
 
 fn main() -> ExitCode {
@@ -38,8 +45,10 @@ fn main() -> ExitCode {
         Ok(Some(options)) => options,
         Ok(None) => {
             println!(
-                "Usage: fleet-daemon [--state-dir PATH] [--foreground | --stop] [--run-for SECONDS]"
+                "Usage: fleet-daemon [--state-dir PATH] [--ipc-endpoint NAME] [--foreground | --stop] [--run-for SECONDS]"
             );
+            #[cfg(feature = "ipc-demo")]
+            println!("Demo build: --ipc-demo requires explicit --state-dir and --ipc-endpoint.");
             return ExitCode::SUCCESS;
         }
         Err(error) => {
@@ -69,7 +78,10 @@ fn parse_options() -> io::Result<Option<Options>> {
     let mut args = env::args_os().skip(1);
     let mut mode = Mode::Launch;
     let mut state_dir = None;
+    let mut ipc_endpoint = None;
     let mut run_for = None;
+    #[cfg(feature = "ipc-demo")]
+    let mut ipc_demo = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(None),
@@ -79,6 +91,11 @@ fn parse_options() -> io::Result<Option<Options>> {
             Some("--state-dir") => {
                 state_dir = Some(PathBuf::from(next_value(&mut args, "--state-dir")?));
             }
+            Some("--ipc-endpoint") => {
+                ipc_endpoint = Some(next_value(&mut args, "--ipc-endpoint")?);
+            }
+            #[cfg(feature = "ipc-demo")]
+            Some("--ipc-demo") => ipc_demo = true,
             Some("--run-for") => {
                 let value = next_value(&mut args, "--run-for")?;
                 let seconds =
@@ -105,6 +122,27 @@ fn parse_options() -> io::Result<Option<Options>> {
             "--stop cannot be combined with --run-for",
         ));
     }
+    #[cfg(feature = "ipc-demo")]
+    if ipc_demo {
+        if mode == Mode::Stop || state_dir.is_none() || ipc_endpoint.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--ipc-demo requires a run mode, --state-dir and --ipc-endpoint",
+            ));
+        }
+        run_for = Some(
+            run_for
+                .unwrap_or(Duration::from_secs(20))
+                .min(Duration::from_secs(30)),
+        );
+    }
+    let ipc_endpoint = ipc_endpoint.unwrap_or_else(|| DEFAULT_ENDPOINT.into());
+    if ipc_endpoint.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty --ipc-endpoint",
+        ));
+    }
     let state_dir = state_dir
         .or_else(|| env::home_dir().map(|home| home.join(".agent-fleet")))
         .filter(|path| !path.as_os_str().is_empty())
@@ -112,7 +150,10 @@ fn parse_options() -> io::Result<Option<Options>> {
     Ok(Some(Options {
         mode,
         state_dir,
+        ipc_endpoint,
         run_for,
+        #[cfg(feature = "ipc-demo")]
+        ipc_demo,
     }))
 }
 
@@ -131,9 +172,15 @@ fn launch(options: &Options) -> io::Result<()> {
         .arg("--daemon-worker")
         .arg("--state-dir")
         .arg(&options.state_dir)
+        .arg("--ipc-endpoint")
+        .arg(&options.ipc_endpoint)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(feature = "ipc-demo")]
+    if options.ipc_demo {
+        command.arg("--ipc-demo");
+    }
     if let Some(duration) = options.run_for {
         command.arg("--run-for").arg(duration.as_secs().to_string());
     }
@@ -217,9 +264,24 @@ fn serve(options: &Options) -> io::Result<()> {
             io::Error::other(format!("cannot open {}: {error}", log_path.display()))
         })?;
 
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    let server = runtime
+        .block_on(async { IpcServer::bind(&options.ipc_endpoint) })
+        .map_err(|error| {
+            io::Error::other(format!(
+                "cannot bind IPC endpoint {:?}: {error}",
+                options.ipc_endpoint
+            ))
+        })?;
     trace(
         &mut log,
-        format_args!("event=ready state_dir={:?}", options.state_dir),
+        format_args!(
+            "event=ready state_dir={:?} ipc_endpoint={:?}",
+            options.state_dir, options.ipc_endpoint
+        ),
     )?;
     // A contender can report a duplicate once initialization has succeeded.
     drop(startup);
@@ -230,26 +292,61 @@ fn serve(options: &Options) -> io::Result<()> {
     }
 
     let shutdown = lifecycle.shutdown_handle();
+    #[cfg(feature = "ipc-demo")]
+    let demo = options.ipc_demo.then(|| server.publisher());
+    let result = runtime.block_on(async {
+        let shutdown = wait_for_shutdown(&shutdown, &stop_path, options.run_for);
+        let mut reason = None;
+        server
+            .run(async {
+                #[cfg(feature = "ipc-demo")]
+                if let Some(publisher) = demo {
+                    reason = Some(ipc_demo::run(publisher, shutdown).await);
+                    return;
+                }
+                reason = Some(shutdown.await);
+            })
+            .await?;
+        reason.ok_or_else(|| io::Error::other("IPC ended without a shutdown reason"))?
+    });
+
+    // The listener and all client tasks are dropped before the instance lock.
+    match result {
+        Ok(reason) => trace(&mut log, format_args!("event=shutdown reason={reason}")),
+        Err(error) => {
+            let _ = trace(
+                &mut log,
+                format_args!("event=error message={:?}", error.to_string()),
+            );
+            Err(error)
+        }
+    }
+}
+
+async fn wait_for_shutdown(
+    shutdown: &Shutdown,
+    stop_path: &Path,
+    run_for: Option<Duration>,
+) -> io::Result<&'static str> {
     let started = Instant::now();
-    let reason = loop {
+    loop {
         if platform::shutdown_requested() {
-            break "signal";
+            return Ok("signal");
         }
-        if shutdown.is_requested() || stop_requested(&stop_path)? {
-            break "requested";
+        if shutdown.is_requested() || stop_requested(stop_path)? {
+            return Ok("requested");
         }
-        let pause = if let Some(duration) = options.run_for {
+        let pause = if let Some(duration) = run_for {
             let remaining = duration.saturating_sub(started.elapsed());
             if remaining.is_zero() {
-                break "run_for_elapsed";
+                return Ok("run_for_elapsed");
             }
             remaining.min(SHUTDOWN_POLL_INTERVAL)
         } else {
             SHUTDOWN_POLL_INTERVAL
         };
-        thread::sleep(pause);
-    };
-    trace(&mut log, format_args!("event=shutdown reason={reason}"))
+        tokio::time::sleep(pause).await;
+    }
 }
 
 fn request_stop(state_dir: &Path) -> io::Result<()> {
