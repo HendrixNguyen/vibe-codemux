@@ -74,6 +74,16 @@ After the fixture logs `event=shutdown reason=requested`, rerun the probe. Expec
 
 Each manual run leaves its temporary directory available for log inspection. Remove the directory after its fixtures have exited.
 
+## Automated Win32 console-close probe
+
+The separate **Windows console probe** workflow runs a bounded process-tree fixture on `windows-latest`. It creates a fresh classic console, posts `WM_CLOSE` to that window, requires the launcher to record `CTRL_CLOSE_EVENT` and exit, and checks that the detached worker and its actual descendant both complete work after the close. If the runner cannot deliver the close event, the probe fails explicitly rather than reporting a pass. It is not one of the required Rust checks and does not cover Windows Terminal/ConPTY tab closure or its Job Object policy.
+
+To run the probe on a native Windows host with classic console support:
+
+```powershell
+cargo test -p daemon --locked --bin fleet-daemon closing_a_win32_console_preserves_detached_worker_and_descendant -- --ignored --nocapture
+```
+
 ## Test evidence
 
 `cargo test -p daemon --locked --bin fleet-daemon detached_worker_and_descendant` runs a bounded process tree through the same native detach helper. A real child and its detached parent must both report completion after the test launcher has exited. This does not close a desktop terminal window; the interactive check above is still required.
