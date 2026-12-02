@@ -1,0 +1,32 @@
+# AFM-7 · AgentFleet Ticket Table reference
+
+Open [`index.html`](index.html) directly in a browser. No server, network, Rust build, or Node install is needed to preview it. The prototype embeds compiled Tailwind CSS and uses simulated tickets, terminal output, and diffs. It does not connect to the daemon, run commands, or modify Git.
+
+## Try it
+
+1. At a desktop width, confirm the 48px header, 28px footer, and 45% table / 55% drawer. Below 768px the panes stack. The four collapsible lanes appear in priority order: Needs You, In Review, Working, Ready to Merge.
+2. Select a ticket to change the terminal and Git diff. Select another diff file in `T-104`. Toggle Split View, Terminal, and Git Diff; close the drawer and reopen it with a ticket row or `Enter`.
+3. On `T-104`, click **Approve (y)**. The ticket moves to **In Review** and its terminal switches to mock verifier output. Reload to reset the fixture.
+4. Open **New Ticket** and choose a harness and mode, then enter a prompt. **Preview ticket** closes the form and confirms no agent was launched. `Ctrl+K` opens the ticket search.
+5. Use `j`/`k` to navigate and `1`/`2`/`3` to switch layouts. Press `i` to enter simulated PTY mode; `Ctrl+Space` or `Ctrl+\` exits it. No terminal bytes are sent.
+
+## Dioxus handoff
+
+Source: [AFM-7](https://www.notion.so/42678aa5359781149ca1c65b6aee0dfa) and [UI/UX Specification §6](https://docs.google.com/document/d/1yTB-qvrlHoeDkYRkzw1cp1cLel1nFwry/edit). The semantic HTML and Tailwind class strings are the `rsx!` reference. Map the marked regions to `TopCommandHeader`, `FleetTicketTable`, `InspectionDrawer`, and `StatusFooterBar`; replace the seeded tickets and JavaScript state with Dioxus signals. The embedded stylesheet is generated with Tailwind CSS 3.4.19. When updating classes, compile `@tailwind base;` and `@tailwind utilities;` with `tailwindcss@3.4.19 --content ./docs/ui-prototype/index.html --minify` and replace only the stylesheet between the marked comments.
+
+## Browser verification
+
+From the repository root, use a disposable install for the smoke test (Bash):
+
+```sh
+deps=$(mktemp -d)
+npm install --prefix "$deps" playwright@1.65.2 axe-core@4.14.1
+"$deps/node_modules/.bin/playwright" install chromium
+NODE_PATH="$deps/node_modules" node docs/ui-prototype/smoke.cjs
+```
+
+Set `CHROMIUM_PATH` to use an existing Chromium executable. Set `SCREENSHOT_PATH` to save the desktop viewport capture.
+
+- **RED `7d0a708`:** Chromium reported `ERR_FILE_NOT_FOUND` before the prototype existed.
+- **GREEN:** Chromium verified the Dark Carbon canvas and terminal colors, 48px/28px chrome, 45/55 and 55/45 splits, ticket and file selection, all drawer layouts, keyboard mode changes, approval transition, collapsible lanes, new ticket modal, and command palette. No horizontal page overflow at 1440px, 768px, or 375px; no console errors or network requests. Axe found no violations in the board/drawer and new-ticket dialog states tested.
+- No screenshot baseline or manual screen-reader pass; the automated check is not a full accessibility or visual-regression audit.

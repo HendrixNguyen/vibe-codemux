@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>AgentFleet · Ticket Table</title>
+  <!-- BEGIN COMPILED TAILWIND -->
+  <style>*,:after,:before{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgba(59,130,246,.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgba(59,130,246,.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/*! tailwindcss v3.4.19 | MIT License | https://tailwindcss.com*/*,:after,:before{box-sizing:border-box;border:0 solid #e5e7eb}:after,:before{--tw-content:""}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;-o-tab-size:4;tab-size:4;font-family:ui-sans-serif,system-ui,sans-serif,Apple Color Emoji,Segoe UI Emoji,Segoe UI Symbol,Noto Color Emoji;font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,Liberation Mono,Courier New,monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0}fieldset,legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::-moz-placeholder,textarea::-moz-placeholder{opacity:1;color:#9ca3af}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.static{position:static}.sticky{position:sticky}.top-0{top:0}.z-10{z-index:10}.m-auto{margin:auto}.mb-2{margin-bottom:.5rem}.ml-1{margin-left:.25rem}.mr-1{margin-right:.25rem}.mt-1{margin-top:.25rem}.mt-2{margin-top:.5rem}.block{display:block}.inline-block{display:inline-block}.inline{display:inline}.flex{display:flex}.inline-flex{display:inline-flex}.table{display:table}.grid{display:grid}.hidden{display:none}.size-6{width:1.5rem;height:1.5rem}.size-7{width:1.75rem;height:1.75rem}.h-12{height:3rem}.h-7{height:1.75rem}.h-dvh{height:100dvh}.min-h-0{min-height:0}.min-h-\[18px\]{min-height:18px}.w-full{width:100%}.min-w-0{min-width:0}.max-w-md{max-width:28rem}.flex-1{flex:1 1 0%}.shrink-0{flex-shrink:0}.cursor-pointer{cursor:pointer}.select-none{-webkit-user-select:none;-moz-user-select:none;user-select:none}.grid-cols-1{grid-template-columns:repeat(1,minmax(0,1fr))}.grid-rows-1{grid-template-rows:repeat(1,minmax(0,1fr))}.grid-rows-\[45fr_55fr\]{grid-template-rows:45fr 55fr}.grid-rows-\[55fr_45fr\]{grid-template-rows:55fr 45fr}.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.place-items-center{place-items:center}.items-center{align-items:center}.justify-end{justify-content:flex-end}.justify-between{justify-content:space-between}.gap-1{gap:.25rem}.gap-1\.5{gap:.375rem}.gap-2{gap:.5rem}.gap-3{gap:.75rem}.gap-x-2{-moz-column-gap:.5rem;column-gap:.5rem}.gap-y-1{row-gap:.25rem}.space-y-1>:not([hidden])~:not([hidden]){--tw-space-y-reverse:0;margin-top:calc(.25rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.25rem*var(--tw-space-y-reverse))}.space-y-2>:not([hidden])~:not([hidden]){--tw-space-y-reverse:0;margin-top:calc(.5rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.5rem*var(--tw-space-y-reverse))}.space-y-3>:not([hidden])~:not([hidden]){--tw-space-y-reverse:0;margin-top:calc(.75rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.75rem*var(--tw-space-y-reverse))}.overflow-auto{overflow:auto}.overflow-hidden,.truncate{overflow:hidden}.truncate{text-overflow:ellipsis}.truncate,.whitespace-nowrap{white-space:nowrap}.whitespace-pre-wrap{white-space:pre-wrap}.break-words{overflow-wrap:break-word}.break-all{word-break:break-all}.rounded{border-radius:.25rem}.rounded-lg{border-radius:.5rem}.border{border-width:1px}.border-b{border-bottom-width:1px}.border-l{border-left-width:1px}.border-l-2{border-left-width:2px}.border-t{border-top-width:1px}.border-amber-500\/30{border-color:rgba(245,158,11,.3)}.border-blue-500\/30{border-color:rgba(59,130,246,.3)}.border-cyan-500\/30{border-color:rgba(6,182,212,.3)}.border-emerald-500\/30{border-color:rgba(16,185,129,.3)}.border-orange-500\/30{border-color:rgba(249,115,22,.3)}.border-purple-500\/30{border-color:rgba(168,85,247,.3)}.border-violet-500\/30{border-color:rgba(139,92,246,.3)}.border-zinc-700{--tw-border-opacity:1;border-color:rgb(63 63 70/var(--tw-border-opacity,1))}.border-zinc-800{--tw-border-opacity:1;border-color:rgb(39 39 42/var(--tw-border-opacity,1))}.border-zinc-800\/80{border-color:rgba(39,39,42,.8)}.border-l-amber-400{--tw-border-opacity:1;border-left-color:rgb(251 191 36/var(--tw-border-opacity,1))}.border-l-cyan-500{--tw-border-opacity:1;border-left-color:rgb(6 182 212/var(--tw-border-opacity,1))}.border-l-emerald-500{--tw-border-opacity:1;border-left-color:rgb(16 185 129/var(--tw-border-opacity,1))}.border-l-purple-400{--tw-border-opacity:1;border-left-color:rgb(192 132 252/var(--tw-border-opacity,1))}.bg-\[\#050507\]{--tw-bg-opacity:1;background-color:rgb(5 5 7/var(--tw-bg-opacity,1))}.bg-amber-500\/15{background-color:rgba(245,158,11,.15)}.bg-amber-950\/10{background-color:rgba(69,26,3,.1)}.bg-blue-500\/15{background-color:rgba(59,130,246,.15)}.bg-cyan-500\/15{background-color:rgba(6,182,212,.15)}.bg-emerald-500\/15{background-color:rgba(16,185,129,.15)}.bg-emerald-950\/10{background-color:rgba(2,44,34,.1)}.bg-emerald-950\/40{background-color:rgba(2,44,34,.4)}.bg-indigo-500\/15{background-color:rgba(99,102,241,.15)}.bg-indigo-500\/20{background-color:rgba(99,102,241,.2)}.bg-indigo-500\/25{background-color:rgba(99,102,241,.25)}.bg-orange-500\/15{background-color:rgba(249,115,22,.15)}.bg-purple-500\/15{background-color:rgba(168,85,247,.15)}.bg-rose-950\/40{background-color:rgba(76,5,25,.4)}.bg-violet-500\/15{background-color:rgba(139,92,246,.15)}.bg-zinc-900{--tw-bg-opacity:1;background-color:rgb(24 24 27/var(--tw-bg-opacity,1))}.bg-zinc-900\/90{background-color:rgba(24,24,27,.9)}.bg-zinc-950{--tw-bg-opacity:1;background-color:rgb(9 9 11/var(--tw-bg-opacity,1))}.p-0\.5{padding:.125rem}.p-2{padding:.5rem}.p-3{padding:.75rem}.p-5{padding:1.25rem}.px-1{padding-left:.25rem;padding-right:.25rem}.px-1\.5{padding-left:.375rem;padding-right:.375rem}.px-2{padding-left:.5rem;padding-right:.5rem}.px-2\.5{padding-left:.625rem;padding-right:.625rem}.px-3{padding-left:.75rem;padding-right:.75rem}.px-4{padding-left:1rem;padding-right:1rem}.py-0\.5{padding-top:.125rem;padding-bottom:.125rem}.py-1{padding-top:.25rem;padding-bottom:.25rem}.py-1\.5{padding-top:.375rem;padding-bottom:.375rem}.py-2{padding-top:.5rem;padding-bottom:.5rem}.py-3{padding-top:.75rem;padding-bottom:.75rem}.pb-2{padding-bottom:.5rem}.pl-3{padding-left:.75rem}.pt-1{padding-top:.25rem}.pt-2{padding-top:.5rem}.text-left{text-align:left}.font-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,Liberation Mono,Courier New,monospace}.font-sans{font-family:ui-sans-serif,system-ui,sans-serif,Apple Color Emoji,Segoe UI Emoji,Segoe UI Symbol,Noto Color Emoji}.text-\[10px\]{font-size:10px}.text-\[13px\]{font-size:13px}.text-base{font-size:1rem;line-height:1.5rem}.text-lg{font-size:1.125rem;line-height:1.75rem}.text-sm{font-size:.875rem;line-height:1.25rem}.text-xs{font-size:.75rem;line-height:1rem}.font-bold{font-weight:700}.font-medium{font-weight:500}.font-semibold{font-weight:600}.uppercase{text-transform:uppercase}.tabular-nums{--tw-numeric-spacing:tabular-nums;font-variant-numeric:var(--tw-ordinal) var(--tw-slashed-zero) var(--tw-numeric-figure) var(--tw-numeric-spacing) var(--tw-numeric-fraction)}.leading-\[18px\]{line-height:18px}.tracking-wider{letter-spacing:.05em}.tracking-widest{letter-spacing:.1em}.text-amber-300{--tw-text-opacity:1;color:rgb(252 211 77/var(--tw-text-opacity,1))}.text-amber-400{--tw-text-opacity:1;color:rgb(251 191 36/var(--tw-text-opacity,1))}.text-blue-300{--tw-text-opacity:1;color:rgb(147 197 253/var(--tw-text-opacity,1))}.text-cyan-300{--tw-text-opacity:1;color:rgb(103 232 249/var(--tw-text-opacity,1))}.text-emerald-300{--tw-text-opacity:1;color:rgb(110 231 183/var(--tw-text-opacity,1))}.text-emerald-400{--tw-text-opacity:1;color:rgb(52 211 153/var(--tw-text-opacity,1))}.text-indigo-200{--tw-text-opacity:1;color:rgb(199 210 254/var(--tw-text-opacity,1))}.text-indigo-300{--tw-text-opacity:1;color:rgb(165 180 252/var(--tw-text-opacity,1))}.text-orange-300{--tw-text-opacity:1;color:rgb(253 186 116/var(--tw-text-opacity,1))}.text-purple-300{--tw-text-opacity:1;color:rgb(216 180 254/var(--tw-text-opacity,1))}.text-rose-300{--tw-text-opacity:1;color:rgb(253 164 175/var(--tw-text-opacity,1))}.text-rose-400{--tw-text-opacity:1;color:rgb(251 113 133/var(--tw-text-opacity,1))}.text-violet-300{--tw-text-opacity:1;color:rgb(196 181 253/var(--tw-text-opacity,1))}.text-zinc-100{--tw-text-opacity:1;color:rgb(244 244 245/var(--tw-text-opacity,1))}.text-zinc-200{--tw-text-opacity:1;color:rgb(228 228 231/var(--tw-text-opacity,1))}.text-zinc-300{--tw-text-opacity:1;color:rgb(212 212 216/var(--tw-text-opacity,1))}.text-zinc-400{--tw-text-opacity:1;color:rgb(161 161 170/var(--tw-text-opacity,1))}.outline-none{outline:2px solid transparent;outline-offset:2px}.filter{filter:var(--tw-blur) var(--tw-brightness) var(--tw-contrast) var(--tw-grayscale) var(--tw-hue-rotate) var(--tw-invert) var(--tw-saturate) var(--tw-sepia) var(--tw-drop-shadow)}.backdrop\:bg-black\/70::backdrop{background-color:rgba(0,0,0,.7)}.last\:border-b-0:last-child{border-bottom-width:0}.hover\:bg-indigo-500\/30:hover{background-color:rgba(99,102,241,.3)}.hover\:bg-zinc-800:hover{--tw-bg-opacity:1;background-color:rgb(39 39 42/var(--tw-bg-opacity,1))}.hover\:bg-zinc-900:hover{--tw-bg-opacity:1;background-color:rgb(24 24 27/var(--tw-bg-opacity,1))}.hover\:bg-zinc-900\/60:hover{background-color:rgba(24,24,27,.6)}.hover\:text-zinc-100:hover{--tw-text-opacity:1;color:rgb(244 244 245/var(--tw-text-opacity,1))}.focus-visible\:outline:focus-visible{outline-style:solid}.focus-visible\:-outline-offset-2:focus-visible{outline-offset:-2px}.focus-visible\:outline-emerald-500:focus-visible{outline-color:#10b981}.focus-visible\:outline-indigo-400:focus-visible{outline-color:#818cf8}.aria-pressed\:border-emerald-600[aria-pressed=true]{--tw-border-opacity:1;border-color:rgb(5 150 105/var(--tw-border-opacity,1))}.aria-pressed\:bg-emerald-500\/20[aria-pressed=true]{background-color:rgba(16,185,129,.2)}.aria-pressed\:bg-zinc-800[aria-pressed=true]{--tw-bg-opacity:1;background-color:rgb(39 39 42/var(--tw-bg-opacity,1))}.aria-pressed\:text-emerald-300[aria-pressed=true]{--tw-text-opacity:1;color:rgb(110 231 183/var(--tw-text-opacity,1))}.aria-pressed\:text-zinc-100[aria-pressed=true]{--tw-text-opacity:1;color:rgb(244 244 245/var(--tw-text-opacity,1))}.data-\[selected\=true\]\:border-l-indigo-500[data-selected=true]{--tw-border-opacity:1;border-left-color:rgb(99 102 241/var(--tw-border-opacity,1))}.data-\[selected\=true\]\:bg-zinc-800\/80[data-selected=true]{background-color:rgba(39,39,42,.8)}@media (prefers-reduced-motion:no-preference){@keyframes pulse{50%{opacity:.5}}.motion-safe\:animate-pulse{animation:pulse 2s cubic-bezier(.4,0,.6,1) infinite}@keyframes spin{to{transform:rotate(1turn)}}.motion-safe\:animate-spin{animation:spin 1s linear infinite}}@media (min-width:640px){.sm\:ml-auto{margin-left:auto}.sm\:inline{display:inline}.sm\:hidden{display:none}.sm\:p-4{padding:1rem}.sm\:px-4{padding-left:1rem;padding-right:1rem}}@media (min-width:768px){.md\:grid-cols-\[45fr_55fr\]{grid-template-columns:45fr 55fr}.md\:grid-rows-1{grid-template-rows:repeat(1,minmax(0,1fr))}.md\:border-l{border-left-width:1px}.md\:border-t-0{border-top-width:0}}@media (min-width:1024px){.lg\:inline{display:inline}}@media (min-width:1280px){.xl\:flex{display:flex}}</style>
+  <!-- END COMPILED TAILWIND -->
+</head>
+<body class="flex h-dvh flex-col overflow-hidden bg-zinc-950 font-sans text-sm text-zinc-100">
+  <!-- TopCommandHeader -->
+  <header class="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-900/90 px-3 sm:px-4">
+    <div class="flex min-w-0 items-center gap-3">
+      <span aria-hidden="true" class="grid size-6 shrink-0 place-items-center rounded bg-indigo-500/20 font-mono font-bold text-indigo-300">AF</span>
+      <span class="hidden font-semibold sm:inline">AgentFleet</span>
+      <span class="hidden truncate border-l border-zinc-700 pl-3 font-mono text-xs text-zinc-300 lg:inline">optisigns/sports-feed-service</span>
+      <span class="hidden rounded border border-zinc-700 px-1.5 font-mono text-xs text-zinc-300 sm:inline">main</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <button data-action="palette" class="whitespace-nowrap rounded border border-zinc-700 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800"><span class="hidden sm:inline">Search or jump to worktree</span><span class="sm:hidden">Search</span> <kbd class="ml-1 font-mono text-zinc-400">Ctrl+K</kbd></button>
+      <button data-action="new" class="whitespace-nowrap rounded bg-indigo-500/20 px-2 py-1 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/30">+ New Ticket <kbd class="ml-1 hidden font-mono sm:inline">N</kbd></button>
+    </div>
+    <div class="hidden items-center gap-3 whitespace-nowrap font-mono text-xs tabular-nums text-zinc-400 xl:flex">
+      <span class="text-emerald-400" title="Simulated connection">● ConPTY Daemon · 4 Active Worktrees</span>
+      <span>3/6 Workers Busy</span><span>96.2% Prefix Cache</span><span class="text-zinc-200">$1.48 Total Spend</span>
+    </div>
+  </header>
+
+  <!-- MainWorkspaceSplit → FleetTicketTable + InspectionDrawer -->
+  <main id="workspace" class="grid min-h-0 flex-1 grid-cols-1 grid-rows-1 overflow-hidden">
+    <section aria-labelledby="table-heading" class="min-h-0 min-w-0 overflow-auto">
+      <div class="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-950 px-4 py-3">
+        <div><p class="text-[10px] font-semibold uppercase tracking-widest text-indigo-300">Workspace / Triage</p><h1 id="table-heading" class="text-base font-semibold">Ticket table</h1></div>
+        <span class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">SIMULATED</span>
+      </div>
+      <div id="lanes" class="space-y-2 p-3 sm:p-4"></div>
+    </section>
+
+    <aside id="drawer" aria-labelledby="drawer-heading" class="flex min-h-0 min-w-0 flex-col overflow-hidden border-t border-zinc-800 bg-zinc-900/90 md:border-l md:border-t-0">
+      <div class="shrink-0 border-b border-zinc-800 px-3 py-2 sm:px-4">
+        <div class="flex items-center justify-between gap-2">
+          <h2 id="drawer-heading" class="font-semibold">Inspection drawer</h2>
+          <button aria-label="Close inspection drawer" data-action="close" class="grid size-7 place-items-center rounded text-lg text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100">×</button>
+        </div>
+        <p id="drawer-ticket" class="truncate text-sm text-zinc-100"></p>
+        <p id="drawer-path" class="truncate font-mono text-xs text-zinc-400"></p>
+        <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
+          <div role="group" aria-label="Drawer layout" class="flex gap-1 rounded border border-zinc-700 bg-zinc-950 p-0.5 text-xs">
+            <button data-action="layout" data-view="split" class="rounded px-2 py-1 text-zinc-400 hover:text-zinc-100 aria-pressed:bg-zinc-800 aria-pressed:text-zinc-100">Split View</button>
+            <button data-action="layout" data-view="terminal" class="rounded px-2 py-1 text-zinc-400 hover:text-zinc-100 aria-pressed:bg-zinc-800 aria-pressed:text-zinc-100">Terminal</button>
+            <button data-action="layout" data-view="diff" class="rounded px-2 py-1 text-zinc-400 hover:text-zinc-100 aria-pressed:bg-zinc-800 aria-pressed:text-zinc-100">Git Diff</button>
+          </div>
+          <button id="mode" data-action="mode" aria-pressed="false" class="rounded border border-zinc-700 px-2 py-1 font-mono text-[10px] text-zinc-300 hover:bg-zinc-800 aria-pressed:border-emerald-600 aria-pressed:bg-emerald-500/20 aria-pressed:text-emerald-300">NORMAL MODE</button>
+        </div>
+      </div>
+      <div id="panes" class="grid min-h-0 min-w-0 flex-1 grid-rows-[55fr_45fr] overflow-hidden">
+        <section id="terminal" aria-label="Terminal output" tabindex="-1" class="min-h-0 min-w-0 overflow-auto border-b border-zinc-800 bg-[#050507] px-3 py-2 outline-none focus-visible:outline focus-visible:-outline-offset-2 focus-visible:outline-emerald-500 sm:px-4">
+          <div class="mb-2 flex items-center justify-between gap-2 font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-400"><span>◉ VT100 terminal</span><span>Read-only simulation</span></div>
+          <pre id="terminal-text" class="whitespace-pre-wrap break-words font-mono text-[13px] leading-[18px] text-zinc-300"></pre>
+        </section>
+        <section id="diff" aria-label="Git diff" class="min-h-0 min-w-0 overflow-auto bg-zinc-950 px-3 py-2 sm:px-4">
+          <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <h3 class="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-400">± Live Git diff</h3>
+            <button data-action="critique" class="rounded border border-zinc-700 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800">Send Critique to Agent</button>
+          </div>
+          <div id="files" class="mb-2 flex flex-wrap gap-1"></div>
+          <pre id="diff-text" class="overflow-auto rounded border border-zinc-800 font-mono text-[13px] leading-[18px]"></pre>
+        </section>
+      </div>
+      <div id="drawer-actions" class="flex shrink-0 flex-wrap items-center gap-2 border-t border-zinc-800 p-2 sm:px-4"></div>
+    </aside>
+  </main>
+
+  <footer id="status-footer" class="flex h-7 shrink-0 items-center gap-3 overflow-hidden border-t border-zinc-800 bg-zinc-900/90 px-3 font-mono text-[10px] text-zinc-400 sm:px-4">
+    <span id="footer-mode" class="shrink-0 font-semibold text-indigo-300">NORMAL MODE</span>
+    <span id="keys" class="hidden truncate lg:inline">j/k: Navigate · Enter: Inspect · i: Focus PTY · 1/2/3: Layout · n: New Ticket</span>
+    <span id="notice" role="status" class="truncate text-zinc-200 sm:ml-auto"></span>
+  </footer>
+
+  <!-- SpawnTicketModal / CommandPalette / ReplyModal -->
+  <dialog id="new-dialog" aria-labelledby="new-heading" class="m-auto w-full max-w-md rounded-lg border border-zinc-700 bg-zinc-900 p-5 text-zinc-100 backdrop:bg-black/70">
+    <form id="new-form" class="space-y-3">
+      <h2 id="new-heading" class="text-base font-semibold">New ticket</h2>
+      <p class="text-xs text-zinc-400">Preview a ticket locally. This prototype cannot launch an agent.</p>
+      <label class="block text-xs font-semibold">Harness<select name="harness" class="mt-1 block w-full rounded border border-zinc-700 bg-zinc-950 p-2 text-sm"><option>Claude Code</option><option>Codex CLI</option><option>Gemini CLI</option><option>Kilo Code</option></select></label>
+      <label class="block text-xs font-semibold">Mode<select name="mode" class="mt-1 block w-full rounded border border-zinc-700 bg-zinc-950 p-2 text-sm"><option>Interactive PTY</option><option>Headless Full-Auto</option></select></label>
+      <label class="block text-xs font-semibold">Task prompt<textarea name="prompt" rows="3" required class="mt-1 block w-full rounded border border-zinc-700 bg-zinc-950 p-2 text-sm"></textarea></label>
+      <div class="flex justify-end gap-2"><button type="button" data-action="cancel" class="rounded border border-zinc-700 px-3 py-1.5">Cancel</button><button class="rounded bg-indigo-500/25 px-3 py-1.5 text-indigo-200">Preview ticket</button></div>
+    </form>
+  </dialog>
+  <dialog id="palette-dialog" aria-labelledby="palette-heading" class="m-auto w-full max-w-md rounded-lg border border-zinc-700 bg-zinc-900 p-5 text-zinc-100 backdrop:bg-black/70">
+    <h2 id="palette-heading" class="mb-2 font-semibold">Jump to ticket</h2>
+    <input aria-label="Find a ticket" type="search" autofocus class="w-full rounded border border-zinc-700 bg-zinc-950 p-2" placeholder="Ticket ID, title, or branch">
+    <div id="palette-results" class="mt-2 space-y-1"></div>
+  </dialog>
+  <dialog id="message-dialog" aria-labelledby="message-heading" class="m-auto w-full max-w-md rounded-lg border border-zinc-700 bg-zinc-900 p-5 text-zinc-100 backdrop:bg-black/70">
+    <form id="message-form" class="space-y-3">
+      <h2 id="message-heading" class="font-semibold">Reply</h2>
+      <textarea aria-labelledby="message-heading" rows="3" required class="w-full rounded border border-zinc-700 bg-zinc-950 p-2"></textarea>
+      <div class="flex justify-end gap-2"><button type="button" data-action="cancel" class="rounded border border-zinc-700 px-3 py-1.5">Cancel</button><button class="rounded bg-indigo-500/25 px-3 py-1.5 text-indigo-200">Save mock message</button></div>
+    </form>
+  </dialog>
+
+  <script>
+    // Ticket seeds are static. User input is never interpolated into HTML.
+    const tickets = [
+      { id: 'T-104', lane: 'needs-you', title: 'Fix ConPTY handle leak on Windows process tree kill', parent: 'T-101', harness: 'Codex CLI', harnessStyle: 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300', branch: 'wt/codex-conpty-fix', plus: 84, minus: 19, cost: '$0.08', summary: 'Blocked on Tool Permission:', command: 'cargo test --workspace', terminal: ['$ codex exec', 'Updated process cleanup on Windows.', 'Preparing a daemon test run…', '', '? Allow running "cargo test --workspace"? [y/N]: '], files: [['crates/daemon/src/pty_manager.rs', '@@ -42,3 +42,3 @@ fn teardown', '-    let _ = child.kill();', '+    kill_process_tree(child.id())?;', '     Ok(())'], ['crates/daemon/src/win_job.rs', '@@ -18,2 +18,3 @@ fn shutdown', '+    job.close()?;', '     Ok(())']] },
+      { id: 'T-103', lane: 'in-review', title: 'Write unit tests for ForwardAuth JWT middleware', parent: 'T-101', harness: 'Gemini CLI', harnessStyle: 'border-blue-500/30 bg-blue-500/15 text-blue-300', branch: 'wt/gemini-jwt-tests', plus: 210, minus: 4, cost: '$0.12', summary: 'Running verifier: cargo test (14/18 passed) · Goldfish Review queued', terminal: ['$ cargo test forward_auth', 'Running verifier: 14/18 passed', 'Goldfish Review queued'], files: [['tests/forward_auth.rs', '@@ -58,2 +58,3 @@', '+fn rejects_expired_jwt() { /* fixture */ }']] },
+      { id: 'T-101', lane: 'working', title: 'Architect multi-tenant auth & coordinate worker sub-tickets', lead: true, harness: 'Claude Code', harnessStyle: 'border-orange-500/30 bg-orange-500/15 text-orange-300', branch: 'feat/multi-tenant-auth', plus: 45, minus: 12, cost: '$0.94', summary: 'Orchestrating 2 child worktrees (T-103, T-104)', terminal: ['$ claude', 'Planning tenant-aware authorization.', 'Waiting on T-103 and T-104…'], files: [['docs/auth-plan.md', '@@ -1,1 +1,2 @@', '+ Scope JWT validation to tenant boundaries.']] },
+      { id: 'T-102', lane: 'ready', title: 'Implement harnesses.toml capability matrix parser', harness: 'Kilo Code', harnessStyle: 'border-violet-500/30 bg-violet-500/15 text-violet-300', branch: 'wt/kilo-harness-toml', plus: 168, minus: 0, cost: '$0.34', summary: 'Verified · all checks passed', terminal: ['$ cargo test harness_config', '7 tests passed. Ready to merge.'], files: [['crates/daemon/src/harness_config.rs', '@@ -0,0 +1,2 @@', '+// Load built-in profiles and scoped overrides.']] },
+    ];
+    const lanes = [
+      ['needs-you', 'Needs You', 'border-amber-500/30 bg-amber-500/15 text-amber-400', 'border-l-amber-400 bg-amber-950/10', '●', 'motion-safe:animate-pulse'],
+      ['in-review', 'In Review', 'border-purple-500/30 bg-purple-500/15 text-purple-300', 'border-l-purple-400', '◌', 'motion-safe:animate-spin'],
+      ['working', 'Working', 'border-cyan-500/30 bg-cyan-500/15 text-cyan-300', 'border-l-cyan-500', '●', 'motion-safe:animate-pulse'],
+      ['ready', 'Ready to Merge', 'border-emerald-500/30 bg-emerald-500/15 text-emerald-400', 'border-l-emerald-500 bg-emerald-950/10', '✓', ''],
+    ];
+    const $ = (selector) => document.querySelector(selector);
+    const $$ = (selector) => [...document.querySelectorAll(selector)];
+    const state = { selected: tickets[0].id, open: true, view: 'split', passthrough: false, file: 0 };
+    const selected = () => tickets.find((ticket) => ticket.id === state.selected);
+    const info = (text) => { $('#notice').textContent = text; };
+    const action = (key, text, id = '') => `<button data-action="${key}" data-id="${id}" class="rounded border border-zinc-700 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-800">${text}</button>`;
+    const rowButton = (id) => $(`[data-action="inspect"][data-id="${id}"]`);
+
+    $('#lanes').innerHTML = lanes.map(([key, label, color, , icon, animation]) => `
+      <details data-lane="${key}" open class="rounded border border-zinc-800/80 bg-zinc-950">
+        <summary class="cursor-pointer select-none px-2.5 py-1.5 text-zinc-400 hover:bg-zinc-900">
+          <span class="ml-1 inline-flex items-center gap-1.5 rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${color}">
+            <span aria-hidden="true" class="inline-block ${animation}">${icon}</span>${label} (<span data-count>0</span>)
+          </span>
+        </summary>
+        <div data-rows class="border-t border-zinc-800/80"></div>
+      </details>`).join('');
+
+    function renderRows() {
+      for (const [key, label, , border] of lanes) {
+        const lane = $(`[data-lane="${key}"]`);
+        const entries = tickets.filter((ticket) => ticket.lane === key);
+        lane.querySelector('[data-count]').textContent = entries.length;
+        lane.querySelector('[data-rows]').innerHTML = entries.map((ticket) => `
+          <article data-ticket="${ticket.id}" class="border-b border-l-2 border-zinc-800/80 last:border-b-0 ${border} hover:bg-zinc-900/60 data-[selected=true]:border-l-indigo-500 data-[selected=true]:bg-zinc-800/80">
+            <button data-action="inspect" data-id="${ticket.id}" aria-controls="drawer" class="block w-full px-2.5 pt-2 text-left focus-visible:outline focus-visible:-outline-offset-2 focus-visible:outline-indigo-400">
+              <span class="mr-1 font-mono text-xs text-indigo-300">${ticket.id}</span>
+              ${ticket.lead ? '<span class="mr-1 rounded bg-indigo-500/15 px-1 text-[10px] font-bold text-indigo-200">LEAD AGENT</span>' : ''}
+              <span class="font-medium">${ticket.title}</span>
+              <span class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs text-zinc-400">
+                ${ticket.parent ? `<span>└─ Sub of ${ticket.parent}</span>` : ''}<span class="rounded border px-1 ${ticket.harnessStyle}">${ticket.harness}</span>
+                <span class="min-w-0 break-all">${ticket.branch}</span><span class="tabular-nums"><span class="text-emerald-400">+${ticket.plus}</span> <span class="text-rose-400">-${ticket.minus}</span></span><span>${ticket.cost}</span>
+              </span>
+            </button>
+            <div class="px-2.5 pb-2 pt-1 text-xs ${key === 'needs-you' ? 'text-amber-300' : 'text-zinc-400'}">
+              <p>${ticket.summary} ${ticket.command ? `<code>${ticket.command}</code>` : ''}</p>
+              ${key === 'needs-you' ? `<div class="mt-1 flex flex-wrap gap-1">${action('approve', 'Approve (y)', ticket.id)}${action('reject', 'Reject (x)', ticket.id)}${action('reply', 'Reply', ticket.id)}</div>` : ''}
+              ${key === 'ready' ? `<div class="mt-1">${action('merge', 'Merge &amp; Prune (m)', ticket.id)}</div>` : ''}
+            </div>
+          </article>`).join('') || `<p class="px-2.5 py-2 text-xs text-zinc-400">No tickets in ${label}.</p>`;
+      }
+      syncSelection();
+    }
+
+    function syncSelection() {
+      for (const row of $$('[data-ticket]')) {
+        const active = row.dataset.ticket === state.selected;
+        row.dataset.selected = active;
+        rowButton(row.dataset.ticket).setAttribute('aria-expanded', String(active && state.open));
+      }
+    }
+
+    function renderDrawer() {
+      const ticket = selected();
+      $('#drawer').classList.toggle('hidden', !state.open);
+      $('#workspace').classList.toggle('md:grid-cols-[45fr_55fr]', state.open);
+      $('#workspace').classList.toggle('grid-rows-[45fr_55fr]', state.open);
+      $('#workspace').classList.toggle('md:grid-rows-1', state.open);
+      $('#workspace').classList.toggle('grid-rows-1', !state.open);
+      syncSelection();
+      $('#drawer-ticket').textContent = `${ticket.id} · ${ticket.title}`;
+      $('#drawer-path').textContent = `~/.agent-fleet/worktrees/${ticket.id} · ${ticket.branch}`;
+      const terminal = $('#terminal-text');
+      terminal.replaceChildren(...ticket.terminal.map((line, index) => {
+        const row = document.createElement('span');
+        row.className = `block min-h-[18px] ${index === 0 ? 'text-emerald-400' : line.startsWith('?') ? 'text-amber-300' : ''}`;
+        row.textContent = line;
+        if (line.startsWith('?')) {
+          const cursor = document.createElement('span');
+          cursor.className = 'text-amber-400 motion-safe:animate-pulse';
+          cursor.setAttribute('aria-hidden', 'true');
+          cursor.textContent = '▉';
+          row.append(cursor);
+        }
+        return row;
+      }));
+      $('#files').innerHTML = ticket.files.map(([file], index) => `<button data-action="file" data-index="${index}" aria-pressed="${index === state.file}" class="break-all rounded border border-zinc-800 px-1.5 py-0.5 text-left font-mono text-xs text-zinc-400 hover:text-zinc-100 aria-pressed:bg-zinc-800 aria-pressed:text-zinc-100">${file}</button>`).join('');
+      $('#diff-text').replaceChildren(...ticket.files[state.file].slice(1).map((line) => {
+        const row = document.createElement('span');
+        row.className = `block px-2 ${line.startsWith('+') ? 'bg-emerald-950/40 text-emerald-300' : line.startsWith('-') ? 'bg-rose-950/40 text-rose-300' : 'text-zinc-400'}`;
+        row.textContent = line;
+        return row;
+      }));
+      $('#drawer-actions').innerHTML = `${ticket.lane === 'needs-you' ? action('approve', "Approve &amp; Send 'y'", ticket.id) : ''}${action('verify', 'Run Verify', ticket.id)}${ticket.lane === 'ready' ? action('merge', 'Merge &amp; Prune', ticket.id) : ''}`;
+      renderLayout();
+      renderMode();
+    }
+
+    function renderLayout() {
+      $('#terminal').classList.toggle('hidden', state.view === 'diff');
+      $('#diff').classList.toggle('hidden', state.view === 'terminal');
+      $('#panes').classList.toggle('grid-rows-[55fr_45fr]', state.view === 'split');
+      $('#panes').classList.toggle('grid-rows-1', state.view !== 'split');
+      for (const button of $$('[data-view]')) button.setAttribute('aria-pressed', String(button.dataset.view === state.view));
+    }
+
+    function renderMode() {
+      $('#mode').textContent = state.passthrough ? 'PASSTHROUGH PTY [Ctrl+\\]' : 'NORMAL MODE';
+      $('#mode').setAttribute('aria-pressed', String(state.passthrough));
+      $('#footer-mode').textContent = state.passthrough ? 'PASSTHROUGH PTY' : 'NORMAL MODE';
+      $('#keys').textContent = state.passthrough ? 'Ctrl+\\ or Ctrl+Space: Exit simulated passthrough' : 'j/k: Navigate · Enter: Inspect · i: Focus PTY · 1/2/3: Layout · n: New Ticket';
+    }
+
+    function inspect(id) {
+      if (state.selected !== id) state.file = 0;
+      state.selected = id;
+      state.open = true;
+      state.passthrough = false;
+      rowButton(id).closest('details').open = true;
+      renderDrawer();
+    }
+
+    function closeDrawer() {
+      state.open = state.passthrough = false;
+      renderDrawer();
+      const button = rowButton(state.selected);
+      if (button && button.closest('details').open) button.focus();
+      else if (button) button.closest('details').querySelector('summary').focus();
+    }
+
+    function toggleMode() {
+      if (!state.open) return;
+      state.passthrough = !state.passthrough;
+      if (state.passthrough && state.view === 'diff') state.view = 'terminal';
+      renderLayout();
+      renderMode();
+      (state.passthrough ? $('#terminal') : $('#mode')).focus();
+    }
+
+    function approve(id) {
+      const ticket = tickets.find((entry) => entry.id === id);
+      if (ticket.lane !== 'needs-you') return;
+      ticket.lane = 'in-review';
+      ticket.summary = 'Approval sent · verifier queued';
+      ticket.command = '';
+      ticket.terminal = ['$ cargo test --workspace', 'Approval sent (simulation).', 'Verifier queued…'];
+      renderRows();
+      inspect(id);
+      rowButton(id).focus();
+      info(`${id} moved to In Review.`);
+    }
+
+    function renderPalette() {
+      const query = $('#palette-dialog input').value.trim().toLowerCase();
+      $('#palette-results').innerHTML = tickets.filter((ticket) => `${ticket.id} ${ticket.title} ${ticket.branch}`.toLowerCase().includes(query))
+        .map((ticket) => action('jump', `${ticket.id} · ${ticket.title}`, ticket.id)).join(' ') || '<p class="text-xs text-zinc-400">No matching tickets.</p>';
+    }
+
+    function openModal(id) {
+      if (state.passthrough) toggleMode();
+      $(id).showModal();
+    }
+
+    document.addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-action]');
+      if (!button) return;
+      const { action: key, id, view, index } = button.dataset;
+      switch (key) {
+        case 'inspect': inspect(id); break;
+        case 'close': closeDrawer(); break;
+        case 'layout':
+          if (state.passthrough) { state.passthrough = false; renderMode(); }
+          state.view = view;
+          renderLayout();
+          break;
+        case 'mode': toggleMode(); break;
+        case 'file': state.file = Number(index); renderDrawer(); $(`[data-action="file"][data-index="${index}"]`).focus(); break;
+        case 'approve': approve(id); break;
+        case 'reject': info(`${id}: rejection previewed. No bytes sent.`); break;
+        case 'verify': info(`${id}: verification previewed. No command ran.`); break;
+        case 'merge': info(`${id}: merge previewed. No Git operation ran.`); break;
+        case 'reply':
+        case 'critique':
+          if (id) inspect(id);
+          $('#message-heading').textContent = key === 'reply' ? `Reply to ${state.selected}` : `Critique for ${state.selected}`;
+          openModal('#message-dialog');
+          break;
+        case 'new': openModal('#new-dialog'); break;
+        case 'palette': $('#palette-dialog input').value = ''; renderPalette(); openModal('#palette-dialog'); break;
+        case 'jump': $('#palette-dialog').close(); inspect(id); rowButton(id).focus(); break;
+        case 'cancel': button.closest('dialog').close(); break;
+      }
+    });
+
+    $('#palette-dialog input').addEventListener('input', renderPalette);
+    for (const [form, message] of [['#new-form', 'Ticket previewed. No agent was launched.'], ['#message-form', 'Message previewed. No bytes sent.']]) {
+      $(form).addEventListener('submit', (event) => {
+        event.preventDefault();
+        info(message);
+        event.target.reset();
+        event.target.closest('dialog').close();
+      });
+    }
+
+    document.addEventListener('keydown', (event) => {
+      if ($('dialog[open]') || event.isComposing) return;
+      const key = event.key.toLowerCase();
+      if (state.passthrough) {
+        if (event.ctrlKey && (key === '\\' || key === ' ')) toggleMode();
+        else if (!event.ctrlKey && !event.metaKey && !event.altKey && key.length === 1) info('PTY input captured locally; no bytes sent.');
+        event.preventDefault();
+        return;
+      }
+      if (event.ctrlKey && key === 'k') {
+        event.preventDefault();
+        $('[data-action="palette"]').click();
+        return;
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (['j', 'k', 'arrowup', 'arrowdown'].includes(key)) {
+        const ordered = $$('[data-ticket]').map((row) => row.dataset.ticket);
+        const next = Math.max(0, Math.min(ordered.length - 1, ordered.indexOf(state.selected) + (['j', 'arrowdown'].includes(key) ? 1 : -1)));
+        if (state.open) inspect(ordered[next]);
+        else {
+          state.selected = ordered[next];
+          state.file = 0;
+          rowButton(state.selected).closest('details').open = true;
+          syncSelection();
+        }
+        rowButton(state.selected).focus();
+      } else if (['enter', ' '].includes(key) && !event.target.closest('button:not([data-action="inspect"]), summary')) {
+        const id = event.target.closest('[data-action="inspect"]')?.dataset.id ?? state.selected;
+        if (state.open && id === state.selected) closeDrawer(); else inspect(id);
+      } else if (key === 'escape' && state.open) closeDrawer();
+      else if (key === 'i' && state.open) toggleMode();
+      else if (key === 'n') openModal('#new-dialog');
+      else if (['1', '2', '3'].includes(key) && state.open) $$('[data-view]')[Number(key) - 1].click();
+      else if (key === 'y' && selected().lane === 'needs-you') approve(state.selected);
+      else if (key === 'x' && selected().lane === 'needs-you') $('[data-action="reject"]').click();
+      else if (key === 'r') {
+        $('#message-heading').textContent = `Reply to ${state.selected}`;
+        openModal('#message-dialog');
+      }
+      else if (key === 'm' && selected().lane === 'ready') info(`${state.selected}: merge previewed. No Git operation ran.`);
+      else return;
+      event.preventDefault();
+    });
+    renderRows();
+    renderDrawer();
+  </script>
+</body>
+</html>

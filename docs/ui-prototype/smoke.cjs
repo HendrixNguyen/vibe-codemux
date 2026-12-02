@@ -30,13 +30,16 @@ const { chromium } = require('playwright');
     assert.equal(await page.locator('body').evaluate((node) => getComputedStyle(node).backgroundColor), 'rgb(9, 9, 11)');
     assert.equal(await terminal.evaluate((node) => getComputedStyle(node).backgroundColor), 'rgb(5, 5, 7)');
     assert.match(await terminal.innerText(), /Allow running/);
+    await diff.getByRole('button', { name: /win_job\.rs/ }).click();
+    assert.match(await diff.innerText(), /job\.close/);
+    if (process.env.SCREENSHOT_PATH) await page.screenshot({ path: process.env.SCREENSHOT_PATH });
 
     await page.getByRole('button', { name: 'Terminal', exact: true }).click();
     assert.equal(await diff.isVisible(), false);
     await page.getByRole('button', { name: 'Git Diff', exact: true }).click();
     assert.equal(await terminal.isVisible(), false);
     await page.getByRole('button', { name: 'Split View', exact: true }).click();
-    await page.getByRole('button', { name: /Inspect T-103/ }).click();
+    await page.getByRole('button', { name: /^T-103/ }).click();
     assert.match(await terminal.innerText(), /14\/18/);
     assert.match(await diff.innerText(), /forward_auth/);
     await page.getByRole('button', { name: 'Close inspection drawer' }).click();
@@ -55,9 +58,10 @@ const { chromium } = require('playwright');
     assert.equal(await page.locator('[data-lane="needs-you"] [data-ticket]').count(), 0);
     assert.equal(await page.locator('[data-lane="in-review"] [data-ticket]').count(), 2);
     assert.match(await terminal.innerText(), /Approval sent/);
-    await page.getByRole('button', { name: /In Review/ }).click();
-    assert.equal(await page.getByRole('button', { name: /Inspect T-104/ }).isVisible(), false);
-    await page.getByRole('button', { name: /In Review/ }).click();
+    const reviewSummary = page.locator('[data-lane="in-review"] > summary');
+    await reviewSummary.click();
+    assert.equal(await page.getByRole('button', { name: /^T-104/ }).isVisible(), false);
+    await reviewSummary.click();
 
     await page.getByRole('button', { name: /New Ticket/ }).click();
     const modal = page.getByRole('dialog', { name: 'New ticket' });
@@ -78,6 +82,13 @@ const { chromium } = require('playwright');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     }
     assert.deepEqual(errors, []);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') });
+    for (const state of ['board and drawer', 'new ticket dialog']) {
+      if (state === 'new ticket dialog') await page.getByRole('button', { name: /New Ticket/ }).click();
+      const { violations } = await page.evaluate(() => window.axe.run());
+      assert.deepEqual(violations.map(({ id, nodes }) => [id, nodes.map((node) => node.target)]), [], state);
+    }
     console.log('AFM-7 browser smoke passed');
   } finally {
     await browser.close();
