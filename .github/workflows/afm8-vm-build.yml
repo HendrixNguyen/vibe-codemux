@@ -1,0 +1,37 @@
+name: AFM-8 VM build (temporary)
+
+on:
+  push:
+    branches: [experiments/afm-8-win-vm-build]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the reviewed daemon for the VM
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: b79bd1497508d6cbbf35d9595d4534b868fbb919
+      - name: Build with stable Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          cargo build -p daemon --bin fleet-daemon --locked
+      - name: Stage binary and checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory bundle | Out-Null
+          Copy-Item target/debug/fleet-daemon.exe bundle/
+          (Get-FileHash bundle/fleet-daemon.exe -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding ASCII bundle/fleet-daemon.sha256
+          git rev-parse HEAD | Set-Content -Encoding ASCII bundle/source-commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: afm8-verified-source-windows-x64
+          path: bundle/
+          retention-days: 3
+          if-no-files-found: error
