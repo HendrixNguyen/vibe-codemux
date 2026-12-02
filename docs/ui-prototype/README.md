@@ -10,6 +10,7 @@ Open [`index.html`](index.html) directly in a browser. No server, network, Rust 
 4. Open **New Ticket** and choose a harness and mode, then enter a prompt. **Preview ticket** closes the form and confirms no agent was launched. `Ctrl+K` opens the ticket search.
 5. Use `j`/`k` to navigate and `1`/`2`/`3` to switch layouts. Press `i` to enter simulated PTY mode; `Ctrl+Space` or `Ctrl+\` exits it. No terminal bytes are sent.
 6. Open **Agent usage** (always visible at desktop widths of 1280px or more) to inspect the lead agent and its workers. Each card shows total, input, and output tokens plus an estimated USD cost; selecting a card opens its ticket. The 45/55 layout applies to the space left of the sidebar. The estimate is `(input tokens × input rate + output tokens × output rate) / 1,000,000`. Counts and rates are simulated, not provider prices or actual charges.
+7. On desktop, the table, drawer, and docked usage sidebar scroll independently. Drag either vertical divider to resize the panes, or focus a divider and use the arrow keys. Double-click a divider (or press `Enter` while focused) to reset it. The browser remembers the widths when local storage is available.
 
 ## Dioxus handoff
 
@@ -29,5 +30,5 @@ NODE_PATH="$deps/node_modules" node docs/ui-prototype/smoke.cjs
 Set `CHROMIUM_PATH` to use an existing Chromium executable. Set `SCREENSHOT_PATH` to save the desktop viewport capture.
 
 - **RED `7d0a708`:** Chromium reported `ERR_FILE_NOT_FOUND` before the prototype existed.
-- **GREEN:** Chromium verified the Dark Carbon canvas and terminal colors, 48px/28px chrome, 45/55 and 55/45 splits, ticket and file selection, all drawer layouts, keyboard mode changes, approval transition, collapsible lanes, new ticket modal, and command palette. No horizontal page overflow at 1440px, 768px, or 375px; no console errors or network requests. Axe found no violations in the board/drawer and new-ticket dialog states tested. The sidebar checks cover cost totals, parent labels, linked selection, and smaller-screen open and close.
+- **GREEN:** Chromium verified the Dark Carbon canvas and terminal colors, 48px/28px chrome, 45/55 and 55/45 splits, ticket and file selection, all drawer layouts, keyboard mode changes, approval transition, collapsible lanes, new ticket modal, and command palette. No horizontal page overflow at 1440px, 768px, or 375px; no console errors or network requests. Axe found no violations in the board/drawer and new-ticket dialog states tested. The sidebar checks cover cost totals, parent labels, linked selection, and smaller-screen open and close. The smoke test also verifies keyboard and pointer resizing, restored widths after reload, and reset to defaults.
 - No screenshot baseline or manual screen-reader pass; the automated check is not a full accessibility or visual-regression audit.
