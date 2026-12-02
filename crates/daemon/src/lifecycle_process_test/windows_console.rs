@@ -1,12 +1,13 @@
 //! Opt-in probe for a classic Win32 console, not a Windows Terminal tab.
 
 use super::{DEADLINE, fixture_command, start_fixture_worker, wait_for};
+use std::env;
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::{io::AsRawHandle, process::CommandExt};
-use std::path::Path;
-use std::process::{Child, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,6 +33,8 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn PostMessageW(window: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
+    fn GetClassNameW(window: *mut c_void, name: *mut u16, capacity: i32) -> i32;
+    fn IsWindowVisible(window: *mut c_void) -> i32;
 }
 
 struct Launcher(Child);
@@ -50,13 +53,20 @@ impl Drop for Launcher {
 fn closing_a_win32_console_preserves_detached_worker_and_descendant() {
     let state = tempfile::tempdir().unwrap();
     let path = state.path();
+    let fixture = fixture_command("console-launcher", path);
+    let system_root = PathBuf::from(env::var_os("SystemRoot").expect("Windows SystemRoot"));
     let mut launcher = Launcher(
-        fixture_command("console-launcher", path)
+        Command::new(system_root.join("System32").join("conhost.exe"))
+            .arg(fixture.get_program())
+            .args(fixture.get_args())
+            .env(super::ROLE, "console-launcher")
+            .env(super::DIR, path)
             .creation_flags(CREATE_NEW_CONSOLE)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("open a disposable Win32 console"),
+            .expect("open a disposable classic console with conhost.exe"),
     );
     let ready = path.join("console-ready");
     let deadline = Instant::now() + DEADLINE;
@@ -73,6 +83,15 @@ fn closing_a_win32_console_preserves_detached_worker_and_descendant() {
         .parse::<usize>()
         .unwrap() as *mut c_void;
     assert!(launcher.0.try_wait().unwrap().is_none());
+    let mut class = [0_u16; 128];
+    // SAFETY: the controlled child published its HWND; the buffer fits the length passed.
+    let class_len = unsafe { GetClassNameW(window, class.as_mut_ptr(), 128) } as usize;
+    // SAFETY: IsWindowVisible reads the state for the HWND published by the test child.
+    let visible = unsafe { IsWindowVisible(window) } != 0;
+    eprintln!(
+        "console class={:?}, visible={visible}",
+        String::from_utf16_lossy(&class[..class_len])
+    );
     // SAFETY: the controlled child published its own console window handle.
     assert_ne!(
         unsafe { PostMessageW(window, WM_CLOSE, 0, 0) },
@@ -85,7 +104,8 @@ fn closing_a_win32_console_preserves_detached_worker_and_descendant() {
     while launcher.0.try_wait().unwrap().is_none() {
         assert!(
             Instant::now() < deadline,
-            "WM_CLOSE did not close the launcher"
+            "WM_CLOSE did not exit conhost; close handler recorded {} byte(s)",
+            fs::metadata(path.join("close-event")).unwrap().len()
         );
         thread::sleep(Duration::from_millis(10));
     }

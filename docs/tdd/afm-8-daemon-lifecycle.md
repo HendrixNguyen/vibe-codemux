@@ -76,7 +76,7 @@ Each manual run leaves its temporary directory available for log inspection. Rem
 
 ## Automated Win32 console-close probe
 
-The separate **Windows console probe** workflow runs a bounded process-tree fixture on `windows-latest`. It creates a fresh classic console, posts `WM_CLOSE` to that window, requires the launcher to record `CTRL_CLOSE_EVENT` and exit, and checks that the detached worker and its actual descendant both complete work after the close. If the runner cannot deliver the close event, the probe fails explicitly rather than reporting a pass. It is not one of the required Rust checks and does not cover Windows Terminal/ConPTY tab closure or its Job Object policy.
+The separate **Windows console probe** workflow runs a bounded process-tree fixture on `windows-latest`. It starts the fixture in a disposable `conhost.exe` console, posts `WM_CLOSE` to that window, requires the launcher to record `CTRL_CLOSE_EVENT` and exit, and checks that the detached worker and its actual descendant both complete work after the close. If the runner cannot deliver the close event, the probe fails explicitly rather than reporting a pass. It is not one of the required Rust checks and does not cover Windows Terminal/ConPTY tab closure or its Job Object policy.
 
 To run the probe on a native Windows host with classic console support:
 
