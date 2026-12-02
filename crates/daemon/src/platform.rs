@@ -1,5 +1,5 @@
 use std::io;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static SHUTDOWN_SIGNAL: AtomicBool = AtomicBool::new(false);
@@ -22,7 +22,7 @@ mod native {
         fn signal(number: c_int, handler: extern "C" fn(c_int)) -> *mut c_void;
     }
 
-    pub fn detach(command: &mut Command) {
+    pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
         // SAFETY: setsid is async-signal-safe and the error path only reads errno.
         unsafe {
             command.pre_exec(|| {
@@ -32,6 +32,7 @@ mod native {
                 Ok(())
             });
         }
+        command.spawn()
     }
 
     pub fn install_shutdown_handlers(_detached: bool) -> io::Result<()> {
@@ -65,8 +66,19 @@ mod native {
         fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
     }
 
-    pub fn detach(command: &mut Command) {
-        command.creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB);
+    pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        match command
+            .creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+        {
+            // A host can prohibit job breakaway. Still detach from the console,
+            // but honor the enclosing job's lifetime in that case.
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                command.creation_flags(DETACHED_PROCESS).spawn()
+            }
+            result => result,
+        }
     }
 
     pub fn install_shutdown_handlers(detached: bool) -> io::Result<()> {
@@ -89,4 +101,4 @@ mod native {
     }
 }
 
-pub use native::{detach, install_shutdown_handlers};
+pub use native::{install_shutdown_handlers, spawn_detached};

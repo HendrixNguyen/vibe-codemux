@@ -123,9 +123,7 @@ fn launch(options: &Options) -> io::Result<()> {
     if let Some(duration) = options.run_for {
         command.arg("--run-for").arg(duration.as_secs().to_string());
     }
-    platform::detach(&mut command);
-    let mut child = command
-        .spawn()
+    let mut child = platform::spawn_detached(&mut command)
         .map_err(|error| io::Error::other(format!("cannot detach fleet-daemon: {error}")))?;
     match wait_for_startup(&mut child) {
         Ok(line) => report(format_args!("{line}")),
