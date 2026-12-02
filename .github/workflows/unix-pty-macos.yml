@@ -1,0 +1,38 @@
+name: Unix PTY macOS
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/unix-pty-macos.yml
+      - Cargo.lock
+      - crates/daemon/Cargo.toml
+      - crates/daemon/src/lib.rs
+      - crates/daemon/src/pty.rs
+      - crates/daemon/tests/unix_pty.rs
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/unix-pty-macos.yml
+      - Cargo.lock
+      - crates/daemon/Cargo.toml
+      - crates/daemon/src/lib.rs
+      - crates/daemon/src/pty.rs
+      - crates/daemon/tests/unix_pty.rs
+
+permissions:
+  contents: read
+
+jobs:
+  native-pty:
+    name: Unix PTY (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+      - name: Test real shell and TUI over native PTY
+        run: cargo test -p daemon --locked --test unix_pty -- --nocapture
