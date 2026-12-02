@@ -127,6 +127,51 @@ fn detached_worker_holds_lock_after_launcher_exits() {
 }
 
 #[test]
+fn stop_requests_graceful_shutdown_of_a_detached_worker() {
+    let state = tempdir().unwrap();
+    let idle = daemon(state.path()).arg("--stop").output().unwrap();
+    assert_eq!(stdout(&idle).trim(), "event=not_running", "{idle:?}");
+
+    // Bound the safety net, not the test: the test must observe an explicit
+    // shutdown before the worker's timer could fire.
+    let first = daemon(state.path())
+        .args(["--run-for", "30"])
+        .output()
+        .unwrap();
+    assert!(stdout(&first).contains("event=ready pid="), "{first:?}");
+
+    let stop = daemon(state.path()).arg("--stop").output().unwrap();
+    assert_eq!(stdout(&stop).trim(), "event=shutdown_requested", "{stop:?}");
+    let log = state.path().join("daemon.log");
+    eventually(|| {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("event=shutdown reason=requested")
+            && Lifecycle::try_acquire(state.path()).unwrap().is_some()
+    });
+    let again = daemon(state.path())
+        .args(["--foreground", "--run-for", "0"])
+        .output()
+        .unwrap();
+    assert!(stdout(&again).contains("event=ready pid="), "{again:?}");
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .trim_end()
+            .ends_with("event=shutdown reason=run_for_elapsed")
+    );
+
+    // A request left behind by an interrupted prior worker must not stop a new one.
+    fs::write(state.path().join("daemon.stop"), "").unwrap();
+    let restart = daemon(state.path())
+        .args(["--foreground", "--run-for", "0"])
+        .output()
+        .unwrap();
+    assert!(stdout(&restart).contains("event=ready pid="), "{restart:?}");
+    assert!(!state.path().join("daemon.stop").exists());
+}
+
+#[test]
 fn detached_launcher_reports_worker_startup_failure_and_releases_lock() {
     let state = tempdir().unwrap();
     let log_path = state.path().join("daemon.log");

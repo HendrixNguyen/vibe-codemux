@@ -1,5 +1,8 @@
 mod platform;
 
+#[cfg(test)]
+mod lifecycle_process_test;
+
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
@@ -21,6 +24,7 @@ enum Mode {
     Launch,
     Foreground,
     Worker,
+    Stop,
 }
 
 struct Options {
@@ -33,7 +37,9 @@ fn main() -> ExitCode {
     let options = match parse_options() {
         Ok(Some(options)) => options,
         Ok(None) => {
-            println!("Usage: fleet-daemon [--state-dir PATH] [--foreground] [--run-for SECONDS]");
+            println!(
+                "Usage: fleet-daemon [--state-dir PATH] [--foreground | --stop] [--run-for SECONDS]"
+            );
             return ExitCode::SUCCESS;
         }
         Err(error) => {
@@ -45,6 +51,7 @@ fn main() -> ExitCode {
     let result = match options.mode {
         Mode::Launch => launch(&options),
         Mode::Foreground | Mode::Worker => serve(&options),
+        Mode::Stop => request_stop(&options.state_dir),
     };
     if let Err(error) = result {
         let message = error.to_string();
@@ -67,6 +74,7 @@ fn parse_options() -> io::Result<Option<Options>> {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(None),
             Some("--foreground") if mode == Mode::Launch => mode = Mode::Foreground,
+            Some("--stop") if mode == Mode::Launch => mode = Mode::Stop,
             Some("--daemon-worker") if mode == Mode::Launch => mode = Mode::Worker,
             Some("--state-dir") => {
                 state_dir = Some(PathBuf::from(next_value(&mut args, "--state-dir")?));
@@ -90,6 +98,12 @@ fn parse_options() -> io::Result<Option<Options>> {
                 ));
             }
         }
+    }
+    if mode == Mode::Stop && run_for.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--stop cannot be combined with --run-for",
+        ));
     }
     let state_dir = state_dir
         .or_else(|| env::home_dir().map(|home| home.join(".agent-fleet")))
@@ -123,10 +137,17 @@ fn launch(options: &Options) -> io::Result<()> {
     if let Some(duration) = options.run_for {
         command.arg("--run-for").arg(duration.as_secs().to_string());
     }
-    let mut child = platform::spawn_detached(&mut command)
+    let (mut child, inherited_job) = platform::spawn_detached(&mut command)
         .map_err(|error| io::Error::other(format!("cannot detach fleet-daemon: {error}")))?;
     match wait_for_startup(&mut child) {
-        Ok(line) => report(format_args!("{line}")),
+        Ok(line) => {
+            if inherited_job && line.starts_with("event=ready ") {
+                eprintln!(
+                    "event=warning reason=job_breakaway_denied message=\"worker detached from console but may stop if the host terminates its job\""
+                );
+            }
+            report(format_args!("{line}"))
+        }
         Err(error) => {
             let _ = child.kill();
             let _ = child.wait();
@@ -180,6 +201,12 @@ fn serve(options: &Options) -> io::Result<()> {
     else {
         return report(format_args!("event=already_running"));
     };
+    // This worker owns both the startup gate and the lifetime lock. An old
+    // request can only refer to an earlier worker and must not stop this one.
+    let stop_path = options.state_dir.join("daemon.stop");
+    if stop_requested(&stop_path)? {
+        fs::remove_file(&stop_path)?;
+    }
     platform::install_shutdown_handlers(detached)?;
     let log_path = options.state_dir.join("daemon.log");
     let mut log = File::options()
@@ -208,7 +235,7 @@ fn serve(options: &Options) -> io::Result<()> {
         if platform::shutdown_requested() {
             break "signal";
         }
-        if shutdown.is_requested() {
+        if shutdown.is_requested() || stop_requested(&stop_path)? {
             break "requested";
         }
         let pause = if let Some(duration) = options.run_for {
@@ -223,6 +250,34 @@ fn serve(options: &Options) -> io::Result<()> {
         thread::sleep(pause);
     };
     trace(&mut log, format_args!("event=shutdown reason={reason}"))
+}
+
+fn request_stop(state_dir: &Path) -> io::Result<()> {
+    // The same gate protects startup from racing with stop requests.
+    let _startup = lock_startup(state_dir)?;
+    if Lifecycle::try_acquire(state_dir)?.is_some() {
+        return report(format_args!("event=not_running"));
+    }
+
+    let path = state_dir.join("daemon.stop");
+    match File::options().write(true).create_new(true).open(&path) {
+        Ok(_) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && stop_requested(&path)? => (),
+        Err(error) => return Err(error),
+    }
+    report(format_args!("event=shutdown_requested"))
+}
+
+fn stop_requested(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} must be a regular shutdown request file", path.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn lock_startup(state_dir: &Path) -> io::Result<File> {

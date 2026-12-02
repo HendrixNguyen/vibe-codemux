@@ -22,7 +22,7 @@ mod native {
         fn signal(number: c_int, handler: extern "C" fn(c_int)) -> *mut c_void;
     }
 
-    pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
+    pub fn spawn_detached(command: &mut Command) -> io::Result<(Child, bool)> {
         // SAFETY: setsid is async-signal-safe and the error path only reads errno.
         unsafe {
             command.pre_exec(|| {
@@ -32,7 +32,7 @@ mod native {
                 Ok(())
             });
         }
-        command.spawn()
+        command.spawn().map(|child| (child, false))
     }
 
     pub fn install_shutdown_handlers(_detached: bool) -> io::Result<()> {
@@ -69,7 +69,7 @@ mod native {
         fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
     }
 
-    pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
+    pub fn spawn_detached(command: &mut Command) -> io::Result<(Child, bool)> {
         const ERROR_ACCESS_DENIED: i32 = 5;
         // CreateProcess can inherit the launcher's original stdout/stderr
         // handles even though the child has its own stdio configured. If these
@@ -81,10 +81,11 @@ mod native {
         {
             // A host can prohibit job breakaway. Still detach from the console,
             // but honor the enclosing job's lifetime in that case.
-            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                command.creation_flags(DETACHED_PROCESS).spawn()
-            }
-            result => result,
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => command
+                .creation_flags(DETACHED_PROCESS)
+                .spawn()
+                .map(|child| (child, true)),
+            result => result.map(|child| (child, false)),
         }
     }
 

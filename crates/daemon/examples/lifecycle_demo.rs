@@ -23,8 +23,8 @@ fn main() -> io::Result<()> {
         command
     };
 
-    // The detached daemon is the fixture. It stays idle and shuts itself down.
-    let first = run(daemon().args(["--run-for", "3"]))?;
+    // A timer is only a cleanup safety net if the demo fails early.
+    let first = run(daemon().args(["--run-for", "10"]))?;
     if !first.starts_with("event=ready pid=") {
         return Err(io::Error::other(format!("expected readiness, got {first}")));
     }
@@ -35,13 +35,23 @@ fn main() -> io::Result<()> {
         )));
     }
 
+    let stop = run(daemon().arg("--stop"))?;
+    if stop != "event=shutdown_requested" {
+        return Err(io::Error::other(format!(
+            "expected a stop request, got {stop}"
+        )));
+    }
     wait_for_shutdown(state.path())?;
+    let log = state.path().join("daemon.log");
+    if !fs::read_to_string(&log)?.contains("event=shutdown reason=requested") {
+        return Err(io::Error::other("worker did not stop on request"));
+    }
     let restart = run(daemon().args(["--foreground", "--run-for", "0"]))?;
     if !restart.starts_with("event=ready pid=") {
         return Err(io::Error::other(format!("expected restart, got {restart}")));
     }
     println!("Restarted using the same state directory. Trace:");
-    print!("{}", fs::read_to_string(state.path().join("daemon.log"))?);
+    print!("{}", fs::read_to_string(log)?);
     Ok(())
 }
 
@@ -51,6 +61,9 @@ fn run(command: &mut Command) -> io::Result<String> {
         return Err(io::Error::other(
             String::from_utf8_lossy(&output.stderr).into_owned(),
         ));
+    }
+    if !output.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
     }
     let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     println!("{line}");
