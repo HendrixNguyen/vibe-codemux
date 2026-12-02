@@ -9,8 +9,14 @@ path = "src/main.rs"
 
 [dependencies]
 core-protocol = { path = "../core-protocol" }
+interprocess = { version = "2.4.11", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
 
 [dev-dependencies]
 tempfile = "3"
