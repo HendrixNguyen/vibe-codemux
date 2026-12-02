@@ -39,6 +39,9 @@ const { chromium } = require('playwright');
     assert.match(await codex.innerText(), /20,000 input · 4,000 output/);
     assert.match(await codex.innerText(), /\$0\.0800/);
     assert.match(await codex.innerText(), /Subagent of T-101/);
+    assert.match(await codex.innerText(), /Context usage\s+14\.4%\s+18,400 \/ 128,000 tokens/);
+    const lead = usage.getByRole('button', { name: /T-101.*Claude Code/ });
+    assert.match(await lead.innerText(), /Context usage\s+86%\s+86,000 \/ 100,000 tokens\s+Near limit/);
     assert.equal(await codex.getAttribute('aria-current'), 'true');
 
     const boardDivider = page.getByRole('separator', { name: 'Ticket table width' });
