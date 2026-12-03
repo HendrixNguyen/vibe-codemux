@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use daemon::local_ipc::viewport::{ViewportServer, viewport_endpoint};
 use daemon::local_ipc::{DEFAULT_ENDPOINT, IpcServer};
 use daemon::{Lifecycle, Shutdown};
 
@@ -276,6 +277,18 @@ fn serve(options: &Options) -> io::Result<()> {
                 options.ipc_endpoint
             ))
         })?;
+    let viewport = runtime
+        .block_on(async { ViewportServer::bind(&options.ipc_endpoint) })
+        .map_err(|error| {
+            io::Error::other(format!(
+                "cannot bind viewport endpoint {:?}: {error}",
+                viewport_endpoint(&options.ipc_endpoint)
+            ))
+        })?;
+    #[cfg(feature = "ipc-demo")]
+    if options.ipc_demo {
+        ipc_demo::seed_viewport(&viewport.registry())?;
+    }
     trace(
         &mut log,
         format_args!(
@@ -296,17 +309,51 @@ fn serve(options: &Options) -> io::Result<()> {
     let demo = options.ipc_demo.then(|| server.publisher());
     let result = runtime.block_on(async {
         let shutdown = wait_for_shutdown(&shutdown, &stop_path, options.run_for);
-        let mut reason = None;
-        server
-            .run(async {
-                #[cfg(feature = "ipc-demo")]
-                if let Some(publisher) = demo {
-                    reason = Some(ipc_demo::run(publisher, shutdown).await);
-                    return;
+        #[cfg(feature = "ipc-demo")]
+        let shutdown = async {
+            if let Some(publisher) = demo {
+                ipc_demo::run(publisher, shutdown).await
+            } else {
+                shutdown.await
+            }
+        };
+
+        let (stop, mut shutdown_stop) = tokio::sync::watch::channel(());
+        let mut control_stop = shutdown_stop.clone();
+        let mut viewport_stop = shutdown_stop.clone();
+        // A listener error also signals shutdown, so its peer cancels and
+        // joins all clients before the daemon releases the instance lock.
+        let (control_result, viewport_result, reason) = tokio::join!(
+            async {
+                let result = server
+                    .run(async {
+                        let _ = control_stop.changed().await;
+                    })
+                    .await;
+                stop.send_replace(());
+                result
+            },
+            async {
+                let result = viewport
+                    .run(async {
+                        let _ = viewport_stop.changed().await;
+                    })
+                    .await;
+                stop.send_replace(());
+                result
+            },
+            async {
+                tokio::select! {
+                    reason = shutdown => {
+                        stop.send_replace(());
+                        Some(reason)
+                    }
+                    _ = shutdown_stop.changed() => None,
                 }
-                reason = Some(shutdown.await);
-            })
-            .await?;
+            },
+        );
+        control_result?;
+        viewport_result?;
         reason.ok_or_else(|| io::Error::other("IPC ended without a shutdown reason"))?
     });
 

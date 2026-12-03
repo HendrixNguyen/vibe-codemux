@@ -7,8 +7,9 @@ use std::time::Duration;
 use core_protocol::{
     ControlMessage, ServerEvent, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
 };
+use daemon::local_ipc::viewport::{ViewportServer, viewport_endpoint};
 use daemon::local_ipc::{EventPublisher, IpcServer, MAX_EVENT_BYTES};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -290,6 +291,12 @@ async fn detached_daemon_publishes_to_three_clients_and_stops_cleanly() {
     assert!(launch.status.success(), "{launch:?}");
     assert!(String::from_utf8_lossy(&launch.stdout).contains("event=ready pid="));
 
+    let viewport_name = viewport_endpoint(&endpoint.name);
+    let mut viewport_client = connect(&viewport_name).await;
+    viewport_client.write_all(b"AFM-13\n").await.unwrap();
+    let frame = viewport::snapshot(&mut viewport_client).await;
+    assert!(viewport::contains(&frame, "Compiling viewport-fixture"));
+
     let (mut first, mut second, mut third) = tokio::join!(
         connect(&endpoint.name),
         connect(&endpoint.name),
@@ -328,6 +335,9 @@ async fn detached_daemon_publishes_to_three_clients_and_stops_cleanly() {
     })
     .await
     .unwrap();
+    viewport::expect_closed(&mut viewport_client).await;
+    drop(viewport_client);
+    assert!(ViewportServer::bind(&endpoint.name).is_ok());
     #[cfg(unix)]
     assert!(!std::path::Path::new(&endpoint.name).exists());
     assert!(IpcServer::bind(&endpoint.name).is_ok());
@@ -396,4 +406,238 @@ async fn unix_crash_fixture() {
     let _server = IpcServer::bind(path).unwrap();
     // Exit without running destructors, like a daemon crash after binding.
     std::process::exit(0);
+}
+
+mod viewport {
+    use super::*;
+    use bytes::BytesMut;
+    use core_protocol::{ViewportCodec, Vt100Snapshot};
+    use tokio_util::codec::Decoder;
+
+    pub(super) async fn snapshot(client: &mut BufReader<Client>) -> Vt100Snapshot {
+        timeout(DEADLINE, async {
+            let prefix = client.read_u32().await.unwrap();
+            // AFM-12 reserves the high bit for the extended frame header.
+            let size = prefix & 0x7fff_ffff;
+            assert!(size <= 1024 * 1024);
+            let mut frame = BytesMut::from(prefix.to_be_bytes().as_slice());
+            frame.resize(4 + size as usize, 0);
+            client.read_exact(&mut frame[4..]).await.unwrap();
+            let decoded = ViewportCodec::default()
+                .decode(&mut frame)
+                .unwrap()
+                .unwrap();
+            assert!(frame.is_empty());
+            decoded
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn expect_silent(client: &mut BufReader<Client>) {
+        assert!(
+            timeout(Duration::from_millis(50), client.fill_buf())
+                .await
+                .is_err()
+        );
+    }
+
+    pub(super) async fn expect_closed(client: &mut BufReader<Client>) {
+        let error = timeout(DEADLINE, client.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err();
+        // Closing a socket with unconsumed input (such as an attempted
+        // second subscription) can reset the connection rather than yield EOF.
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ),
+            "{error}"
+        );
+    }
+
+    pub(super) fn contains(snapshot: &Vt100Snapshot, text: &str) -> bool {
+        snapshot.rows.iter().any(|row| {
+            row.iter()
+                .map(|run| run.text.as_str())
+                .collect::<String>()
+                .contains(text)
+        })
+    }
+
+    #[tokio::test]
+    async fn native_viewport_delivers_latest_build_output_only_to_the_inspected_ticket() {
+        let control = Endpoint::private();
+        let endpoint = viewport_endpoint(&control.name);
+        let server = ViewportServer::bind(&control.name).unwrap();
+        let registry = server.registry();
+        let inspected = registry.register("AFM-13", 6, 80).unwrap();
+        let other = registry.register("AFM-other", 6, 80).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(&endpoint).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(server.run(async {
+            let _ = stopped.await;
+        }));
+        let mut client = connect(&endpoint).await;
+        other.feed(b"other ticket before subscription").unwrap();
+        expect_silent(&mut client).await;
+
+        client.write_all(b"AFM-13\n").await.unwrap();
+        snapshot(&mut client).await;
+        for index in 0..20_000 {
+            let line = format!("\x1b[32m   Compiling\x1b[0m fixture-crate-{index} v0.1.0\r\n");
+            inspected.feed(line.as_bytes()).unwrap();
+            other.feed(line.as_bytes()).unwrap();
+        }
+        inspected
+            .feed(b"\x1b[4m    Finished dev profile [unoptimized]\x1b[0m\x1b[?25l")
+            .unwrap();
+        other.feed(b"private output of other ticket").unwrap();
+        let latest = snapshot(&mut client).await;
+        assert!(contains(&latest, "Finished dev profile"));
+        assert!(!latest.cursor_visible);
+        assert!(latest.rows.iter().flatten().any(|run| run.underline));
+        assert!(!contains(&latest, "private output"));
+        // An update to the other ticket alone must send no bytes to this client.
+        other.feed(b"\r\nother ticket only").unwrap();
+        expect_silent(&mut client).await;
+
+        // Sending a second subscription closes this connection.
+        client.write_all(b"AFM-other\n").await.unwrap();
+        expect_closed(&mut client).await;
+        drop(client);
+        let mut reconnected = connect(&endpoint).await;
+        reconnected.write_all(b"AFM-other\n").await.unwrap();
+        let latest = snapshot(&mut reconnected).await;
+        assert!(contains(&latest, "other ticket only"));
+        assert!(!contains(&latest, "Finished dev profile"));
+        inspected.resize(4, 40).unwrap();
+        expect_silent(&mut reconnected).await;
+
+        stop_server(stop, task).await;
+        expect_closed(&mut reconnected).await;
+        drop(reconnected);
+        #[cfg(unix)]
+        assert!(!std::path::Path::new(&endpoint).exists());
+        assert!(ViewportServer::bind(&control.name).is_ok());
+    }
+
+    #[tokio::test]
+    async fn native_viewport_rate_stays_at_most_sixty_under_sustained_output() {
+        let control = Endpoint::private();
+        let endpoint = viewport_endpoint(&control.name);
+        let server = ViewportServer::bind(&control.name).unwrap();
+        let ticket = server.registry().register("build", 3, 80).unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(server.run(async {
+            let _ = stopped.await;
+        }));
+        let mut client = connect(&endpoint).await;
+        client.write_all(b"build\n").await.unwrap();
+        snapshot(&mut client).await;
+        let producer = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            for sequence in 0..2_000 {
+                tick.tick().await;
+                let build = format!("\r\n\x1b[32m   Compiling\x1b[0m fixture-crate-{sequence}");
+                ticket.feed(build.as_bytes()).unwrap();
+            }
+        });
+        let mut count = 0;
+        assert!(
+            timeout(Duration::from_secs(1), async {
+                loop {
+                    let frame = snapshot(&mut client).await;
+                    assert!(contains(&frame, "Compiling fixture-crate-"));
+                    count += 1;
+                    assert!(
+                        count <= 60,
+                        "received {count} frames before one second elapsed"
+                    );
+                }
+            })
+            .await
+            .is_err()
+        );
+        assert!(
+            count >= 2,
+            "sustained stream must deliver updates, received {count}"
+        );
+        eprintln!(
+            "Native viewport: {count} frames in one second under sustained build output (limit 60)."
+        );
+        producer.abort();
+        let _ = producer.await;
+        stop_server(stop, task).await;
+    }
+
+    #[tokio::test]
+    async fn bounded_handshake_closes_unknown_oversized_and_idle_clients() {
+        let control = Endpoint::private();
+        let endpoint = viewport_endpoint(&control.name);
+        let server = ViewportServer::bind(&control.name).unwrap();
+        let registry = server.registry();
+        let valid = "x".repeat(128);
+        registry.register(&valid, 2, 20).unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(server.run(async {
+            let _ = stopped.await;
+        }));
+
+        let mut idle = connect(&endpoint).await;
+        let mut unknown = connect(&endpoint).await;
+        unknown.write_all(b"unknown\n").await.unwrap();
+        expect_closed(&mut unknown).await;
+        let mut oversized = connect(&endpoint).await;
+        oversized.write_all(&[b'x'; 129]).await.unwrap();
+        expect_closed(&mut oversized).await;
+        let mut client = connect(&endpoint).await;
+        client
+            .write_all(format!("{valid}\n").as_bytes())
+            .await
+            .unwrap();
+        snapshot(&mut client).await;
+        expect_closed(&mut idle).await;
+
+        stop_server(stop, task).await;
+    }
+
+    #[tokio::test]
+    async fn occupied_viewport_prevents_readiness_and_releases_control_and_instance_lock() {
+        let control = Endpoint::private();
+        let state = control._directory.path().join("daemon-state");
+        let viewport = ViewportServer::bind(&control.name).unwrap();
+        let failed = daemon_command(&control, &state)
+            .args(["--foreground", "--run-for", "0"])
+            .output()
+            .unwrap();
+        assert!(
+            !failed.status.success() && failed.stdout.is_empty(),
+            "{failed:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("cannot bind viewport endpoint"),
+            "{failed:?}"
+        );
+        assert!(daemon::Lifecycle::try_acquire(&state).unwrap().is_some());
+        assert!(IpcServer::bind(&control.name).is_ok());
+
+        drop(viewport);
+        let restart = daemon_command(&control, &state)
+            .args(["--foreground", "--run-for", "0"])
+            .output()
+            .unwrap();
+        assert!(restart.status.success(), "{restart:?}");
+        assert!(String::from_utf8_lossy(&restart.stdout).contains("event=ready pid="));
+        let _lock = daemon::Lifecycle::try_acquire(&state).unwrap().unwrap();
+        assert!(ViewportServer::bind(&control.name).is_ok());
+    }
 }
