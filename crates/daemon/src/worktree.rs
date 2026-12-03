@@ -1,0 +1,311 @@
+//! Provision a ticket branch and linked worktree in a local Git repository.
+
+use std::{
+    env,
+    error::Error,
+    fmt, fs,
+    io::{self, Write},
+    path::{Component, Path, PathBuf},
+};
+
+use core_protocol::ProjectConfig;
+use git2::{ErrorCode, Reference, Repository};
+use sha2::{Digest, Sha256};
+
+type Cause = Box<dyn Error + Send + Sync>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProvisionedWorktree {
+    pub branch: String,
+    pub path: PathBuf,
+}
+
+/// The provisioning error, with diagnostics for any rollback steps that failed.
+#[derive(Debug)]
+pub struct ProvisionError {
+    cause: Cause,
+    cleanup: Vec<String>,
+}
+
+impl ProvisionError {
+    pub fn cleanup_failures(&self) -> &[String] {
+        &self.cleanup
+    }
+}
+
+impl fmt::Display for ProvisionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.cause)?;
+        for failure in &self.cleanup {
+            write!(f, "; rollback failed: {failure}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for ProvisionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+/// Read the primary checkout's project config and provision from its local base branch.
+/// Pass a root to override `~/.agent-fleet/worktrees`. The ticket ID has the form
+/// `T-104` and the slug consists of lowercase ASCII letters, digits, and hyphens.
+pub fn provision(
+    repo_path: &Path,
+    ticket_id: &str,
+    slug: &str,
+    root: Option<&Path>,
+) -> Result<ProvisionedWorktree, ProvisionError> {
+    provision_with(repo_path, ticket_id, slug, root, |_, _| Ok(()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    Branch,
+    Metadata,
+}
+
+pub(crate) fn provision_with(
+    repo_path: &Path,
+    ticket_id: &str,
+    slug: &str,
+    root: Option<&Path>,
+    checkpoint: impl Fn(Stage, &Path) -> io::Result<()>,
+) -> Result<ProvisionedWorktree, ProvisionError> {
+    let repo = Repository::open(repo_path).map_err(|cause| ProvisionError {
+        cause: cause.into(),
+        cleanup: Vec::new(),
+    })?;
+    let mut owned = Acquired::default();
+    provision_inner(&repo, ticket_id, slug, root, checkpoint, &mut owned).map_err(|cause| {
+        ProvisionError {
+            cause,
+            cleanup: owned.rollback(),
+        }
+    })
+}
+
+fn provision_inner<'repo>(
+    repo: &'repo Repository,
+    ticket_id: &str,
+    slug: &str,
+    root: Option<&Path>,
+    checkpoint: impl Fn(Stage, &Path) -> io::Result<()>,
+    owned: &mut Acquired<'repo>,
+) -> Result<ProvisionedWorktree, Cause> {
+    let valid_id = ticket_id.strip_prefix("T-").is_some_and(|number| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    if !valid_id {
+        return Err(invalid("ticket ID must have the form T-104").into());
+    }
+    if slug.is_empty()
+        || !slug
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(
+            invalid("slug must contain lowercase ASCII letters, digits, or hyphens").into(),
+        );
+    }
+
+    let checkout = repo
+        .workdir()
+        .filter(|_| !repo.is_worktree())
+        .ok_or_else(|| invalid("worktree provisioning requires a primary checkout"))?
+        .canonicalize()?;
+    let git_dir = repo.commondir().canonicalize()?;
+    let branch = format!("fleet/{}-{slug}", ticket_id.to_ascii_lowercase());
+    let head = format!("refs/heads/{branch}");
+    if repo.find_reference("HEAD")?.symbolic_target()? == Some(head.as_str()) {
+        return Err(invalid("ticket branch is already selected by the primary checkout").into());
+    }
+    let config = ProjectConfig::load(&checkout)?;
+    let base_ref = format!("refs/heads/{}", config.base_branch);
+    if !Reference::is_valid_name(&base_ref) {
+        return Err(invalid("invalid configured base branch").into());
+    }
+    let base = repo
+        .find_reference(&base_ref)?
+        .target()
+        .ok_or_else(|| invalid("configured base branch must point directly to a local commit"))?;
+    let commit = repo.find_commit(base)?;
+
+    let default_root;
+    let root = match root {
+        Some(root) => root,
+        None => {
+            default_root = env::home_dir()
+                .ok_or_else(|| io::Error::other("home directory unavailable"))?
+                .join(".agent-fleet")
+                .join("worktrees");
+            &default_root
+        }
+    };
+    if root
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(invalid("worktree root cannot contain parent traversal").into());
+    }
+    let root = std::path::absolute(root)?;
+    let forbidden = [checkout.as_path(), git_dir.as_path()];
+    let root = create_root(&root, &forbidden)?;
+    let repo_hash = format!(
+        "{:x}",
+        Sha256::digest(checkout.as_os_str().as_encoded_bytes())
+    );
+    let parent = create_child_directory(&root, &repo_hash, &forbidden)?;
+    let path = parent.join(ticket_id);
+    let metadata_parent = create_child_directory(&git_dir, "worktrees", &[])?;
+    let metadata = metadata_parent.join(ticket_id);
+    let worktree_link = git_path(&metadata)?;
+    let metadata_link = git_path(&path.join(".git"))?;
+
+    let reference = repo.branch(&branch, &commit, false)?;
+    // The original reference carries the expected object ID for compare-and-delete.
+    owned.branch = Some(reference.into_reference());
+    checkpoint(Stage::Branch, &path)?;
+
+    // Reserve both leaf directories exclusively. libgit2's worktree_add does
+    // not expose which of these directories it created when an error occurs.
+    fs::create_dir(&path)?;
+    owned.checkout = Some(path.clone());
+    fs::create_dir(&metadata)?;
+    owned.metadata = Some(metadata.clone());
+
+    write_git_file(&metadata.join("commondir"), b"", b"../..")?;
+    write_git_file(&metadata.join("gitdir"), b"", &metadata_link)?;
+    write_git_file(&metadata.join("HEAD"), b"ref: ", head.as_bytes())?;
+    write_git_file(&path.join(".git"), b"gitdir: ", &worktree_link)?;
+    checkpoint(Stage::Metadata, &path)?;
+
+    let linked = Repository::open(&path)?;
+    linked.checkout_head(None)?;
+    repo.find_worktree(ticket_id)?.validate()?;
+    Ok(ProvisionedWorktree { branch, path })
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn outside(path: &Path, forbidden: &[&Path]) -> io::Result<()> {
+    if forbidden.iter().any(|parent| path.starts_with(parent)) {
+        return Err(invalid(
+            "worktree location must be outside the primary checkout and Git directory",
+        ));
+    }
+    Ok(())
+}
+
+fn create_root(path: &Path, forbidden: &[&Path]) -> io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(canonical) if canonical.is_dir() => {
+            outside(&canonical, forbidden)?;
+            Ok(canonical)
+        }
+        Ok(_) => Err(invalid("worktree root must be a directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or(error)?;
+            let name = path
+                .file_name()
+                .ok_or_else(|| invalid("invalid worktree root"))?;
+            let parent = create_root(parent, forbidden)?;
+            create_child_directory(&parent, name, forbidden)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn create_child_directory(
+    parent: &Path,
+    name: impl AsRef<Path>,
+    forbidden: &[&Path],
+) -> io::Result<PathBuf> {
+    let dir = parent.join(name);
+    outside(&dir, forbidden)?;
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(&dir)?;
+    let canonical = dir.canonicalize()?;
+    if !metadata.is_dir()
+        || canonical.parent() != Some(parent)
+        || canonical.file_name() != dir.file_name()
+    {
+        return Err(invalid(
+            "worktree directory must be a regular directory at the expected path",
+        ));
+    }
+    outside(&canonical, forbidden)?;
+    Ok(canonical)
+}
+
+fn git_path(path: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    let bytes = path.as_os_str().as_encoded_bytes().to_vec();
+
+    #[cfg(windows)]
+    let bytes = {
+        let path = path
+            .to_str()
+            .ok_or_else(|| invalid("Git paths must be valid Unicode on Windows"))?;
+        let path = path.replace('\\', "/");
+        if let Some(unc) = path.strip_prefix("//?/UNC/") {
+            format!("//{unc}").into_bytes()
+        } else {
+            path.strip_prefix("//?/")
+                .unwrap_or(&path)
+                .as_bytes()
+                .to_vec()
+        }
+    };
+
+    if bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n' | 0)) {
+        return Err(invalid(
+            "Git worktree paths cannot include line breaks or NUL",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn write_git_file(path: &Path, prefix: &[u8], value: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create_new(path)?;
+    file.write_all(prefix)?;
+    file.write_all(value)?;
+    file.write_all(b"\n")
+}
+
+#[derive(Default)]
+struct Acquired<'repo> {
+    branch: Option<Reference<'repo>>,
+    checkout: Option<PathBuf>,
+    metadata: Option<PathBuf>,
+}
+
+impl Acquired<'_> {
+    fn rollback(self) -> Vec<String> {
+        let mut failures = Vec::new();
+        for path in [self.metadata, self.checkout].into_iter().flatten() {
+            if let Err(error) = fs::remove_dir_all(&path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                failures.push(format!("remove {}: {error}", path.display()));
+            }
+        }
+        if let Some(mut branch) = self.branch {
+            let name = String::from_utf8_lossy(branch.name_bytes()).into_owned();
+            if let Err(error) = branch.delete()
+                && error.code() != ErrorCode::NotFound
+            {
+                failures.push(format!("delete {name}: {error}"));
+            }
+        }
+        failures
+    }
+}
