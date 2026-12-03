@@ -6,6 +6,10 @@ mod lifecycle;
 pub mod local_ipc;
 #[cfg(any(unix, windows))]
 pub mod pty;
+pub mod worktree;
 
 pub use harness_config::{HarnessConfigError, load_harnesses};
 pub use lifecycle::{Lifecycle, Shutdown};
+
+#[cfg(test)]
+mod worktree_tests;
