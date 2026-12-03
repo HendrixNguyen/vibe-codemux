@@ -2,3 +2,7 @@
 name = "state-engine"
 edition.workspace = true
 version.workspace = true
+
+[dependencies]
+core-protocol = { path = "../core-protocol" }
+vt100 = "0.18.1"

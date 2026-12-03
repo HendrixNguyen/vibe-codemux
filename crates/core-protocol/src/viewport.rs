@@ -7,6 +7,10 @@ const SNAPSHOT_HEADER_LEN: usize = 6;
 const RUN_HEADER_LEN: usize = 9;
 const BOLD: u8 = 1;
 const ITALIC: u8 = 2;
+const UNDERLINE: u8 = 4;
+const EXTENDED: u32 = 1 << 31;
+const LENGTH_MASK: u32 = EXTENDED - 1;
+const HIDDEN_CURSOR: u8 = 1;
 
 /// One contiguous run of UTF-8 terminal text with a shared style.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +19,7 @@ pub struct StyledRun {
     pub background: [u8; 3],
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
     pub text: String,
 }
 
@@ -23,15 +28,20 @@ pub struct StyledRun {
 pub struct Vt100Snapshot {
     pub cursor_x: u16,
     pub cursor_y: u16,
+    pub cursor_visible: bool,
     pub rows: Vec<Vec<StyledRun>>,
 }
 
 /// Length-prefixed binary viewport frames for Tokio's framed readers and writers.
 ///
-/// All integers are big-endian. A `u32` payload length (excluding the prefix)
-/// precedes `u16` cursor x, cursor y, and row count. Each row starts with a
-/// `u16` run count. Each run contains foreground RGB, background RGB, one
-/// flags byte (bit 0 bold, bit 1 italic), a `u16` UTF-8 byte count, and text.
+/// All integers are big-endian. The low 31 bits of the `u32` prefix give the
+/// payload length; the high bit denotes the extended format. The original
+/// header is `u16` cursor x, cursor y, and row count. Extended frames then
+/// have a flags byte (bit 0: cursor hidden); original frames have a visible
+/// cursor. Each row begins with a `u16` run count. Runs contain foreground
+/// RGB, background RGB, flags (bit 0 bold, bit 1 italic, extended bit 2
+/// underline), a `u16` UTF-8 byte count, and text. Original frames without
+/// underline and with a visible cursor retain their original bytes.
 /// Unknown flag bits and trailing payload bytes are invalid. A malformed frame
 /// is a stream error; callers should not try to resynchronize after one.
 #[derive(Debug, Clone)]
@@ -46,14 +56,16 @@ impl Default for ViewportCodec {
 }
 
 impl ViewportCodec {
-    /// Set the inclusive payload limit (prefix excluded) for reads and writes.
+    /// Set the inclusive payload limit (prefix excluded), capped at 2³¹ - 1.
     pub fn new(max_payload_len: u32) -> Self {
-        Self { max_payload_len }
+        Self {
+            max_payload_len: max_payload_len.min(LENGTH_MASK),
+        }
     }
 
-    fn encoded_size(&self, snapshot: &Vt100Snapshot) -> Result<u32, Error> {
+    fn encoded_size(&self, snapshot: &Vt100Snapshot, extended: bool) -> Result<u32, Error> {
         let limit = self.max_payload_len;
-        let mut size = SNAPSHOT_HEADER_LEN as u32;
+        let mut size = SNAPSHOT_HEADER_LEN as u32 + u32::from(extended);
         if size > limit {
             return Err(too_large(ErrorKind::InvalidInput));
         }
@@ -74,20 +86,31 @@ impl Encoder<Vt100Snapshot> for ViewportCodec {
     type Error = Error;
 
     fn encode(&mut self, snapshot: Vt100Snapshot, dst: &mut BytesMut) -> Result<(), Error> {
-        let size = self.encoded_size(&snapshot)?;
+        let extended =
+            !snapshot.cursor_visible || snapshot.rows.iter().flatten().any(|run| run.underline);
+        let size = self.encoded_size(&snapshot, extended)?;
         let frame_len = frame_len(size, ErrorKind::InvalidInput)?;
         dst.reserve(frame_len);
-        dst.put_u32(size);
+        dst.put_u32(if extended { size | EXTENDED } else { size });
         dst.put_u16(snapshot.cursor_x);
         dst.put_u16(snapshot.cursor_y);
         // encoded_size checked every count before the destination was changed.
         dst.put_u16(snapshot.rows.len() as u16);
+        if extended {
+            dst.put_u8(if snapshot.cursor_visible {
+                0
+            } else {
+                HIDDEN_CURSOR
+            });
+        }
         for row in snapshot.rows {
             dst.put_u16(row.len() as u16);
             for run in row {
                 dst.extend_from_slice(&run.foreground);
                 dst.extend_from_slice(&run.background);
-                let flags = u8::from(run.bold) | (u8::from(run.italic) << 1);
+                let flags = u8::from(run.bold)
+                    | (u8::from(run.italic) << 1)
+                    | (u8::from(run.underline) << 2);
                 dst.put_u8(flags);
                 dst.put_u16(run.text.len() as u16);
                 dst.extend_from_slice(run.text.as_bytes());
@@ -105,11 +128,13 @@ impl Decoder for ViewportCodec {
         let Some(prefix) = src.first_chunk::<PREFIX_LEN>() else {
             return Ok(None);
         };
-        let size = u32::from_be_bytes(*prefix);
+        let prefix = u32::from_be_bytes(*prefix);
+        let extended = prefix & EXTENDED != 0;
+        let size = prefix & LENGTH_MASK;
         if size > self.max_payload_len {
             return Err(too_large(ErrorKind::InvalidData));
         }
-        if size < SNAPSHOT_HEADER_LEN as u32 {
+        if size < SNAPSHOT_HEADER_LEN as u32 + u32::from(extended) {
             return Err(invalid("viewport payload is shorter than its header"));
         }
         let end = frame_len(size, ErrorKind::InvalidData)?;
@@ -117,7 +142,7 @@ impl Decoder for ViewportCodec {
         let Some(payload) = src.get(PREFIX_LEN..end) else {
             return Ok(None);
         };
-        let snapshot = decode_payload(payload)?;
+        let snapshot = decode_payload(payload, extended)?;
         src.advance(end);
         Ok(Some(snapshot))
     }
@@ -133,10 +158,19 @@ impl Decoder for ViewportCodec {
     }
 }
 
-fn decode_payload(mut payload: &[u8]) -> Result<Vt100Snapshot, Error> {
+fn decode_payload(mut payload: &[u8], extended: bool) -> Result<Vt100Snapshot, Error> {
     let cursor_x = read_u16(&mut payload)?;
     let cursor_y = read_u16(&mut payload)?;
     let row_count = usize::from(read_u16(&mut payload)?);
+    let mut cursor_visible = true;
+    if extended {
+        let [flags] = read_array(&mut payload)?;
+        if flags & !HIDDEN_CURSOR != 0 {
+            return Err(invalid("unknown viewport header flags"));
+        }
+        cursor_visible = flags & HIDDEN_CURSOR == 0;
+    }
+    let allowed_run_flags = BOLD | ITALIC | if extended { UNDERLINE } else { 0 };
     if row_count > payload.len() / 2 {
         return Err(invalid("viewport row count exceeds remaining payload"));
     }
@@ -151,7 +185,7 @@ fn decode_payload(mut payload: &[u8]) -> Result<Vt100Snapshot, Error> {
             let foreground = read_array(&mut payload)?;
             let background = read_array(&mut payload)?;
             let [flags] = read_array(&mut payload)?;
-            if flags & !(BOLD | ITALIC) != 0 {
+            if flags & !allowed_run_flags != 0 {
                 return Err(invalid("unknown viewport run flags"));
             }
             let len = usize::from(read_u16(&mut payload)?);
@@ -167,6 +201,7 @@ fn decode_payload(mut payload: &[u8]) -> Result<Vt100Snapshot, Error> {
                 background,
                 bold: flags & BOLD != 0,
                 italic: flags & ITALIC != 0,
+                underline: flags & UNDERLINE != 0,
                 text,
             });
         }
@@ -178,6 +213,7 @@ fn decode_payload(mut payload: &[u8]) -> Result<Vt100Snapshot, Error> {
     Ok(Vt100Snapshot {
         cursor_x,
         cursor_y,
+        cursor_visible,
         rows,
     })
 }
@@ -229,11 +265,13 @@ mod tests {
         let snapshot = |text: &str| Vt100Snapshot {
             cursor_x: 0,
             cursor_y: 0,
+            cursor_visible: true,
             rows: vec![vec![StyledRun {
                 foreground: [255, 255, 255],
                 background: [0, 0, 0],
                 bold: false,
                 italic: false,
+                underline: false,
                 text: text.into(),
             }]],
         };
