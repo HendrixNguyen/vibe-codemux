@@ -1,5 +1,4 @@
-//! Opt-in bounded fixture for the daemon IPC integration test. This event
-//! producer is not present in a normal fleet-daemon build.
+//! Opt-in control event and viewport fixtures for the daemon IPC tests.
 
 use std::future::Future;
 use std::io;
@@ -7,6 +6,12 @@ use std::time::Duration;
 
 use core_protocol::{ServerEvent, TaskTicket, TicketDiff, TicketLane, TicketTelemetry};
 use daemon::local_ipc::EventPublisher;
+use daemon::local_ipc::viewport::ViewportRegistry;
+
+pub(super) fn seed_viewport(registry: &ViewportRegistry) -> io::Result<()> {
+    let input = registry.register("AFM-13", 6, 80)?;
+    input.feed(b"\x1b[32m   Compiling viewport-fixture v0.1.0\x1b[0m\r\n")
+}
 
 pub(super) async fn run(
     publisher: EventPublisher,
