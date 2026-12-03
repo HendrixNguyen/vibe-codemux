@@ -3,16 +3,19 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::BorrowedFd;
-use std::sync::mpsc;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc as thread_channel;
 use std::thread;
 use std::time::Duration;
 
-use portable_pty::{Child, ExitStatus, native_pty_system};
-pub use portable_pty::{CommandBuilder, PtySize};
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+pub use portable_pty::PtySize;
+use portable_pty::native_pty_system;
+use rustix::fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl, open};
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
+use rustix::process::{ioctl_tiocsctty, setsid};
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, mpsc};
 
 const REAP_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -25,15 +28,9 @@ pub struct PtyExitEvent {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PtyExitOutcome {
-    Exited {
-        code: u32,
-        /// For a signaled child, `code` is the portable-pty fallback, not a
-        /// normal exit code. Do not infer the signal number from it.
-        signal: Option<String>,
-    },
-    WaitFailed {
-        message: String,
-    },
+    Exited { code: i32 },
+    Signaled { signal: i32 },
+    WaitFailed { message: String },
 }
 
 /// A nonblocking bidirectional Unix PTY. Dropping the session closes the
@@ -41,22 +38,31 @@ pub enum PtyExitOutcome {
 pub struct PtySession {
     master: AsyncFd<File>,
     input: Mutex<()>,
-    _keep_child: mpsc::Sender<()>,
+    _keep_child: thread_channel::Sender<()>,
 }
 
 impl PtySession {
     /// Opens the controlling terminal and spawns a configured executable and
     /// its arguments (not a shell command string). Requires a Tokio runtime
     /// with I/O enabled. Setup is synchronous; stream I/O is asynchronous.
-    /// Subscribe to `exits` before calling this method to observe fast exits.
+    /// A configured working directory is authoritative; failure to enter it
+    /// is a startup error. An explicit nonempty `TERM` is preserved; otherwise
+    /// the PTY advertises `xterm-256color`, not the host console's capabilities.
+    /// Retain and drain the exit receiver for the lifecycle of the dispatcher.
     pub fn spawn(
         ticket_id: impl Into<String>,
-        mut command: CommandBuilder,
+        mut command: Command,
         size: PtySize,
-        exits: broadcast::Sender<PtyExitEvent>,
+        exits: mpsc::UnboundedSender<PtyExitEvent>,
     ) -> io::Result<Self> {
         let ticket_id = ticket_id.into();
         command.env("FLEET_TICKET_ID", &ticket_id);
+        if !command
+            .get_envs()
+            .any(|(key, value)| key == "TERM" && value.is_some_and(|term| !term.is_empty()))
+        {
+            command.env("TERM", "xterm-256color");
+        }
         tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
         let pair = native_pty_system()
             .openpty(size)
@@ -75,8 +81,36 @@ impl PtySession {
         // until deregistration and is never replaced or exposed.
         let master = unsafe { AsyncFd::register(File::from(owned)) }?;
 
-        let (keep_child, cancel) = mpsc::channel();
-        let (launch, child) = mpsc::sync_channel::<Box<dyn Child + Send + Sync>>(1);
+        let tty_name = pair.master.tty_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "PTY does not expose a Unix slave path",
+            )
+        })?;
+        // Use portable-pty's PTY allocation, but std's process launcher. Its
+        // exec-error pipe must remain open until exec (portable-pty 0.9.0's
+        // child hook closes it), and an invalid cwd must not fall back to HOME.
+        let slave = File::from(open(
+            &tty_name,
+            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        command
+            .stdin(Stdio::from(slave.try_clone()?))
+            .stdout(Stdio::from(slave.try_clone()?))
+            .stderr(Stdio::from(slave));
+        // SAFETY: this fork-child hook only calls setsid and a tty ioctl, with
+        // no locks or allocation. std installs the slave as fd 0 before it runs.
+        unsafe {
+            command.pre_exec(|| {
+                setsid()?;
+                ioctl_tiocsctty(BorrowedFd::borrow_raw(0))?;
+                Ok(())
+            });
+        }
+
+        let (keep_child, cancel) = thread_channel::channel();
+        let (launch, child) = thread_channel::sync_channel::<Child>(1);
         // Start the reaper before spawning. A failed thread or program launch
         // cannot leave us with a running child and no one to wait for it.
         thread::Builder::new()
@@ -85,25 +119,30 @@ impl PtySession {
                 let Ok(mut child) = child.recv() else {
                     return;
                 };
-                let outcome = match reap(child.as_mut(), cancel) {
-                    Ok(status) => PtyExitOutcome::Exited {
-                        code: status.exit_code(),
-                        signal: status.signal().map(str::to_owned),
+                let outcome = match reap(&mut child, cancel) {
+                    Ok(status) => match status.code() {
+                        Some(code) => PtyExitOutcome::Exited { code },
+                        None => match status.signal() {
+                            Some(signal) => PtyExitOutcome::Signaled { signal },
+                            None => PtyExitOutcome::WaitFailed {
+                                message: "unrecognized Unix child exit status".into(),
+                            },
+                        },
                     },
                     Err(error) => PtyExitOutcome::WaitFailed {
                         message: error.to_string(),
                     },
                 };
+                // Exactly one small event per child, independent of PTY output.
+                // A temporarily stalled receiver does not lose older exits.
                 let _ = exits.send(PtyExitEvent { ticket_id, outcome });
             })?;
-        let child = pair
-            .slave
-            .spawn_command(command)
-            .map_err(io::Error::other)?;
-        // Do not keep the slave open: after the child closes it, the master
-        // must report EOF. The Tokio fd is the sole remaining master handle.
+        let child = command.spawn()?;
+        // Drop both the command's stdio handles and the original slave. Only
+        // the child should keep the slave open after startup.
+        drop(command);
         drop(pair);
-        if let Err(mpsc::SendError(mut child)) = launch.send(child) {
+        if let Err(thread_channel::SendError(mut child)) = launch.send(child) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::Error::other("PTY child reaper exited before startup"));
@@ -124,6 +163,7 @@ impl PtySession {
         }
         loop {
             let mut ready = self.master.readable().await?;
+            let closed = ready.ready().is_read_closed();
             match ready.try_io(|fd| fd.get_ref().read(buffer)) {
                 Ok(Err(error)) if error.raw_os_error() == Some(Errno::IO.raw_os_error()) => {
                     // Linux PTY masters report EIO after the last slave closes.
@@ -131,6 +171,7 @@ impl PtySession {
                 }
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(result) => return result,
+                Err(_) if closed => return Ok(0),
                 Err(_) => continue,
             }
         }
@@ -143,9 +184,17 @@ impl PtySession {
         let _input = self.input.lock().await;
         while !bytes.is_empty() {
             let mut ready = self.master.writable().await?;
+            // A hangup is sticky readiness, even after a WouldBlock. Retrying
+            // with that flag set would spin instead of letting Tokio yield.
+            if ready.ready().is_write_closed() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             match ready.try_io(|fd| fd.get_ref().write(bytes)) {
                 Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(Ok(written)) => bytes = &bytes[written..],
+                Ok(Err(error)) if error.raw_os_error() == Some(Errno::IO.raw_os_error()) => {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(Err(error)) => return Err(error),
                 Err(_) => continue,
@@ -155,12 +204,12 @@ impl PtySession {
     }
 }
 
-fn reap(child: &mut dyn Child, cancel: mpsc::Receiver<()>) -> io::Result<ExitStatus> {
+fn reap(child: &mut Child, cancel: thread_channel::Receiver<()>) -> io::Result<ExitStatus> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        if let Err(mpsc::RecvTimeoutError::Timeout) = cancel.recv_timeout(REAP_INTERVAL) {
+        if let Err(thread_channel::RecvTimeoutError::Timeout) = cancel.recv_timeout(REAP_INTERVAL) {
             continue;
         }
         // Only this thread waits or signals. Check completion before trying
