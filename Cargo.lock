@@ -135,6 +135,7 @@ dependencies = [
 name = "daemon"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "core-protocol",
  "git2",
  "interprocess",
@@ -143,8 +144,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "state-engine",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml",
  "widestring",
  "windows-sys",
