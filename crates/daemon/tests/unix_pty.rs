@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use core_protocol::ClientRequest;
 use daemon::pty::{PtyExitOutcome, PtySession, PtySize};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -322,6 +323,75 @@ async fn dropping_a_session_reaps_its_child_and_reports_termination() {
         ),
         "{event:?}"
     );
+}
+
+#[tokio::test]
+async fn pty_resize_request_signals_unix_child_and_keeps_terminal_bytes_intact() {
+    let (bus, mut exits) = mpsc::unbounded_channel();
+    let mut command = shell();
+    command.args([
+        "-c",
+        r#"
+trap 'printf "WINCH=%s\n" "$(stty size)"' WINCH
+printf 'INITIAL=%s\n' "$(stty size)"
+while :; do
+    if IFS= read -r input && [ "$input" = 'done' ]; then
+        printf 'AFTER_RESIZE\n'; exit 0
+    fi
+done
+"#,
+    ]);
+    let session = PtySession::spawn("resize", command, PtySize::default(), bus).unwrap();
+    let mut output = Vec::new();
+    read_until(&session, &mut output, b"INITIAL=24 80").await;
+    for request in [
+        ClientRequest::PtyResize {
+            ticket_id: "wrong".into(),
+            rows: 35,
+            cols: 103,
+        },
+        ClientRequest::PtyResize {
+            ticket_id: "resize".into(),
+            rows: 0,
+            cols: 103,
+        },
+        ClientRequest::PtyResize {
+            ticket_id: "resize".into(),
+            rows: 35,
+            cols: u16::MAX,
+        },
+    ] {
+        assert_eq!(
+            session.apply_resize(&request).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    timeout(
+        DEADLINE,
+        session.apply_resize(&ClientRequest::PtyResize {
+            ticket_id: "resize".into(),
+            rows: 35,
+            cols: 103,
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    read_until(&session, &mut output, b"WINCH=35 103").await;
+    timeout(DEADLINE, session.write_all(b"done\n"))
+        .await
+        .unwrap()
+        .unwrap();
+    read_until(&session, &mut output, b"AFTER_RESIZE").await;
+    assert_eq!(
+        timeout(DEADLINE, exits.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome,
+        PtyExitOutcome::Exited { code: 0 }
+    );
+    eprintln!("Unix SIGWINCH observed: 24x80 -> 35x103, with intact post-resize I/O.");
 }
 
 #[tokio::test]

@@ -4,7 +4,7 @@ mod harness_config;
 mod lifecycle;
 #[cfg(any(unix, windows))]
 pub mod local_ipc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod pty;
 
 pub use harness_config::{HarnessConfigError, load_harnesses};

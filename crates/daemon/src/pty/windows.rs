@@ -1,0 +1,430 @@
+//! Windows ConPTY uses synchronous pipes. Keep their I/O and pseudo-console
+//! lifetime off of Tokio's executor, with bounded queues for terminal data.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc as thread_channel};
+use std::thread;
+use std::time::Duration;
+
+use portable_pty::{Child, MasterPty, native_pty_system};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
+use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+use super::{PtyCommand, PtyExitEvent, PtyExitOutcome, PtySize, validate_size};
+
+const CHUNK: usize = 4096;
+const OUTPUT_QUEUE: usize = 16;
+const EXIT_POLL: Duration = Duration::from_millis(25);
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+const HOME_CURSOR: &[u8] = b"\x1b[1;1R";
+const CURSOR_STARTUP_DEADLINE: Duration = Duration::from_secs(2);
+
+type Reply = oneshot::Sender<io::Result<()>>;
+
+enum WriteRequest {
+    Data(Vec<u8>, Reply),
+    Stop,
+}
+struct ResizeRequest(PtySize, Reply);
+
+struct StopWriter {
+    closed: Arc<AtomicBool>,
+    writes: mpsc::Sender<WriteRequest>,
+}
+
+impl Drop for StopWriter {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        // A full queue already wakes the writer, which checks the flag
+        // before touching that request. Never block the supervisor here.
+        let _ = self.writes.try_send(WriteRequest::Stop);
+    }
+}
+
+struct Output {
+    incoming: mpsc::Receiver<io::Result<Vec<u8>>>,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+/// Bidirectional Windows PTY. Dropping the session closes subscriptions;
+/// the supervisor terminates a live direct child and releases the ConPTY.
+pub struct PtySession {
+    pub(super) ticket_id: String,
+    output: Mutex<Output>,
+    writes: mpsc::Sender<WriteRequest>,
+    write_order: Mutex<()>,
+    controls: thread_channel::Sender<ResizeRequest>,
+    resize_order: Mutex<()>,
+}
+
+struct Running {
+    child: Box<dyn Child + Send + Sync>,
+    master: Box<dyn MasterPty + Send>,
+}
+
+impl PtySession {
+    /// Starts a native executable with its configured argv in a ConPTY.
+    /// Startup is synchronous; stream methods never block a Tokio worker.
+    pub fn spawn(
+        ticket_id: impl Into<String>,
+        mut command: PtyCommand,
+        size: PtySize,
+        exits: mpsc::UnboundedSender<PtyExitEvent>,
+    ) -> io::Result<Self> {
+        validate_size(size)?;
+        let ticket_id = ticket_id.into();
+        command.env("FLEET_TICKET_ID", &ticket_id);
+        if command.get_env("TERM").is_none_or(|term| term.is_empty()) {
+            command.env("TERM", "xterm-256color");
+        }
+        let _cwd_guard = lock_working_directory(&mut command)?;
+        let pair = native_pty_system()
+            .openpty(size)
+            .map_err(io::Error::other)?;
+        let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
+        let writer = pair.master.take_writer().map_err(io::Error::other)?;
+        let (output, incoming) = mpsc::channel(OUTPUT_QUEUE);
+        let (writes, requests) = mpsc::channel(1);
+        let (controls, control) = thread_channel::channel();
+        let (launch, started) = thread_channel::sync_channel::<Running>(1);
+        // Rendezvous: a returned send means the writer actually received the
+        // query. A buffered channel can lose it between timeout and drop.
+        let (startup, cursor_query) = thread_channel::sync_channel(0);
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop_writer = StopWriter {
+            closed: Arc::clone(&closed),
+            writes: writes.clone(),
+        };
+
+        thread::Builder::new()
+            .name("fleet-conpty-reader".into())
+            .spawn(move || drain_output(reader, output, startup))?;
+        thread::Builder::new()
+            .name("fleet-conpty-writer".into())
+            .spawn(move || pump_input(writer, requests, cursor_query, closed))?;
+        let event_ticket_id = ticket_id.clone();
+        thread::Builder::new()
+            .name("fleet-conpty-supervisor".into())
+            .spawn(move || {
+                let Ok(mut running) = started.recv() else {
+                    return;
+                };
+                let outcome = match supervise(&mut running, control) {
+                    Ok(code) => PtyExitOutcome::Exited { code },
+                    Err(error) => PtyExitOutcome::WaitFailed {
+                        message: error.to_string(),
+                    },
+                };
+                drop(stop_writer);
+                let _ = exits.send(PtyExitEvent {
+                    ticket_id: event_ticket_id,
+                    outcome,
+                });
+                // ClosePseudoConsole may wait for the reader to drain its last bytes.
+                // This thread, not the async caller, owns the final master handle.
+                drop(running);
+            })?;
+
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(io::Error::other)?;
+        drop(pair.slave);
+        if let Err(thread_channel::SendError(mut running)) = launch.send(Running {
+            child,
+            master: pair.master,
+        }) {
+            let _ = terminate(&mut *running.child);
+            return Err(io::Error::other("ConPTY supervisor exited before startup"));
+        }
+        Ok(Self {
+            ticket_id,
+            output: Mutex::new(Output {
+                incoming,
+                pending: Vec::new(),
+                offset: 0,
+            }),
+            writes,
+            write_order: Mutex::new(()),
+            controls,
+            resize_order: Mutex::new(()),
+        })
+    }
+
+    pub(super) async fn resize(&self, size: PtySize) -> io::Result<()> {
+        let _order = self.resize_order.lock().await;
+        let (reply, result) = oneshot::channel();
+        self.controls
+            .send(ResizeRequest(size, reply))
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        result.await.map_err(|_| io::ErrorKind::BrokenPipe)?
+    }
+
+    /// Reads the next raw terminal bytes. Always drain output after receiving an exit event.
+    pub async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let mut output = self.output.lock().await;
+        if output.offset == output.pending.len() {
+            let Some(chunk) = output.incoming.recv().await else {
+                return Ok(0);
+            };
+            output.pending = chunk?;
+            output.offset = 0;
+        }
+        let start = output.offset;
+        let count = buffer.len().min(output.pending.len() - start);
+        buffer[..count].copy_from_slice(&output.pending[start..start + count]);
+        output.offset += count;
+        Ok(count)
+    }
+
+    /// Writes bytes in order. If cancelled, a prefix might already have been sent.
+    pub async fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+        let _order = self.write_order.lock().await;
+        for chunk in bytes.chunks(CHUNK) {
+            let (reply, result) = oneshot::channel();
+            self.writes
+                .send(WriteRequest::Data(chunk.to_vec(), reply))
+                .await
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            result.await.map_err(|_| io::ErrorKind::BrokenPipe)??;
+        }
+        Ok(())
+    }
+}
+
+fn lock_working_directory(command: &mut PtyCommand) -> io::Result<Option<File>> {
+    let Some(directory) = command.get_cwd() else {
+        return Ok(None);
+    };
+    let directory = fs::canonicalize(Path::new(directory))?;
+    // Prevent a deleted movable cwd from becoming a fallback to USERPROFILE
+    // while portable-pty resolves and creates the Windows process.
+    let guard = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&directory)?;
+    if !guard.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    command.cwd(directory);
+    Ok(Some(guard))
+}
+
+fn drain_output(
+    mut reader: Box<dyn Read + Send>,
+    sender: mpsc::Sender<io::Result<Vec<u8>>>,
+    startup: thread_channel::SyncSender<bool>,
+) {
+    let prefix = match take_startup_query(&mut *reader, startup) {
+        Ok(prefix) => prefix,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return,
+        Err(error) => {
+            let _ = sender.blocking_send(Err(error));
+            return;
+        }
+    };
+    let mut buffer = [0; CHUNK];
+    let mut deliver = prefix.is_empty() || sender.blocking_send(Ok(prefix)).is_ok();
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                if deliver {
+                    deliver = sender.blocking_send(Ok(buffer[..count].to_vec())).is_ok();
+                }
+                // After the receiver drops, keep draining until ConPTY closes;
+                // closing the host can require its output pipe to stay drained.
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(error) => {
+                let _ = sender.blocking_send(Err(error));
+                break;
+            }
+        }
+    }
+}
+
+// portable-pty sets PSEUDOCONSOLE_INHERIT_CURSOR. Consume just the
+// leading startup query, which can be split across reads. Preserve bytes if
+// there is no query, or if the writer's startup wait has already elapsed.
+fn take_startup_query(
+    reader: &mut dyn Read,
+    startup: thread_channel::SyncSender<bool>,
+) -> io::Result<Vec<u8>> {
+    let mut prefix = Vec::with_capacity(CURSOR_QUERY.len());
+    let mut byte = [0_u8];
+    while prefix.len() < CURSOR_QUERY.len() && CURSOR_QUERY.starts_with(&prefix) {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => prefix.push(byte[0]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(error) => return Err(error),
+        }
+    }
+    let query = prefix == CURSOR_QUERY;
+    if startup.send(query).is_ok() && query {
+        prefix.clear();
+    }
+    Ok(prefix)
+}
+
+fn pump_input(
+    mut writer: Box<dyn Write + Send>,
+    mut requests: mpsc::Receiver<WriteRequest>,
+    cursor_query: thread_channel::Receiver<bool>,
+    closed: Arc<AtomicBool>,
+) {
+    let needs_reply = matches!(cursor_query.recv_timeout(CURSOR_STARTUP_DEADLINE), Ok(true));
+    drop(cursor_query);
+    if needs_reply && writer.write_all(HOME_CURSOR).is_err() {
+        return;
+    }
+    while let Some(request) = requests.blocking_recv() {
+        if closed.load(Ordering::Acquire) {
+            break;
+        }
+        let WriteRequest::Data(bytes, reply) = request else {
+            break;
+        };
+        if reply.is_closed() {
+            continue;
+        }
+        let result = writer.write_all(&bytes);
+        let failed = result.is_err();
+        let _ = reply.send(result);
+        if failed {
+            break;
+        }
+    }
+}
+
+fn supervise(
+    running: &mut Running,
+    control: thread_channel::Receiver<ResizeRequest>,
+) -> io::Result<i32> {
+    loop {
+        if let Some(code) = completed(&mut *running.child)? {
+            return Ok(code);
+        }
+        match control.recv_timeout(EXIT_POLL) {
+            Ok(ResizeRequest(size, reply)) if !reply.is_closed() => {
+                let _ = reply.send(running.master.resize(size).map_err(io::Error::other));
+            }
+            Ok(_) | Err(thread_channel::RecvTimeoutError::Timeout) => (),
+            Err(thread_channel::RecvTimeoutError::Disconnected) => {
+                return terminate(&mut *running.child);
+            }
+        }
+    }
+}
+
+fn process_handle(child: &dyn Child) -> io::Result<HANDLE> {
+    child
+        .as_raw_handle()
+        .ok_or_else(|| io::Error::other("ConPTY child has no process handle"))
+}
+
+fn completed(child: &mut dyn Child) -> io::Result<Option<i32>> {
+    // SAFETY: the Child owns this process handle throughout the call.
+    match unsafe { WaitForSingleObject(process_handle(child)?, 0) } {
+        // Wait for the signalled handle, not GetExitCodeProcess's 259 sentinel:
+        // 259 is also a legitimate application exit code.
+        WAIT_OBJECT_0 => child.wait().map(|status| Some(status.exit_code() as i32)),
+        WAIT_TIMEOUT => Ok(None),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn terminate(child: &mut dyn Child) -> io::Result<i32> {
+    if let Some(code) = completed(child)? {
+        return Ok(code);
+    }
+    // SAFETY: the supervisor holds the owned child and targets only that handle.
+    if unsafe { TerminateProcess(process_handle(child)?, 1) } == 0 {
+        let error = io::Error::last_os_error();
+        return completed(child)?.ok_or(error);
+    }
+    child.wait().map(|status| status.exit_code() as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cursor_query_is_not_stripped_if_the_writer_has_timed_out() {
+        let (startup, cursor) = thread_channel::sync_channel(0);
+        assert!(matches!(
+            cursor.recv_timeout(Duration::ZERO),
+            Err(thread_channel::RecvTimeoutError::Timeout)
+        ));
+        let (done, prefix) = thread_channel::channel();
+        let reader = thread::spawn(move || {
+            let mut bytes = CURSOR_QUERY;
+            done.send(take_startup_query(&mut bytes, startup).unwrap())
+                .unwrap();
+        });
+        // Model preemption between the writer timing out and dropping its receiver.
+        let pending = prefix.recv_timeout(Duration::from_millis(30));
+        drop(cursor);
+        assert!(matches!(
+            pending,
+            Err(thread_channel::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(
+            prefix.recv_timeout(Duration::from_secs(3)).unwrap(),
+            CURSOR_QUERY
+        );
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn stopping_an_idle_writer_releases_it_even_if_session_is_retained() {
+        struct Writer(thread_channel::Sender<()>);
+        impl Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Writer {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let (done, dropped) = thread_channel::channel();
+        let (ready, cursor_query) = thread_channel::sync_channel(0);
+        let (writes, requests) = mpsc::channel(1);
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = StopWriter {
+            closed: Arc::clone(&closed),
+            writes: writes.clone(),
+        };
+        let writer = thread::spawn(move || {
+            pump_input(Box::new(Writer(done)), requests, cursor_query, closed)
+        });
+        ready.send(false).unwrap();
+        drop(stop);
+        dropped.recv_timeout(Duration::from_secs(3)).unwrap();
+        writer.join().unwrap();
+        assert!(writes.is_closed());
+    }
+}
