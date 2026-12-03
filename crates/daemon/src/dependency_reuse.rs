@@ -1,8 +1,10 @@
 //! Dependency reuse for workers in existing Unix worktrees.
 
 use std::collections::HashSet;
+use std::fs;
 use std::io;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use core_protocol::ProjectConfig;
@@ -56,6 +58,7 @@ impl DependencyReuse {
             ));
         }
 
+        let metadata = git_metadata_roots(&source)?;
         let mut destinations = HashSet::new();
         let mut plans = Vec::new();
         for configured in &config.junction_paths {
@@ -79,6 +82,11 @@ impl DependencyReuse {
                     &candidate,
                     "expected a directory within the source repo",
                 ));
+            }
+            // Check the resolved location too: a harmless-looking source alias
+            // can otherwise link the worker directly into Git administration.
+            if has_git_component(&target) || metadata.iter().any(|root| target.starts_with(root)) {
+                return Err(invalid(&candidate, "dependency target is Git metadata"));
             }
             if target.starts_with(&worktree) || worktree.starts_with(&target) {
                 return Err(invalid(
@@ -256,7 +264,7 @@ fn dependency_path(path: &Path) -> io::Result<PathBuf> {
     let mut relative = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::Normal(part) if part != ".git" => relative.push(part),
+            Component::Normal(part) if !is_git_component(part) => relative.push(part),
             Component::CurDir => (),
             _ => return Err(invalid(path, "expected a safe relative dependency path")),
         }
@@ -268,6 +276,63 @@ fn dependency_path(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     Ok(relative)
+}
+
+fn is_git_component(part: &std::ffi::OsStr) -> bool {
+    part.as_bytes().eq_ignore_ascii_case(b".git")
+}
+
+fn has_git_component(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(part) => is_git_component(part),
+        _ => false,
+    })
+}
+
+// A linked worktree's .git is a file pointing to its private gitdir; that
+// directory can in turn name a separate common directory. Both are metadata,
+// even when their names do not contain ".git".
+fn git_metadata_roots(source: &Path) -> io::Result<Vec<PathBuf>> {
+    let dot_git = source.join(".git");
+    let gitdir = match fs::metadata(&dot_git) {
+        Ok(meta) if meta.is_dir() => Some(dot_git.canonicalize()?),
+        Ok(meta) if meta.is_file() => {
+            let contents = fs::read_to_string(&dot_git)?;
+            let name = contents
+                .trim()
+                .strip_prefix("gitdir: ")
+                .ok_or_else(|| invalid(&dot_git, "invalid Git metadata pointer"))?;
+            let path = Path::new(name);
+            let path = if path.is_absolute() {
+                path.to_owned()
+            } else {
+                source.join(path)
+            };
+            Some(path.canonicalize().map_err(|err| at_path(&path, err))?)
+        }
+        Ok(_) => return Err(invalid(&dot_git, "invalid Git metadata entry")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(at_path(&dot_git, err)),
+    };
+    let Some(gitdir) = gitdir else {
+        return Ok(Vec::new());
+    };
+    let mut roots = vec![gitdir.clone()];
+    let common_file = gitdir.join("commondir");
+    match fs::read_to_string(&common_file) {
+        Ok(contents) => {
+            let path = Path::new(contents.trim());
+            let path = if path.is_absolute() {
+                path.to_owned()
+            } else {
+                gitdir.join(path)
+            };
+            roots.push(path.canonicalize().map_err(|err| at_path(&path, err))?);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+        Err(err) => return Err(at_path(&common_file, err)),
+    }
+    Ok(roots)
 }
 
 fn resolve_cargo_target(path: &Path) -> io::Result<PathBuf> {

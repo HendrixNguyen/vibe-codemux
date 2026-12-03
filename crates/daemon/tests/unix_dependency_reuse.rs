@@ -57,6 +57,8 @@ fn rejects_unsafe_paths_and_missing_dependencies_before_creating_any_links() {
         "a/../node_modules",
         "/tmp",
         ".git",
+        ".GIT",
+        "nested/.GiT/deps",
         "escape",
         "file",
         "node_modules/",
@@ -84,6 +86,72 @@ fn rejects_unsafe_paths_and_missing_dependencies_before_creating_any_links() {
             .symlink_metadata()
             .is_err()
     );
+}
+
+#[test]
+fn rejects_resolved_git_metadata_aliases_without_creating_links() {
+    let fixture = Fixture::new();
+    let git = fixture.source.join(".git");
+    fs::create_dir_all(git.join("objects")).unwrap();
+    fs::create_dir(fixture.source.join("node_modules")).unwrap();
+    symlink(".git", fixture.source.join("admin-alias")).unwrap();
+    fs::create_dir(fixture.source.join("nested")).unwrap();
+    symlink("../.git", fixture.source.join("nested/admin-alias")).unwrap();
+    fs::create_dir(fixture.worktree.join("nested")).unwrap();
+
+    for path in ["admin-alias", "nested/admin-alias", "admin-alias/objects"] {
+        assert_eq!(
+            fixture.prepare(&["node_modules", path]).unwrap_err().kind(),
+            ErrorKind::InvalidInput,
+            "{path}"
+        );
+        assert!(
+            fixture
+                .worktree
+                .join("node_modules")
+                .symlink_metadata()
+                .is_err()
+        );
+        assert!(fixture.worktree.join(path).symlink_metadata().is_err());
+    }
+    // No writes are performed through an alias to the metadata directory.
+    assert!(git.join("objects").is_dir());
+
+    // A regular source alias still resolves inside the source and is reusable.
+    symlink("node_modules", fixture.source.join("valid-alias")).unwrap();
+    let mut reuse = fixture.prepare(&["valid-alias"]).unwrap();
+    assert_eq!(
+        fixture.worktree.join("valid-alias").canonicalize().unwrap(),
+        fixture.source.join("node_modules").canonicalize().unwrap()
+    );
+    reuse.cleanup().unwrap();
+    assert!(
+        fixture
+            .worktree
+            .join("valid-alias")
+            .symlink_metadata()
+            .is_err()
+    );
+}
+
+#[test]
+fn rejects_aliases_to_linked_worktree_gitdir_and_common_dir() {
+    let fixture = Fixture::new();
+    let gitdir = fixture.source.join("admin-private");
+    let common = fixture.source.join("admin-common");
+    fs::create_dir(&gitdir).unwrap();
+    fs::create_dir(&common).unwrap();
+    fs::write(fixture.source.join(".git"), "gitdir: admin-private\n").unwrap();
+    fs::write(gitdir.join("commondir"), "../admin-common\n").unwrap();
+    symlink("admin-private", fixture.source.join("private-alias")).unwrap();
+    symlink("admin-common", fixture.source.join("common-alias")).unwrap();
+    for path in ["private-alias", "common-alias"] {
+        assert_eq!(
+            fixture.prepare(&[path]).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(fixture.worktree.join(path).symlink_metadata().is_err());
+    }
 }
 
 #[test]

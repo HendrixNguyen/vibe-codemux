@@ -6,7 +6,7 @@ Call `daemon::dependency_reuse::DependencyReuse::prepare` with the source reposi
 junction_paths = ["node_modules", ".venv", "tools/vendor"]
 ```
 
-Each entry names a directory relative to both roots. The source directory must exist and resolve inside the source repository. A missing source fails preparation before any links are created. Relative paths containing `..` or `.git` and duplicate destinations are rejected. For a nested entry like `tools/vendor`, the worktree must already contain a real `tools` directory. Any occupied destination, including a dangling or matching symlink, is a conflict. If link creation fails after preflight, preparation rolls back the links created during that attempt.
+Each entry names a directory relative to both roots. The source directory must exist and resolve inside the source repository. A missing source fails preparation before any links are created. Relative paths containing `..` or `.git` (in any ASCII case) and duplicate destinations are rejected. Resolved source aliases into Git metadata are also rejected, including a linked worktree's gitdir and common directory; ordinary source directory aliases remain valid. For a nested entry like `tools/vendor`, the worktree must already contain a real `tools` directory. Any occupied destination, including a dangling or matching symlink, is a conflict. If link creation fails after preflight, preparation rolls back the links created during that attempt.
 
 Apply the returned handle to a direct worker command with `reuse.configure_command(&mut command)`. This sets its working directory and `CARGO_TARGET_DIR`. On Unix, `PtyCommand` is `std::process::Command`, so the same call works before `PtySession::spawn` or ordinary command execution. Cargo creates the shared target directory on demand. Workers can read and write the shared dependency directories through the symlinks according to the underlying filesystem permissions.
 
@@ -23,6 +23,6 @@ cargo test -p daemon --locked --offline --test unix_dependency_reuse
 
 - The Node fixture runs `node --test` in a native PTY. The test resolves a local module through `node_modules`; recursive worktree removal leaves that source module intact.
 - The Cargo fixture runs `cargo test --offline` for a Rust package with a local path dependency. It verifies that the external shared target still holds build artifacts after cleanup.
-- The filesystem tests cover missing sources, invalid paths, symlink escapes, occupied destinations, replaced links and parents, and rollback after a conflict that appears after preflight. Both worker tests verify that removing the links preserves the source dependencies.
+- The filesystem tests cover missing sources, invalid paths, symlink escapes, Git metadata aliases (without writing through them), a valid directory alias, occupied destinations, replaced links and parents, and rollback after a conflict that appears after preflight. Both worker tests verify that removing the links preserves the source dependencies.
 
 The first test run failed with `E0432` because the Unix dependency-reuse module did not exist.
