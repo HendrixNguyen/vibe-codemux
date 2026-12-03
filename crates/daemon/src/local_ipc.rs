@@ -24,6 +24,7 @@ mod transport;
 mod transport;
 
 pub use transport::DEFAULT_ENDPOINT;
+pub mod viewport;
 
 /// Maximum UTF-8 JSON payload size, excluding the trailing LF byte.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
@@ -67,29 +68,43 @@ impl IpcServer {
     /// When `shutdown` resolves, stop accepting and close and join all client
     /// tasks. Pending writes can be discarded during shutdown.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
-        tokio::pin!(shutdown);
-        let mut clients = JoinSet::new();
-        let result = loop {
-            tokio::select! {
-                biased;
-                () = &mut shutdown => break Ok(()),
-                _ = clients.join_next(), if !clients.is_empty() => {},
-                accepted = self.listener.inner.accept(), if clients.len() < MAX_CLIENTS => {
-                    match accepted {
-                        Ok(stream) => {
-                            let client = Client(stream);
-                            clients.spawn(client.serve(self.publisher.frames.subscribe()));
-                        }
-                        Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted) => {},
-                        Err(error) => break Err(error),
+        let frames = self.publisher.frames;
+        run_clients(self.listener, shutdown, |client| {
+            client.serve(frames.subscribe())
+        })
+        .await
+    }
+}
+
+async fn run_clients<F>(
+    listener: transport::Listener,
+    shutdown: impl Future<Output = ()>,
+    mut serve: impl FnMut(Client) -> F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    tokio::pin!(shutdown);
+    let mut clients = JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => break Ok(()),
+            _ = clients.join_next(), if !clients.is_empty() => {},
+            accepted = listener.inner.accept(), if clients.len() < MAX_CLIENTS => {
+                match accepted {
+                    Ok(stream) => {
+                        clients.spawn(serve(Client(stream)));
                     }
+                    Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted) => {},
+                    Err(error) => break Err(error),
                 }
             }
-        };
-        clients.shutdown().await;
-        result
-    }
+        }
+    };
+    clients.shutdown().await;
+    result
 }
 
 impl EventPublisher {
