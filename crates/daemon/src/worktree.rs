@@ -1,6 +1,7 @@
 //! Provision a ticket branch and linked worktree in a local Git repository.
 
 use std::{
+    collections::HashSet,
     env,
     error::Error,
     fmt, fs,
@@ -82,7 +83,7 @@ pub(crate) fn provision_with(
     provision_inner(&repo, ticket_id, slug, root, checkpoint, &mut owned).map_err(|cause| {
         ProvisionError {
             cause,
-            cleanup: owned.rollback(),
+            cleanup: owned.rollback(&repo),
         }
     })
 }
@@ -119,18 +120,23 @@ fn provision_inner<'repo>(
     let git_dir = repo.commondir().canonicalize()?;
     let branch = format!("fleet/{}-{slug}", ticket_id.to_ascii_lowercase());
     let head = format!("refs/heads/{branch}");
-    if repo.find_reference("HEAD")?.symbolic_target()? == Some(head.as_str()) {
-        return Err(invalid("ticket branch is already selected by the primary checkout").into());
-    }
+    ensure_unselected(repo, &head)?;
     let config = ProjectConfig::load(&checkout)?;
     let base_ref = format!("refs/heads/{}", config.base_branch);
     if !Reference::is_valid_name(&base_ref) {
         return Err(invalid("invalid configured base branch").into());
     }
-    let base = repo
-        .find_reference(&base_ref)?
+    let mut reference = repo.find_reference(&base_ref)?;
+    let mut seen = HashSet::new();
+    while let Some(target) = reference.symbolic_target()? {
+        if !target.starts_with("refs/heads/") || !seen.insert(target.to_owned()) {
+            return Err(invalid("nonlocal or cyclic configured base branch").into());
+        }
+        reference = repo.find_reference(target)?;
+    }
+    let base = reference
         .target()
-        .ok_or_else(|| invalid("configured base branch must point directly to a local commit"))?;
+        .ok_or_else(|| invalid("invalid base branch"))?;
     let commit = repo.find_commit(base)?;
 
     let default_root;
@@ -183,9 +189,77 @@ fn provision_inner<'repo>(
     checkpoint(Stage::Metadata, &path)?;
 
     let linked = Repository::open(&path)?;
+    check_filters(&linked, &commit.tree()?)?;
     linked.checkout_head(None)?;
     repo.find_worktree(ticket_id)?.validate()?;
     Ok(ProvisionedWorktree { branch, path })
+}
+
+/// Follow HEAD one hop at a time: resolving it outright loses unborn targets.
+fn check_head(repo: &Repository, branch: &str) -> Result<(), Cause> {
+    let mut reference = repo.find_reference("HEAD")?;
+    let mut seen = HashSet::new();
+    while let Some(target) = reference.symbolic_target()? {
+        // The filesystem housing Git's loose refs can be case-insensitive
+        // regardless of OS (including mounted filesystems).
+        if target.eq_ignore_ascii_case(branch) {
+            return Err(format!("{branch} selected by checkout {}", repo.path().display()).into());
+        }
+        if !seen.insert(target.to_owned()) {
+            return Err(invalid("cyclic checkout HEAD").into());
+        }
+        reference = match repo.find_reference(target) {
+            Err(e) if e.code() == ErrorCode::NotFound => break,
+            result => result?,
+        };
+    }
+    Ok(())
+}
+
+fn ensure_unselected(repo: &Repository, branch: &str) -> Result<(), Cause> {
+    check_head(repo, branch)?;
+    for name in repo.worktrees()?.iter() {
+        let wt =
+            repo.find_worktree(name?.ok_or_else(|| invalid("invalid linked checkout name"))?)?;
+        check_head(&Repository::open_from_worktree(&wt)?, branch)?;
+    }
+    Ok(())
+}
+
+/// Use the target tree's attributes, not files or index entries from the primary.
+fn check_filters(repo: &Repository, tree: &git2::Tree<'_>) -> Result<(), Cause> {
+    let config = repo.config()?.snapshot()?;
+    let mut index = repo.index()?;
+    index.read_tree(tree)?;
+    for entry in index.iter().filter(|e| e.mode >> 12 == 0o10) {
+        #[cfg(unix)]
+        let path = Path::new({
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::OsStr::from_bytes(&entry.path)
+        });
+        #[cfg(windows)]
+        let path = Path::new(std::str::from_utf8(&entry.path)?);
+        let attr = repo.get_attr_bytes(path, "filter", git2::AttrCheckFlags::INDEX_ONLY)?;
+        match git2::AttrValue::from_bytes(attr) {
+            git2::AttrValue::String(driver) => {
+                match config.get_bool(&format!("filter.{driver}.required")) {
+                    Ok(true) => {
+                        return Err(format!(
+                            "unsupported required filter {driver} for {}",
+                            path.display()
+                        )
+                        .into());
+                    }
+                    Ok(false) => (),
+                    Err(e) if e.code() == ErrorCode::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            git2::AttrValue::Bytes(_) => return Err(invalid("invalid filter driver name").into()),
+            _ => (),
+        }
+    }
+    Ok(())
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -289,7 +363,7 @@ struct Acquired<'repo> {
 }
 
 impl Acquired<'_> {
-    fn rollback(self) -> Vec<String> {
+    fn rollback(self, repo: &Repository) -> Vec<String> {
         let mut failures = Vec::new();
         for path in [self.metadata, self.checkout].into_iter().flatten() {
             if let Err(error) = fs::remove_dir_all(&path)
@@ -300,7 +374,9 @@ impl Acquired<'_> {
         }
         if let Some(mut branch) = self.branch {
             let name = String::from_utf8_lossy(branch.name_bytes()).into_owned();
-            if let Err(error) = branch.delete()
+            if let Err(error) = ensure_unselected(repo, &name) {
+                failures.push(format!("retain {name}: {error}"));
+            } else if let Err(error) = branch.delete()
                 && error.code() != ErrorCode::NotFound
             {
                 failures.push(format!("delete {name}: {error}"));

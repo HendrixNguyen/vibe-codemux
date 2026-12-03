@@ -29,6 +29,12 @@ impl Fixture {
         repo.branch("release/stable", &repo.find_commit(base).unwrap(), false)
             .unwrap();
         let main = commit_file(&repo, "current HEAD");
+        // Three distinct versions: HEAD, the primary index, and the work file.
+        fs::write(checkout.join("file"), "staged").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path("file".as_ref()).unwrap();
+        index.write().unwrap();
+        fs::write(checkout.join("file"), "unstaged").unwrap();
         fs::create_dir(checkout.join(".fleet")).unwrap();
         fs::write(
             checkout.join(".fleet/config.toml"),
@@ -51,8 +57,12 @@ impl Fixture {
         assert_eq!(head.target(), Some(self.main));
         assert_eq!(
             fs::read_to_string(self.checkout.join("file")).unwrap(),
-            "current HEAD"
+            "unstaged"
         );
+        let mut index = self.repo.index().unwrap();
+        index.read(true).unwrap();
+        let staged = index.get_path("file".as_ref(), 0).unwrap();
+        assert_eq!(self.repo.find_blob(staged.id).unwrap().content(), b"staged");
     }
 
     fn assert_no_branch(&self) {
@@ -166,6 +176,78 @@ fn leaves_an_unborn_primary_head_unchanged() {
     assert!(provision(&fixture.checkout, ID, SLUG, Some(&fixture.root)).is_err());
     fixture.assert_no_branch();
     assert!(!fixture.root.exists());
+}
+
+fn other_checkout(f: &Fixture) -> Repository {
+    let result = provision(&f.checkout, "T-105", SLUG, Some(&f.root)).unwrap();
+    Repository::open(result.path).unwrap()
+}
+
+#[test]
+fn unborn_head_in_a_linked_checkout_reserves_its_branch() {
+    let f = Fixture::new();
+    let linked = other_checkout(&f);
+    let name = format!("refs/heads/{BRANCH}");
+    linked.set_head(&name).unwrap();
+    let error = provision(&f.checkout, ID, SLUG, Some(&f.root)).unwrap_err();
+    assert!(error.to_string().contains("selected by checkout"));
+    assert_eq!(
+        linked.head().err().unwrap().code(),
+        git2::ErrorCode::UnbornBranch
+    );
+    f.assert_no_branch();
+}
+
+#[test]
+fn case_alias_of_unborn_branch_is_reserved() {
+    for linked in [false, true] {
+        let f = Fixture::new();
+        let owner = if linked {
+            other_checkout(&f)
+        } else {
+            Repository::open(&f.checkout).unwrap()
+        };
+        owner.set_head("refs/heads/Fleet/T-104-Isolate").unwrap();
+        let error = provision(&f.checkout, ID, SLUG, Some(&f.root)).unwrap_err();
+        assert!(error.to_string().contains("selected by checkout"));
+        assert_eq!(
+            owner.head().err().unwrap().code(),
+            git2::ErrorCode::UnbornBranch
+        );
+        f.assert_no_branch();
+    }
+}
+
+#[test]
+fn rollback_retains_branch_selected_by_a_surviving_checkout() {
+    for linked in [false, true] {
+        let f = Fixture::new();
+        let owner = if linked {
+            other_checkout(&f)
+        } else {
+            Repository::open(&f.checkout).unwrap()
+        };
+        let name = format!("refs/heads/{BRANCH}");
+        let err = provision_with(&f.checkout, ID, SLUG, Some(&f.root), |stage, _| {
+            if stage == Stage::Metadata {
+                // Model an external checkout with --ignore-other-worktrees.
+                owner
+                    .reference_symbolic("HEAD", &name, true, "fixture")
+                    .unwrap();
+                return Err(io::Error::other("fixture failure"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(
+            std::error::Error::source(&err).unwrap().to_string(),
+            "fixture failure"
+        );
+        assert_eq!(err.cleanup_failures().len(), 1);
+        assert!(err.cleanup_failures()[0].contains("selected by checkout"));
+        assert_eq!(owner.head().unwrap().target(), Some(f.base));
+        assert!(!f.metadata().exists());
+    }
 }
 
 #[test]
@@ -291,6 +373,112 @@ fn rejects_missing_or_nonlocal_base() {
     fixture.assert_no_branch();
     assert!(!fixture.root.exists());
     fixture.assert_primary_unchanged();
+}
+
+#[test]
+fn symbolic_base_chains_must_stay_local_and_acyclic() {
+    let base = "refs/heads/release/stable";
+    let alias = "refs/heads/alias";
+    for target in ["refs/heads/main", "refs/remotes/origin/main", base] {
+        let f = Fixture::new();
+        f.repo
+            .reference("refs/remotes/origin/main", f.main, false, "fixture")
+            .unwrap();
+        f.repo
+            .reference_symbolic(alias, target, false, "fixture")
+            .unwrap();
+        f.repo
+            .reference_symbolic(base, alias, true, "fixture")
+            .unwrap();
+        let result = provision(&f.checkout, ID, SLUG, Some(&f.root));
+        if target == "refs/heads/main" {
+            assert_eq!(
+                Repository::open(result.unwrap().path)
+                    .unwrap()
+                    .head()
+                    .unwrap()
+                    .target(),
+                Some(f.main)
+            );
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("nonlocal or cyclic")
+            );
+            f.assert_no_branch();
+        }
+        f.assert_primary_unchanged();
+    }
+}
+
+#[test]
+fn applicable_required_filter_in_base_tree_blocks_checkout() {
+    let f = Fixture::new();
+    let repo = &f.repo;
+    // Only the base has nested attributes. Neither a real driver nor LFS is needed.
+    let mut nested = repo.treebuilder(None).unwrap();
+    nested
+        .insert(
+            ".gitattributes",
+            repo.blob(b"*.bin filter=fixture-driver\n").unwrap(),
+            0o100644,
+        )
+        .unwrap();
+    nested
+        .insert("asset.bin", repo.blob(b"pointer").unwrap(), 0o100644)
+        .unwrap();
+    let mut root = repo.treebuilder(None).unwrap();
+    root.insert("assets", nested.write().unwrap(), 0o040000)
+        .unwrap();
+    let tree = repo.find_tree(root.write().unwrap()).unwrap();
+    let sig = Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    let commit = repo
+        .commit(None, &sig, &sig, "filtered", &tree, &[])
+        .unwrap();
+    repo.reference("refs/heads/release/stable", commit, true, "fixture")
+        .unwrap();
+    let mut config = repo.config().unwrap();
+    // Keep the witness outside the checkout so rollback cannot erase it.
+    let marker = f.root.with_file_name("filter-invoked");
+    let quoted = marker
+        .to_str()
+        .unwrap()
+        .replace('\\', "/")
+        .replace('\'', "'\\''");
+    config
+        .set_str(
+            "filter.fixture-driver.smudge",
+            &format!("echo ran > '{quoted}'; exit 97"),
+        )
+        .unwrap();
+    config
+        .set_bool("filter.fixture-driver.required", true)
+        .unwrap();
+    let error = provision(&f.checkout, ID, SLUG, Some(&f.root)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported required filter fixture-driver"),
+        "{error}"
+    );
+    assert!(error.cleanup_failures().is_empty());
+    f.assert_no_branch();
+    assert!(!f.metadata().exists());
+    f.assert_primary_unchanged();
+    assert!(!marker.exists());
+    config.set_bool("filter.unused.required", true).unwrap();
+    config
+        .set_bool("filter.fixture-driver.required", false)
+        .unwrap();
+    let result = provision(&f.checkout, ID, SLUG, Some(&f.root)).unwrap();
+    assert_eq!(
+        fs::read(result.path.join("assets/asset.bin")).unwrap(),
+        b"pointer"
+    );
+    assert!(!marker.exists());
+    f.assert_primary_unchanged();
 }
 
 #[test]
