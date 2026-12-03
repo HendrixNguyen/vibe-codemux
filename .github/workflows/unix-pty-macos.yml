@@ -1,24 +1,7 @@
 name: Unix PTY macOS
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/unix-pty-macos.yml
-      - Cargo.lock
-      - crates/daemon/Cargo.toml
-      - crates/daemon/src/lib.rs
-      - crates/daemon/src/pty.rs
-      - crates/daemon/tests/unix_pty.rs
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/unix-pty-macos.yml
-      - Cargo.lock
-      - crates/daemon/Cargo.toml
-      - crates/daemon/src/lib.rs
-      - crates/daemon/src/pty.rs
-      - crates/daemon/tests/unix_pty.rs
+  workflow_dispatch:
 
 permissions:
   contents: read

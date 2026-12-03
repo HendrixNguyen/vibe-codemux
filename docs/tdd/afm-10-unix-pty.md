@@ -19,4 +19,4 @@ The demo uses native `/bin/sh` and standard Unix tools, not an agent CLI:
 ## Verification
 
 - RED: `cargo test -p daemon --test unix_pty` failed with `E0432` because `daemon::pty` did not exist.
-- GREEN: all four native Unix PTY tests passed locally on Linux. The PR records Ubuntu and Windows workspace checks and the targeted native macOS PTY run separately; Windows does not compile the Unix PTY module.
+- GREEN: all four native Unix PTY tests passed locally on Linux. The PR records Ubuntu and Windows workspace checks separately; Windows does not compile the Unix PTY module. Native macOS verification is deferred: the hosted run was canceled before a runner started the tests. The manual **Unix PTY macOS** GitHub Actions workflow remains available from `main` once this PR merges.
