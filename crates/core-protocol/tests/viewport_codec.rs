@@ -16,12 +16,14 @@ fn snapshot() -> Vt100Snapshot {
     Vt100Snapshot {
         cursor_x: 7,
         cursor_y: 2,
+        cursor_visible: true,
         rows: vec![vec![
             StyledRun {
                 foreground: [1, 2, 3],
                 background: [4, 5, 6],
                 bold: true,
                 italic: false,
+                underline: false,
                 text: "A".into(),
             },
             StyledRun {
@@ -29,6 +31,7 @@ fn snapshot() -> Vt100Snapshot {
                 background: [10, 11, 12],
                 bold: false,
                 italic: true,
+                underline: false,
                 text: "🙂".into(),
             },
         ]],
@@ -50,6 +53,28 @@ fn decodes_golden_snapshot() {
     assert_eq!(
         ViewportCodec::default().decode(&mut buf).unwrap(),
         Some(snapshot())
+    );
+    assert!(buf.is_empty());
+}
+
+#[test]
+fn extended_snapshot_retains_hidden_cursor_and_underline() {
+    let mut expected = snapshot();
+    expected.cursor_visible = false;
+    expected.rows[0][0].underline = true;
+    let mut buf = BytesMut::new();
+    ViewportCodec::default()
+        .encode(expected.clone(), &mut buf)
+        .unwrap();
+    assert_eq!(&buf[..4], &[128, 0, 0, 32]);
+    assert_eq!(buf[10], 1);
+    assert_eq!(buf[19], 5);
+    let mut bad_flags = buf.clone();
+    bad_flags[10] = 128;
+    invalid(&bad_flags);
+    assert_eq!(
+        ViewportCodec::default().decode(&mut buf).unwrap(),
+        Some(expected)
     );
     assert!(buf.is_empty());
 }
@@ -77,7 +102,14 @@ fn invalid(bytes: &[u8]) {
 fn rejects_malformed_complete_frames() {
     invalid(&u32::MAX.to_be_bytes());
     invalid(&[0, 0, 0, 5]);
-    for (index, value) in [(8, 255), (10, 255), (18, 128), (20, 255), (21, 255)] {
+    for (index, value) in [
+        (8, 255),
+        (10, 255),
+        (18, 4),
+        (18, 128),
+        (20, 255),
+        (21, 255),
+    ] {
         let mut bytes = GOLDEN.to_vec();
         bytes[index] = value;
         invalid(&bytes);
@@ -136,23 +168,29 @@ fn snapshots() -> impl Strategy<Value = Vt100Snapshot> {
         any::<[u8; 3]>(),
         any::<bool>(),
         any::<bool>(),
+        any::<bool>(),
         ".{0,16}",
     )
-        .prop_map(|(foreground, background, bold, italic, text)| StyledRun {
-            foreground,
-            background,
-            bold,
-            italic,
-            text,
-        });
+        .prop_map(
+            |(foreground, background, bold, italic, underline, text)| StyledRun {
+                foreground,
+                background,
+                bold,
+                italic,
+                underline,
+                text,
+            },
+        );
     (
         any::<u16>(),
         any::<u16>(),
+        any::<bool>(),
         prop::collection::vec(prop::collection::vec(run, 0..4), 0..4),
     )
-        .prop_map(|(cursor_x, cursor_y, rows)| Vt100Snapshot {
+        .prop_map(|(cursor_x, cursor_y, cursor_visible, rows)| Vt100Snapshot {
             cursor_x,
             cursor_y,
+            cursor_visible,
             rows,
         })
 }
@@ -192,7 +230,9 @@ proptest! {
         // Prefix the same random bytes with a valid length to reach the payload parser, too.
         let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
         framed.extend_from_slice(&bytes);
-        for input in [&bytes, &framed] {
+        let mut extended = framed.clone();
+        extended[0] |= 0x80;
+        for input in [&bytes, &framed, &extended] {
             let _ = ViewportCodec::default().decode_eof(&mut BytesMut::from(input.as_slice()));
         }
     }

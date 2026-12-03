@@ -56,11 +56,13 @@ fn encode(text: &str, cursor_x: u16, cursor_y: u16) -> io::Result<BytesMut> {
     let snapshot = Vt100Snapshot {
         cursor_x,
         cursor_y,
+        cursor_visible: true,
         rows: vec![vec![StyledRun {
             foreground: [255, 180, 64],
             background: [0, 0, 0],
             bold: true,
             italic: false,
+            underline: false,
             text: text.into(),
         }]],
     };
