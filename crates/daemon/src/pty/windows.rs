@@ -5,7 +5,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::mpsc as thread_channel;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc as thread_channel};
 use std::thread;
 use std::time::Duration;
 
@@ -28,8 +29,25 @@ const CURSOR_STARTUP_DEADLINE: Duration = Duration::from_secs(2);
 
 type Reply = oneshot::Sender<io::Result<()>>;
 
-struct WriteRequest(Vec<u8>, Reply);
+enum WriteRequest {
+    Data(Vec<u8>, Reply),
+    Stop,
+}
 struct ResizeRequest(PtySize, Reply);
+
+struct StopWriter {
+    closed: Arc<AtomicBool>,
+    writes: mpsc::Sender<WriteRequest>,
+}
+
+impl Drop for StopWriter {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        // A full queue already wakes the writer, which checks the flag
+        // before touching that request. Never block the supervisor here.
+        let _ = self.writes.try_send(WriteRequest::Stop);
+    }
+}
 
 struct Output {
     incoming: mpsc::Receiver<io::Result<Vec<u8>>>,
@@ -78,14 +96,21 @@ impl PtySession {
         let (writes, requests) = mpsc::channel(1);
         let (controls, control) = thread_channel::channel();
         let (launch, started) = thread_channel::sync_channel::<Running>(1);
-        let (startup, cursor_query) = thread_channel::sync_channel(1);
+        // Rendezvous: a returned send means the writer actually received the
+        // query. A buffered channel can lose it between timeout and drop.
+        let (startup, cursor_query) = thread_channel::sync_channel(0);
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop_writer = StopWriter {
+            closed: Arc::clone(&closed),
+            writes: writes.clone(),
+        };
 
         thread::Builder::new()
             .name("fleet-conpty-reader".into())
             .spawn(move || drain_output(reader, output, startup))?;
         thread::Builder::new()
             .name("fleet-conpty-writer".into())
-            .spawn(move || pump_input(writer, requests, cursor_query))?;
+            .spawn(move || pump_input(writer, requests, cursor_query, closed))?;
         let event_ticket_id = ticket_id.clone();
         thread::Builder::new()
             .name("fleet-conpty-supervisor".into())
@@ -99,6 +124,7 @@ impl PtySession {
                         message: error.to_string(),
                     },
                 };
+                drop(stop_writer);
                 let _ = exits.send(PtyExitEvent {
                     ticket_id: event_ticket_id,
                     outcome,
@@ -169,7 +195,7 @@ impl PtySession {
         for chunk in bytes.chunks(CHUNK) {
             let (reply, result) = oneshot::channel();
             self.writes
-                .send(WriteRequest(chunk.to_vec(), reply))
+                .send(WriteRequest::Data(chunk.to_vec(), reply))
                 .await
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
             result.await.map_err(|_| io::ErrorKind::BrokenPipe)??;
@@ -246,6 +272,7 @@ fn take_startup_query(
             Ok(0) => break,
             Ok(_) => prefix.push(byte[0]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
             Err(error) => return Err(error),
         }
     }
@@ -260,13 +287,20 @@ fn pump_input(
     mut writer: Box<dyn Write + Send>,
     mut requests: mpsc::Receiver<WriteRequest>,
     cursor_query: thread_channel::Receiver<bool>,
+    closed: Arc<AtomicBool>,
 ) {
     let needs_reply = matches!(cursor_query.recv_timeout(CURSOR_STARTUP_DEADLINE), Ok(true));
     drop(cursor_query);
     if needs_reply && writer.write_all(HOME_CURSOR).is_err() {
         return;
     }
-    while let Some(WriteRequest(bytes, reply)) = requests.blocking_recv() {
+    while let Some(request) = requests.blocking_recv() {
+        if closed.load(Ordering::Acquire) {
+            break;
+        }
+        let WriteRequest::Data(bytes, reply) = request else {
+            break;
+        };
         if reply.is_closed() {
             continue;
         }
@@ -326,4 +360,71 @@ fn terminate(child: &mut dyn Child) -> io::Result<i32> {
         return completed(child)?.ok_or(error);
     }
     child.wait().map(|status| status.exit_code() as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cursor_query_is_not_stripped_if_the_writer_has_timed_out() {
+        let (startup, cursor) = thread_channel::sync_channel(0);
+        assert!(matches!(
+            cursor.recv_timeout(Duration::ZERO),
+            Err(thread_channel::RecvTimeoutError::Timeout)
+        ));
+        let (done, prefix) = thread_channel::channel();
+        let reader = thread::spawn(move || {
+            let mut bytes = CURSOR_QUERY;
+            done.send(take_startup_query(&mut bytes, startup).unwrap())
+                .unwrap();
+        });
+        // Model preemption between the writer timing out and dropping its receiver.
+        let pending = prefix.recv_timeout(Duration::from_millis(30));
+        drop(cursor);
+        assert!(matches!(
+            pending,
+            Err(thread_channel::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(
+            prefix.recv_timeout(Duration::from_secs(3)).unwrap(),
+            CURSOR_QUERY
+        );
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn stopping_an_idle_writer_releases_it_even_if_session_is_retained() {
+        struct Writer(thread_channel::Sender<()>);
+        impl Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Writer {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let (done, dropped) = thread_channel::channel();
+        let (ready, cursor_query) = thread_channel::sync_channel(0);
+        let (writes, requests) = mpsc::channel(1);
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = StopWriter {
+            closed: Arc::clone(&closed),
+            writes: writes.clone(),
+        };
+        let writer = thread::spawn(move || {
+            pump_input(Box::new(Writer(done)), requests, cursor_query, closed)
+        });
+        ready.send(false).unwrap();
+        drop(stop);
+        dropped.recv_timeout(Duration::from_secs(3)).unwrap();
+        writer.join().unwrap();
+        assert!(writes.is_closed());
+    }
 }

@@ -131,9 +131,31 @@ exit 7
     let exit = timeout(DEADLINE, exits.recv()).await.unwrap().unwrap();
     assert_eq!(exit.ticket_id, "AFM-11");
     assert_eq!(exit.outcome, PtyExitOutcome::Exited { code: 7 });
+    timeout(DEADLINE, async {
+        let mut buffer = [0; 256];
+        while session.read(&mut buffer).await.unwrap() != 0 {}
+    })
+    .await
+    .expect("ConPTY released its output pipe");
+    assert_eq!(
+        session.write_all(b"late-input").await.unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
     eprintln!(
         "Native PowerShell: exact RGB bytes, alternate screen enter/leave, input after resize, 76x24 -> 109x36, and exit 7 verified."
     );
+}
+
+#[tokio::test]
+async fn windows_exit_code_259_is_not_mistaken_for_a_live_process() {
+    let (bus, mut exits) = mpsc::unbounded_channel();
+    let mut command = PtyCommand::new("cmd.exe");
+    command.args(["/d", "/c", "exit", "/b", "259"]);
+    let session = PtySession::spawn("exit-259", command, PtySize::default(), bus).unwrap();
+    let event = timeout(DEADLINE, exits.recv()).await.unwrap().unwrap();
+    assert_eq!(event.ticket_id, "exit-259");
+    assert_eq!(event.outcome, PtyExitOutcome::Exited { code: 259 });
+    drop(session);
 }
 
 #[tokio::test]
