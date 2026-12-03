@@ -22,6 +22,9 @@ use super::{PtyCommand, PtyExitEvent, PtyExitOutcome, PtySize, validate_size};
 const CHUNK: usize = 4096;
 const OUTPUT_QUEUE: usize = 16;
 const EXIT_POLL: Duration = Duration::from_millis(25);
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+const HOME_CURSOR: &[u8] = b"\x1b[1;1R";
+const CURSOR_STARTUP_DEADLINE: Duration = Duration::from_secs(2);
 
 type Reply = oneshot::Sender<io::Result<()>>;
 
@@ -75,13 +78,14 @@ impl PtySession {
         let (writes, requests) = mpsc::channel(1);
         let (controls, control) = thread_channel::channel();
         let (launch, started) = thread_channel::sync_channel::<Running>(1);
+        let (startup, cursor_query) = thread_channel::sync_channel(1);
 
         thread::Builder::new()
             .name("fleet-conpty-reader".into())
-            .spawn(move || drain_output(reader, output))?;
+            .spawn(move || drain_output(reader, output, startup))?;
         thread::Builder::new()
             .name("fleet-conpty-writer".into())
-            .spawn(move || pump_input(writer, requests))?;
+            .spawn(move || pump_input(writer, requests, cursor_query))?;
         let event_ticket_id = ticket_id.clone();
         thread::Builder::new()
             .name("fleet-conpty-supervisor".into())
@@ -193,9 +197,21 @@ fn lock_working_directory(command: &mut PtyCommand) -> io::Result<Option<File>> 
     Ok(Some(guard))
 }
 
-fn drain_output(mut reader: Box<dyn Read + Send>, sender: mpsc::Sender<io::Result<Vec<u8>>>) {
+fn drain_output(
+    mut reader: Box<dyn Read + Send>,
+    sender: mpsc::Sender<io::Result<Vec<u8>>>,
+    startup: thread_channel::SyncSender<bool>,
+) {
+    let prefix = match take_startup_query(&mut *reader, startup) {
+        Ok(prefix) => prefix,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return,
+        Err(error) => {
+            let _ = sender.blocking_send(Err(error));
+            return;
+        }
+    };
     let mut buffer = [0; CHUNK];
-    let mut deliver = true;
+    let mut deliver = prefix.is_empty() || sender.blocking_send(Ok(prefix)).is_ok();
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
@@ -216,7 +232,40 @@ fn drain_output(mut reader: Box<dyn Read + Send>, sender: mpsc::Sender<io::Resul
     }
 }
 
-fn pump_input(mut writer: Box<dyn Write + Send>, mut requests: mpsc::Receiver<WriteRequest>) {
+// portable-pty sets PSEUDOCONSOLE_INHERIT_CURSOR. Consume just the
+// leading startup query, which can be split across reads. Preserve bytes if
+// there is no query, or if the writer's startup wait has already elapsed.
+fn take_startup_query(
+    reader: &mut dyn Read,
+    startup: thread_channel::SyncSender<bool>,
+) -> io::Result<Vec<u8>> {
+    let mut prefix = Vec::with_capacity(CURSOR_QUERY.len());
+    let mut byte = [0_u8];
+    while prefix.len() < CURSOR_QUERY.len() && CURSOR_QUERY.starts_with(&prefix) {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => prefix.push(byte[0]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let query = prefix == CURSOR_QUERY;
+    if startup.send(query).is_ok() && query {
+        prefix.clear();
+    }
+    Ok(prefix)
+}
+
+fn pump_input(
+    mut writer: Box<dyn Write + Send>,
+    mut requests: mpsc::Receiver<WriteRequest>,
+    cursor_query: thread_channel::Receiver<bool>,
+) {
+    let needs_reply = matches!(cursor_query.recv_timeout(CURSOR_STARTUP_DEADLINE), Ok(true));
+    drop(cursor_query);
+    if needs_reply && writer.write_all(HOME_CURSOR).is_err() {
+        return;
+    }
     while let Some(WriteRequest(bytes, reply)) = requests.blocking_recv() {
         if reply.is_closed() {
             continue;

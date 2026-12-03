@@ -84,12 +84,16 @@ exit 7
     assert!(
         output
             .windows(b"\x1b[?1049h".len())
-            .any(|bytes| bytes == b"\x1b[?1049h")
+            .any(|bytes| bytes == b"\x1b[?1049h"),
+        "alternate screen entry missing: {:?}",
+        String::from_utf8_lossy(&output)
     );
     assert!(
         output
             .windows(b"\x1b[38;2;19;83;197mAFM_RGB".len())
-            .any(|bytes| bytes == b"\x1b[38;2;19;83;197mAFM_RGB")
+            .any(|bytes| bytes == b"\x1b[38;2;19;83;197mAFM_RGB"),
+        "RGB marker missing: {:?}",
+        String::from_utf8_lossy(&output)
     );
     assert!(
         output
@@ -120,7 +124,9 @@ exit 7
     assert!(
         output
             .windows(b"\x1b[?1049l".len())
-            .any(|bytes| bytes == b"\x1b[?1049l")
+            .any(|bytes| bytes == b"\x1b[?1049l"),
+        "alternate screen exit missing: {:?}",
+        String::from_utf8_lossy(&output)
     );
     let exit = timeout(DEADLINE, exits.recv()).await.unwrap().unwrap();
     assert_eq!(exit.ticket_id, "AFM-11");
