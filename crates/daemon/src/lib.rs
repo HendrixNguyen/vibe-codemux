@@ -1,5 +1,7 @@
 //! Reusable daemon components shared with integration tests.
 
+#[cfg(unix)]
+pub mod dependency_reuse;
 mod harness_config;
 mod lifecycle;
 #[cfg(any(unix, windows))]
