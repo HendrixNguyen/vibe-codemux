@@ -23,6 +23,20 @@ pub struct ArtifactSpec<'a> {
     pub constraints: &'a str,
 }
 
+/// A completed publication. A cleanup warning does not invalidate `path`.
+#[derive(Debug)]
+pub struct PublishedSpec {
+    pub path: PathBuf,
+    pub cleanup_warning: Option<CleanupWarning>,
+}
+
+/// The published artifact remains valid, but its temporary hard link may need cleanup.
+#[derive(Debug)]
+pub struct CleanupWarning {
+    pub temporary: PathBuf,
+    pub error: io::Error,
+}
+
 /// Publishes one complete, previously absent `spec.md` below `artifact_root`.
 ///
 /// `artifact_root` is a trusted, daemon-selected root outside the tracked
@@ -31,7 +45,16 @@ pub struct ArtifactSpec<'a> {
 /// that private directory and its parents stable during publication. The
 /// final publish uses a hard link on the same filesystem, so a collision
 /// never replaces an artifact. Filesystems without hard links fail closed.
-pub fn publish_spec(artifact_root: &Path, spec: &ArtifactSpec<'_>) -> io::Result<PathBuf> {
+/// Once linked, cleanup failure is returned as a warning, not a publish error.
+pub fn publish_spec(artifact_root: &Path, spec: &ArtifactSpec<'_>) -> io::Result<PublishedSpec> {
+    publish_spec_with_cleanup(artifact_root, spec, |path| fs::remove_file(path))
+}
+
+fn publish_spec_with_cleanup(
+    artifact_root: &Path,
+    spec: &ArtifactSpec<'_>,
+    cleanup: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<PublishedSpec> {
     validate(spec)?;
     ensure_directory(artifact_root)?;
 
@@ -44,11 +67,16 @@ pub fn publish_spec(artifact_root: &Path, spec: &ArtifactSpec<'_>) -> io::Result
 
     match fs::hard_link(&temporary, &destination) {
         Ok(()) => {
-            fs::remove_file(&temporary)?;
-            Ok(destination)
+            let cleanup_warning = cleanup(&temporary)
+                .err()
+                .map(|error| CleanupWarning { temporary, error });
+            Ok(PublishedSpec {
+                path: destination,
+                cleanup_warning,
+            })
         }
         Err(error) => {
-            let _ = fs::remove_file(&temporary);
+            let _ = cleanup(&temporary);
             Err(error)
         }
     }
@@ -154,7 +182,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{ArtifactSpec, publish_spec};
+    use super::{ArtifactSpec, publish_spec, publish_spec_with_cleanup};
 
     fn spec() -> ArtifactSpec<'static> {
         ArtifactSpec {
@@ -170,12 +198,50 @@ mod tests {
     fn publishes_the_complete_deterministic_spec_at_the_fixed_suffix() {
         let fixture = tempdir().unwrap();
 
-        let path = publish_spec(fixture.path(), &spec()).unwrap();
+        let published = publish_spec(fixture.path(), &spec()).unwrap();
 
-        assert_eq!(path, fixture.path().join(".fleet/artifacts/T-18/spec.md"));
+        assert!(published.cleanup_warning.is_none());
         assert_eq!(
-            fs::read_to_string(path).unwrap(),
+            published.path,
+            fixture.path().join(".fleet/artifacts/T-18/spec.md")
+        );
+        assert_eq!(
+            fs::read_to_string(published.path).unwrap(),
             "# Ticket specification\n\n- Ticket ID: T-18\n- Harness ID: codex\n- Base branch: main\n\n## Prompt\n\nImplement only AFM-18.\n\n## Constraints\n\nKeep the change small.\n"
+        );
+    }
+
+    #[test]
+    fn cleanup_failure_after_link_reports_published_path_and_warning() {
+        let fixture = tempdir().unwrap();
+        let published = publish_spec_with_cleanup(fixture.path(), &spec(), |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected cleanup failure",
+            ))
+        })
+        .unwrap();
+
+        assert_eq!(
+            published.path,
+            fixture.path().join(".fleet/artifacts/T-18/spec.md")
+        );
+        let warning = published.cleanup_warning.unwrap();
+        assert_eq!(warning.error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(warning.error.to_string(), "injected cleanup failure");
+        assert_eq!(warning.temporary.parent(), published.path.parent());
+        assert!(warning.temporary.exists());
+        assert_eq!(
+            fs::read(&warning.temporary).unwrap(),
+            fs::read(&published.path).unwrap()
+        );
+        assert_eq!(
+            publish_spec(fixture.path(), &spec()).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            fs::read(&published.path).unwrap(),
+            fs::read(&warning.temporary).unwrap()
         );
     }
 
@@ -249,6 +315,12 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let published = results
+            .iter()
+            .find_map(|result| result.as_ref().ok())
+            .unwrap();
+        assert_eq!(published.path, root.join(".fleet/artifacts/T-18/spec.md"));
+        assert!(published.cleanup_warning.is_none());
         assert_eq!(
             results
                 .iter()

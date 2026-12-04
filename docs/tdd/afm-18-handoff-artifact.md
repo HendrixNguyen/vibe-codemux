@@ -6,4 +6,4 @@
 cargo test -p daemon --locked --lib artifact_writer
 ```
 
-The tests cover first-run content, existing and concurrent writers, invalid ticket IDs, and symlinked parents. This is the writer only. Production auto-creation, the admission transaction and the constraints source remain with AFM-98; AFM-18's end-to-end acceptance is not yet met.
+`publish_spec` returns a published path with an optional cleanup warning. If removing the temporary hard link fails after publication, the artifact is still reported as published; the warning includes the temporary path and I/O error for diagnosis. The tests cover first-run content, existing and concurrent writers, injected post-publication cleanup failure, invalid ticket IDs, and symlinked parents. This is the writer only. Production auto-creation, the admission transaction and the constraints source remain with AFM-98; AFM-18's end-to-end acceptance is not yet met.
