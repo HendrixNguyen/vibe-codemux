@@ -49,6 +49,11 @@ impl TerminalViewport {
         self.parser.process(bytes);
     }
 
+    /// Validate a size before changing another component that shares this grid.
+    pub fn validate_size(rows: u16, cols: u16) -> io::Result<()> {
+        dimensions(rows, cols).map(|_| ())
+    }
+
     pub fn resize(&mut self, rows: u16, cols: u16) -> io::Result<()> {
         let (rows, cols) = dimensions(rows, cols)?;
         self.parser.set_size(rows, cols);

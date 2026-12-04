@@ -101,6 +101,35 @@ fn interactive_worker_fixture() {
     let mut input = String::new();
     std::io::stdin().read_line(&mut input).unwrap();
     assert_eq!(input.trim(), "y");
+    assert_eq!(worker_dimensions(), (36, 109));
+}
+
+#[cfg(unix)]
+fn worker_dimensions() -> (u16, u16) {
+    let size = rustix::termios::tcgetwinsize(std::io::stdout()).unwrap();
+    (size.ws_row, size.ws_col)
+}
+
+#[cfg(windows)]
+fn worker_dimensions() -> (u16, u16) {
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    // SAFETY: the handle refers to the fixture's console output; info is
+    // writable for the whole call and not read if the API fails.
+    assert_ne!(
+        unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) },
+        0
+    );
+    (
+        (info.srWindow.Bottom - info.srWindow.Top + 1)
+            .try_into()
+            .unwrap(),
+        (info.srWindow.Right - info.srWindow.Left + 1)
+            .try_into()
+            .unwrap(),
+    )
 }
 
 #[tokio::test]
@@ -147,6 +176,20 @@ async fn normal_daemon_routes_interactive_pty_session() {
     })
     .await;
 
+    let bad_version = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 2, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
+    })).await;
+    assert_eq!(bad_version["code"], "unsupported_version");
+    assert_eq!(
+        session_raw_request(&endpoint, b"not-json\n").await["code"],
+        "invalid_request"
+    );
+    let mut oversized = vec![b' '; 32 * 1024 + 1];
+    oversized.push(b'\n');
+    assert_eq!(
+        session_raw_request(&endpoint, &oversized).await["code"],
+        "invalid_request"
+    );
     let wrong = session_request(&endpoint, serde_json::json!({
         "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-404", "raw_bytes": [121,13]
     })).await;
@@ -156,11 +199,23 @@ async fn normal_daemon_routes_interactive_pty_session() {
         "protocol_version": 1, "request": "pty_resize", "ticket_id": "T-25", "rows": 0, "cols": 109
     })).await;
     assert_eq!(invalid["code"], "invalid_request");
+    let too_large = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "pty_resize", "ticket_id": "T-25", "rows": 200, "cols": 200
+    })).await;
+    assert_eq!(too_large["code"], "invalid_request");
     let resized = session_request(&endpoint, serde_json::json!({
         "protocol_version": 1, "request": "pty_resize", "ticket_id": "T-25", "rows": 36, "cols": 109
     })).await;
     assert_eq!(resized["response"], "ok", "{resized}");
-    await_frame(&mut display, |frame| frame.rows.len() == 36).await;
+    await_frame(&mut display, |frame| {
+        frame.rows.len() == 36
+            && frame.rows[35]
+                .iter()
+                .map(|run| run.text.len())
+                .sum::<usize>()
+                == 109
+    })
+    .await;
 
     let approved = session_request(&endpoint, serde_json::json!({
         "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
@@ -181,6 +236,18 @@ async fn normal_daemon_routes_interactive_pty_session() {
     let mut retired = connect(&viewport_name).await;
     retired.write_all(b"T-25\n").await.unwrap();
     viewport::expect_closed(&mut retired).await;
+    let ended = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
+    })).await;
+    assert_eq!(ended["code"], "not_found");
+    drop(_stop);
+    timeout(DEADLINE, async {
+        while daemon::Lifecycle::try_acquire(&state).unwrap().is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn await_frame(
@@ -199,17 +266,29 @@ async fn await_frame(
 }
 
 async fn session_request(endpoint: &Endpoint, request: serde_json::Value) -> serde_json::Value {
+    session_raw_request(endpoint, format!("{request}\n").as_bytes()).await
+}
+
+async fn session_raw_request(endpoint: &Endpoint, bytes: &[u8]) -> serde_json::Value {
     let mut client = connect(&endpoint.name).await;
-    client
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .unwrap();
-    let mut line = String::new();
-    timeout(DEADLINE, client.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    serde_json::from_str(&line).unwrap()
+    timeout(DEADLINE, async {
+        client.write_all(bytes).await.unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(
+                client.read_line(&mut line).await.unwrap(),
+                0,
+                "missing command reply"
+            );
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if message.get("response").is_some() {
+                return message;
+            }
+        }
+    })
+    .await
+    .unwrap()
 }
 
 fn event(title: &str) -> ServerEvent {

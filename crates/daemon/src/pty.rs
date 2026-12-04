@@ -25,16 +25,10 @@ pub struct PtyExitEvent {
     pub outcome: PtyExitOutcome,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PtyExitOutcome {
-    Exited { code: i32 },
-    Signaled { signal: i32 },
-    WaitFailed { message: String },
-}
+pub use core_protocol::PtyExitOutcome;
 
 impl PtySession {
-    /// Applies a resize request routed to this session. The transport does not
-    /// yet dispatch inbound requests; callers select the associated session.
+    /// Applies a resize request after the caller selects the associated session.
     pub async fn apply_resize(&self, request: &ClientRequest) -> io::Result<()> {
         let ClientRequest::PtyResize {
             ticket_id,
