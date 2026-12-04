@@ -89,6 +89,129 @@ async fn occupied_endpoint_prevents_readiness_and_releases_instance_lock() {
     assert!(String::from_utf8_lossy(&restart.stdout).contains("event=ready pid="));
 }
 
+#[test]
+#[ignore = "subprocess fixture launched by the normal daemon"]
+fn interactive_worker_fixture() {
+    let id = std::env::var("FLEET_TICKET_ID").unwrap();
+    assert_eq!(
+        std::fs::read_to_string("workspace-marker").unwrap(),
+        "isolated"
+    );
+    println!("worker {id}: continue? [y/N]");
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input).unwrap();
+    assert_eq!(input.trim(), "y");
+}
+
+#[tokio::test]
+async fn normal_daemon_routes_interactive_pty_session() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("daemon-state");
+    let workspace = root.join("ticket-workspace");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    std::fs::write(workspace.join("workspace-marker"), "isolated").unwrap();
+    let binary = serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
+        "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'interactive_worker_fixture', '--nocapture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+    )).unwrap();
+
+    let output = daemon_command(&endpoint, &state)
+        .args([
+            "--run-for",
+            "20",
+            "--ticket",
+            "T-25",
+            "--harness",
+            "fixture",
+            "--workspace",
+        ])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let mut events = connect(&endpoint.name).await;
+    let viewport_name = viewport_endpoint(&endpoint.name);
+    let mut display = connect(&viewport_name).await;
+    display.write_all(b"T-25\n").await.unwrap();
+    await_frame(&mut display, |frame| {
+        viewport::contains(frame, "worker T-25: continue? [y/N]")
+    })
+    .await;
+
+    let wrong = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-404", "raw_bytes": [121,13]
+    })).await;
+    assert_eq!(wrong["response"], "error");
+    assert_eq!(wrong["code"], "not_found");
+    let invalid = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "pty_resize", "ticket_id": "T-25", "rows": 0, "cols": 109
+    })).await;
+    assert_eq!(invalid["code"], "invalid_request");
+    let resized = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "pty_resize", "ticket_id": "T-25", "rows": 36, "cols": 109
+    })).await;
+    assert_eq!(resized["response"], "ok", "{resized}");
+    await_frame(&mut display, |frame| frame.rows.len() == 36).await;
+
+    let approved = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
+    })).await;
+    assert_eq!(approved["response"], "ok", "{approved}");
+    let mut line = String::new();
+    timeout(DEADLINE, events.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let exit: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(exit["event"], "pty_exited", "{exit}");
+    assert_eq!(exit["ticket_id"], "T-25");
+    assert_eq!(
+        exit["outcome"],
+        serde_json::json!({"type":"exited", "code":0})
+    );
+    let mut retired = connect(&viewport_name).await;
+    retired.write_all(b"T-25\n").await.unwrap();
+    viewport::expect_closed(&mut retired).await;
+}
+
+async fn await_frame(
+    client: &mut BufReader<Client>,
+    predicate: impl Fn(&core_protocol::Vt100Snapshot) -> bool,
+) {
+    timeout(DEADLINE, async {
+        loop {
+            if predicate(&viewport::snapshot(client).await) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("matching viewport frame");
+}
+
+async fn session_request(endpoint: &Endpoint, request: serde_json::Value) -> serde_json::Value {
+    let mut client = connect(&endpoint.name).await;
+    client
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    timeout(DEADLINE, client.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
 fn event(title: &str) -> ServerEvent {
     ServerEvent::TicketUpdated {
         ticket: TaskTicket {
