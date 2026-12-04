@@ -89,10 +89,19 @@ async fn occupied_endpoint_prevents_readiness_and_releases_instance_lock() {
     assert!(String::from_utf8_lossy(&restart.stdout).contains("event=ready pid="));
 }
 
-#[cfg(unix)]
 #[test]
 #[ignore = "subprocess fixture launched by the normal daemon"]
 fn interactive_worker_fixture() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let _ = std::fs::write("worker-error", panic.to_string());
+        default_hook(panic);
+    }));
+    std::fs::write(
+        "worker-cwd",
+        std::env::current_dir().unwrap().display().to_string(),
+    )
+    .unwrap();
     // Gate the fixture so the no-replay exit subscription is connected before
     // the child can report a result. This is test coordination only.
     let started = std::time::Instant::now();
@@ -130,30 +139,22 @@ fn worker_dimensions() -> (u16, u16) {
 }
 
 #[cfg(windows)]
-const POWERSHELL_FIXTURE: &str = r#"
-$ErrorActionPreference = 'Stop'
-[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'worker-cwd'), $PWD.Path)
-$deadline = [DateTime]::UtcNow.AddSeconds(15)
-while (-not (Test-Path -LiteralPath 'client-ready')) {
-    if ([DateTime]::UtcNow -gt $deadline) { throw 'missing client readiness' }
-    Start-Sleep -Milliseconds 10
+fn worker_dimensions() -> (u16, u16) {
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    // SAFETY: Windows borrows the standard console handle; `info` is writable
+    // for the duration of the call and is used only after success.
+    let result = unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) };
+    assert_ne!(result, 0, "{}", io::Error::last_os_error());
+    let window = info.srWindow;
+    (
+        u16::try_from(i32::from(window.Bottom) - i32::from(window.Top) + 1).unwrap(),
+        u16::try_from(i32::from(window.Right) - i32::from(window.Left) + 1).unwrap(),
+    )
 }
-if ($env:FLEET_TICKET_ID -ne 'T-25') { throw 'wrong ticket' }
-if ([IO.File]::ReadAllText((Join-Path $PWD 'workspace-marker')) -ne 'isolated') { throw 'wrong workspace' }
-Set-Content -LiteralPath 'worker-pid' -Value $PID
-try {
-    [Console]::WriteLine('worker T-25: continue? [y/N]')
-    $inputLine = [Console]::ReadLine()
-    if ($inputLine -ne 'y') { throw "wrong input: [$inputLine]" }
-    if ([Console]::WindowWidth -ne 109 -or [Console]::WindowHeight -ne 36) {
-        throw "wrong dimensions: $([Console]::WindowWidth)x$([Console]::WindowHeight)"
-    }
-} catch {
-    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'worker-error'), $_.ToString())
-    throw
-}
-exit 0
-"#;
 
 #[tokio::test]
 async fn normal_daemon_routes_interactive_pty_session() {
@@ -173,21 +174,10 @@ async fn exercise_ticket_session(verify_ok: bool) {
     let workspace = root.join("ticket-workspace");
     std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
     std::fs::write(workspace.join("workspace-marker"), "isolated").unwrap();
-    #[cfg(unix)]
-    let (binary, args) = (
-        serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap(),
-        "['--ignored', '--exact', 'interactive_worker_fixture', '--nocapture']".to_owned(),
-    );
-    #[cfg(windows)]
-    let (binary, args) = {
-        let fixture = workspace.join("fixture.ps1");
-        std::fs::write(&fixture, POWERSHELL_FIXTURE).unwrap();
-        let script = serde_json::to_string(fixture.to_str().unwrap()).unwrap();
-        (
-            String::from("'powershell.exe'"),
-            format!("['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', {script}]"),
-        )
-    };
+    // Launch the fixture directly on both platforms. PowerShell's startup is
+    // exercised separately by the native ConPTY integration test.
+    let binary = serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    let args = "['--ignored', '--exact', 'interactive_worker_fixture', '--nocapture']";
     std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
         "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = {args}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
     )).unwrap();
@@ -252,8 +242,8 @@ async fn exercise_ticket_session(verify_ok: bool) {
     })).await;
     assert_eq!(premature["code"], "invalid_request");
     std::fs::write(workspace.join("client-ready"), "ready").unwrap();
-    // Cold PowerShell startup on a Windows CI runner has a different budget
-    // than protocol I/O. An observed exit still fails immediately.
+    // Allow more time for native worker startup than for ordinary protocol
+    // I/O on Windows CI. An observed exit still fails immediately.
     let startup_deadline = if cfg!(windows) {
         Duration::from_secs(20)
     } else {
