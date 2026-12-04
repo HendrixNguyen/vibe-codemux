@@ -2,25 +2,43 @@
 
 use core_protocol::ProjectConfig;
 use daemon::dependency_reuse::DependencyReuse;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 use windows_sys::Win32::{
-    Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FileAttributeTagInfo, GetFileInformationByHandleEx,
+    },
     System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT,
 };
 
 fn tag(path: &Path) -> u32 {
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    unsafe {
-        let mut data: WIN32_FIND_DATAW = std::mem::zeroed();
-        let h = FindFirstFileW(wide.as_ptr(), &mut data);
-        assert_ne!(h, windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE);
-        FindClose(h);
-        data.dwReserved0
-    }
+    let entry = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .unwrap();
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: the handle stays open and info is writable with the required size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            entry.as_raw_handle(),
+            FileAttributeTagInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    assert_ne!(
+        ok,
+        0,
+        "{}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    info.ReparseTag
 }
 
 #[test]
@@ -56,11 +74,16 @@ fn native_junction_batch_and_foreign_replacements() {
     nested.cleanup().unwrap();
     let mut first = prepare(&repo, &wt, &["node_modules", ".venv"]).unwrap();
     for name in ["node_modules", ".venv"] {
-        assert_eq!(tag(&wt.join(name)), IO_REPARSE_TAG_MOUNT_POINT);
+        let path = wt.join(name);
         assert_eq!(
-            fs::read_to_string(wt.join(name).join("sentinel")).unwrap(),
+            fs::read_to_string(path.join("sentinel")).unwrap_or_else(|err| panic!(
+                "{} read-through: {err}; target={:?}",
+                path.display(),
+                fs::read_link(&path)
+            )),
             name
         );
+        assert_eq!(tag(&path), IO_REPARSE_TAG_MOUNT_POINT, "{}", path.display());
     }
     fs::rename(wt.join("node_modules"), wt.join("moved")).unwrap();
     let mut second = prepare(&repo, &wt, &["node_modules"]).unwrap();
