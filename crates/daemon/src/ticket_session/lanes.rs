@@ -21,7 +21,6 @@ pub(super) struct Lanes {
     base: String,
     verifier: Vec<String>,
     ticket: TaskTicket,
-    dismissed_prompt: Option<String>,
 }
 
 impl Lanes {
@@ -57,7 +56,6 @@ impl Lanes {
                     cache_hit_ratio: 0.0,
                 },
             },
-            dismissed_prompt: None,
         }))
     }
 
@@ -77,15 +75,12 @@ impl Lanes {
             .as_deref()
             .map(str::trim)
             .filter(|line| line.ends_with("[y/N]"));
-        if prompt != self.dismissed_prompt.as_deref() {
-            self.dismissed_prompt = None;
-            if let Some(prompt) = prompt {
-                self.ticket.lane = TicketLane::NeedsYou {
-                    reason: prompt.to_owned(),
-                    pending_command: None,
-                };
-                return self.publish(events);
-            }
+        if let Some(prompt) = prompt {
+            self.ticket.lane = TicketLane::NeedsYou {
+                reason: prompt.to_owned(),
+                pending_command: None,
+            };
+            self.publish(events)?;
         }
         Ok(())
     }
@@ -94,13 +89,23 @@ impl Lanes {
         matches!(self.ticket.lane, TicketLane::NeedsYou { .. })
     }
 
-    pub(super) fn approved(&mut self, events: &EventPublisher) -> io::Result<()> {
-        if let TicketLane::NeedsYou { reason, .. } = &self.ticket.lane {
-            self.dismissed_prompt = Some(reason.clone());
-            self.ticket.lane = working();
-            self.publish(events)?;
+    /// Clear an old approval as soon as its prompt is no longer visible.
+    pub(super) fn invalidate_changed_prompt(
+        &mut self,
+        line: Option<&str>,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        if let TicketLane::NeedsYou { reason, .. } = &self.ticket.lane
+            && line.map(str::trim) != Some(reason.as_str())
+        {
+            self.resume(events)?;
         }
         Ok(())
+    }
+
+    pub(super) fn resume(&mut self, events: &EventPublisher) -> io::Result<()> {
+        self.ticket.lane = working();
+        self.publish(events)
     }
 
     pub(super) async fn complete(
@@ -115,9 +120,14 @@ impl Lanes {
         if self.awaiting_approval() {
             return self.fail("worker exited with an unanswered approval", events);
         }
-        let before = match inspect(&self.workspace, &self.base, &self.ticket.branch_name) {
-            Ok(diff) => diff,
-            Err(error) => return self.fail(&error.to_string(), events),
+        tokio::pin!(shutdown);
+        let before = tokio::select! {
+            biased;
+            () = &mut shutdown => return self.fail("verification cancelled by daemon shutdown", events),
+            inspection = self.inspect_async() => match inspection {
+                Ok(diff) => diff,
+                Err(error) => return self.fail(&error.to_string(), events),
+            },
         };
         self.ticket.diff = before.diff;
         self.ticket.lane = TicketLane::InReview {
@@ -125,6 +135,11 @@ impl Lanes {
             attempt: 1,
         };
         self.publish(events)?;
+        tokio::select! {
+            biased;
+            () = &mut shutdown => return self.fail("verification cancelled by daemon shutdown", events),
+            () = std::future::ready(()) => (),
+        }
         let mut child = match Command::new(&self.verifier[0])
             .args(&self.verifier[1..])
             .current_dir(&self.workspace)
@@ -140,7 +155,7 @@ impl Lanes {
         };
         let outcome = tokio::select! {
             biased;
-            () = shutdown => None,
+            () = &mut shutdown => None,
             status = timeout(VERIFY_DEADLINE, child.wait()) => Some(status),
         };
         match outcome {
@@ -160,15 +175,30 @@ impl Lanes {
             }
             Some(Ok(Ok(_))) => (),
         }
-        let after = match inspect(&self.workspace, &self.base, &self.ticket.branch_name) {
-            Ok(diff) => diff,
-            Err(error) => return self.fail(&error.to_string(), events),
+        let after = tokio::select! {
+            biased;
+            () = &mut shutdown => return self.fail("verification cancelled by daemon shutdown", events),
+            inspection = self.inspect_async() => match inspection {
+                Ok(diff) => diff,
+                Err(error) => return self.fail(&error.to_string(), events),
+            },
         };
         if before.head != after.head || before.base != after.base {
             return self.fail("branch or base changed during verification", events);
         }
         self.ticket.lane = TicketLane::ReadyToMerge;
         self.publish(events)
+    }
+
+    async fn inspect_async(&self) -> io::Result<Candidate> {
+        let (workspace, base, branch) = (
+            self.workspace.clone(),
+            self.base.clone(),
+            self.ticket.branch_name.clone(),
+        );
+        tokio::task::spawn_blocking(move || inspect(&workspace, &base, &branch))
+            .await
+            .map_err(io::Error::other)?
     }
 
     fn fail(mut self, message: &str, events: &EventPublisher) -> io::Result<()> {

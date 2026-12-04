@@ -190,11 +190,16 @@ impl TicketSession {
                 }
                 command = commands.recv(), if !commands.is_closed() => {
                     if let Some(RoutedRequest { request, reply }) = command && !reply.is_closed() {
+                        let approving = matches!(request, ClientRequest::TriageAction { action: TriageAction::ApproveTool, .. });
                         let result = if self.exit.is_some() || eof {
                             Err(RequestError::NotFound)
                         } else {
                             self.apply(request, events).await
                         };
+                        if approving && result.is_ok() {
+                            // Only output arriving after approval can arm a new prompt.
+                            pending_scan = false;
+                        }
                         let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok));
                     }
                 }
@@ -203,7 +208,11 @@ impl TicketSession {
                     eof = count == 0;
                     if !eof {
                         self.viewport.feed(&buffer[..count])?;
-                        if self.lanes.is_some() {
+                        if let Some(lanes) = &mut self.lanes {
+                            if lanes.awaiting_approval() {
+                                let line = self.viewport.last_nonblank_row()?;
+                                lanes.invalidate_changed_prompt(line.as_deref(), events)?;
+                            }
                             pending_scan = true;
                             prompt.as_mut().reset(Instant::now() + PROMPT_QUIET);
                         }
@@ -226,7 +235,10 @@ impl TicketSession {
                 if ticket_id != &self.ticket {
                     return Err(RequestError::NotFound);
                 }
-                if raw_bytes.is_empty() || raw_bytes.len() > INPUT_LIMIT {
+                if raw_bytes.is_empty()
+                    || raw_bytes.len() > INPUT_LIMIT
+                    || self.lanes.as_ref().is_some_and(Lanes::awaiting_approval)
+                {
                     return Err(RequestError::InvalidRequest);
                 }
                 // Cancellation can leave a partial write; clients must not
@@ -258,9 +270,16 @@ impl TicketSession {
                 if ticket_id != &self.ticket {
                     return Err(RequestError::NotFound);
                 }
-                let Some(lanes) = &self.lanes else {
+                let Some(lanes) = &mut self.lanes else {
                     return Err(RequestError::UnsupportedRequest);
                 };
+                let visible = self
+                    .viewport
+                    .last_nonblank_row()
+                    .map_err(|_| RequestError::SessionIo)?;
+                lanes
+                    .invalidate_changed_prompt(visible.as_deref(), events)
+                    .map_err(|_| RequestError::SessionIo)?;
                 if !lanes.awaiting_approval() {
                     return Err(RequestError::InvalidRequest);
                 }
@@ -268,7 +287,7 @@ impl TicketSession {
                 self.lanes
                     .as_mut()
                     .unwrap()
-                    .approved(events)
+                    .resume(events)
                     .map_err(|_| RequestError::SessionIo)
             }
             _ => Err(RequestError::UnsupportedRequest),

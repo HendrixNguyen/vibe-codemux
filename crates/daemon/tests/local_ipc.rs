@@ -109,10 +109,17 @@ fn interactive_worker_fixture() {
         "isolated"
     );
     std::fs::write("worker-pid", std::process::id().to_string()).unwrap();
-    println!("worker {id}: continue? [y/N]");
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input).unwrap();
-    assert_eq!(input.trim(), "y");
+    let prompts = if std::path::Path::new("repeat-prompt").exists() {
+        2
+    } else {
+        1
+    };
+    for _ in 0..prompts {
+        println!("worker {id}: continue? [y/N]");
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).unwrap();
+        assert_eq!(input.trim(), "y");
+    }
     assert_eq!(worker_dimensions(), (36, 109));
 }
 
@@ -197,10 +204,13 @@ async fn exercise_ticket_session(verify_ok: bool) {
     .unwrap();
     std::fs::write(
         workspace.join(".gitignore"),
-        "client-ready\nworker-pid\nworker-cwd\nworker-error\n",
+        "client-ready\nworker-pid\nworker-cwd\nworker-error\nrepeat-prompt\n",
     )
     .unwrap();
     let repo = fixture_ticket_repo(&workspace);
+    if !verify_ok {
+        std::fs::write(workspace.join("repeat-prompt"), "repeat").unwrap();
+    }
 
     let start_session = || {
         let output = daemon_command(&endpoint, &state)
@@ -280,6 +290,10 @@ async fn exercise_ticket_session(verify_ok: bool) {
 
     eprintln!("Observed prompt over the viewport");
     expect_lane(&mut events, "NeedsYou").await;
+    let raw_approval = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
+    })).await;
+    assert_eq!(raw_approval["code"], "invalid_request");
     let bad_version = session_request(
         &endpoint,
         serde_json::json!({
@@ -326,11 +340,11 @@ async fn exercise_ticket_session(verify_ok: bool) {
     .await;
 
     eprintln!("Observed resized viewport");
-    let approved = session_request(&endpoint, serde_json::json!({
-        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_tool"}
-    })).await;
-    assert_eq!(approved["response"], "ok", "{approved}");
-    expect_lane(&mut events, "Working").await;
+    approve_tool(&endpoint, &mut events).await;
+    if !verify_ok {
+        expect_lane(&mut events, "NeedsYou").await;
+        approve_tool(&endpoint, &mut events).await;
+    }
     let mut line = String::new();
     timeout(DEADLINE, events.read_line(&mut line))
         .await
@@ -432,6 +446,14 @@ fn fixture_ticket_repo(workspace: &std::path::Path) -> git2::Repository {
         .unwrap();
     }
     repo
+}
+
+async fn approve_tool(endpoint: &Endpoint, events: &mut BufReader<Client>) {
+    let approved = session_request(endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_tool"}
+    })).await;
+    assert_eq!(approved["response"], "ok", "{approved}");
+    expect_lane(events, "Working").await;
 }
 
 async fn expect_lane(client: &mut BufReader<Client>, expected: &str) {
