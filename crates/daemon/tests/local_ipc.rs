@@ -89,6 +89,7 @@ async fn occupied_endpoint_prevents_readiness_and_releases_instance_lock() {
     assert!(String::from_utf8_lossy(&restart.stdout).contains("event=ready pid="));
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "subprocess fixture launched by the normal daemon"]
 fn interactive_worker_fixture() {
@@ -122,26 +123,21 @@ fn worker_dimensions() -> (u16, u16) {
 }
 
 #[cfg(windows)]
-fn worker_dimensions() -> (u16, u16) {
-    use windows_sys::Win32::System::Console::{
-        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE,
-    };
-    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
-    // SAFETY: the handle refers to the fixture's console output; info is
-    // writable for the whole call and not read if the API fails.
-    assert_ne!(
-        unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) },
-        0
-    );
-    (
-        (info.srWindow.Bottom - info.srWindow.Top + 1)
-            .try_into()
-            .unwrap(),
-        (info.srWindow.Right - info.srWindow.Left + 1)
-            .try_into()
-            .unwrap(),
-    )
+const POWERSHELL_FIXTURE: &str = r#"
+$ErrorActionPreference = 'Stop'
+$deadline = [DateTime]::UtcNow.AddSeconds(15)
+while (-not (Test-Path -LiteralPath 'client-ready')) {
+    if ([DateTime]::UtcNow -gt $deadline) { throw 'missing client readiness' }
+    Start-Sleep -Milliseconds 10
 }
+if ($env:FLEET_TICKET_ID -ne 'T-25') { throw 'wrong ticket' }
+if ([IO.File]::ReadAllText((Join-Path $PWD 'workspace-marker')) -ne 'isolated') { throw 'wrong workspace' }
+Set-Content -LiteralPath 'worker-pid' -Value $PID
+[Console]::WriteLine('worker T-25: continue? [y/N]')
+if ([Console]::ReadLine() -ne 'y') { throw 'wrong input' }
+if ([Console]::WindowWidth -ne 109 -or [Console]::WindowHeight -ne 36) { throw 'wrong dimensions' }
+exit 0
+"#;
 
 #[tokio::test]
 async fn normal_daemon_routes_interactive_pty_session() {
@@ -151,9 +147,21 @@ async fn normal_daemon_routes_interactive_pty_session() {
     let workspace = root.join("ticket-workspace");
     std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
     std::fs::write(workspace.join("workspace-marker"), "isolated").unwrap();
-    let binary = serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    #[cfg(unix)]
+    let (binary, args) = (
+        serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap(),
+        "['--ignored', '--exact', 'interactive_worker_fixture', '--nocapture']",
+    );
+    #[cfg(windows)]
+    let (binary, args) = {
+        std::fs::write(workspace.join("fixture.ps1"), POWERSHELL_FIXTURE).unwrap();
+        (
+            String::from("'powershell.exe'"),
+            "['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'fixture.ps1']",
+        )
+    };
     std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
-        "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'interactive_worker_fixture', '--nocapture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+        "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = {args}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
     )).unwrap();
 
     let start_session = || {
@@ -186,6 +194,13 @@ async fn normal_daemon_routes_interactive_pty_session() {
     let viewport_name = viewport_endpoint(&endpoint.name);
     let mut display = connect(&viewport_name).await;
     display.write_all(b"T-25\n").await.unwrap();
+    timeout(DEADLINE, async {
+        while !workspace.join("worker-pid").is_file() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker fixture did not reach its prompt");
     await_frame(&mut display, "initial prompt", |frame| {
         viewport::contains(frame, "worker T-25: continue? [y/N]")
     })
