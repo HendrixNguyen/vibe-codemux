@@ -24,16 +24,19 @@ A separate, read-only UX reviewer audited captures at 1440, 768, and 375px. The 
 
 ## Browser verification
 
-From the repository root, use a disposable install for the smoke test (Bash):
+The browser tooling is isolated in this directory and pinned by [`package-lock.json`](package-lock.json). With Node 24.11.1, run:
 
 ```sh
-deps=$(mktemp -d)
-npm install --prefix "$deps" playwright@1.65.2 axe-core@4.14.1
-"$deps/node_modules/.bin/playwright" install chromium
-NODE_PATH="$deps/node_modules" node docs/ui-prototype/smoke.cjs
+cd docs/ui-prototype
+npm ci
+npx playwright install chromium
+npm run test:config
+npm run smoke
 ```
 
-Set `CHROMIUM_PATH` to use an existing Chromium executable. Set `SCREENSHOT_PATH` to save the desktop viewport capture.
+On a fresh Ubuntu machine, use `npx playwright install --with-deps chromium` so Playwright also installs Chromium's system libraries. Set `CHROMIUM_PATH` to use an existing Chromium executable, or `SCREENSHOT_PATH` to save the desktop viewport capture. The smoke test opens the local `file://` prototype and aborts any HTTP or HTTPS request.
+
+[`Prototype browser smoke`](../../.github/workflows/browser-smoke.yml) runs the same pinned install, Chromium smoke suite, and axe checks on Ubuntu for pull requests and `main` pushes that change this prototype or the browser workflow. Unrelated Rust-only changes do not trigger this workflow. Assertion failures, browser errors, unexpected network requests, and axe violations are printed by `smoke.cjs` and fail the job.
 
 - **RED `7d0a708`:** Chromium reported `ERR_FILE_NOT_FOUND` before the prototype existed.
 - **GREEN:** Chromium verified the Dark Carbon canvas and terminal colors, 48px/28px chrome, 45/55 and 55/45 splits, ticket and file selection, all drawer layouts, keyboard mode changes, approval transition, collapsible lanes, new ticket modal, and command palette. No horizontal page overflow at 1440px, 768px, or 375px; no console errors or network requests. Axe found no violations in the desktop board/drawer, new-ticket and create-workspace dialogs, tablet shortcut dialog, or mobile inspection drawer states tested. The sidebar checks cover cost totals, context usage and near-limit warnings, parent labels, linked selection, and smaller-screen open and close. The smoke test also verifies keyboard and pointer resizing, restored widths after reload, isolated workspace switching, workspace creation with duplicate-name validation, edit and confirmed deletion, the first-ticket flow, OpenCode selection, lane filtering, cross-workspace search and harness actions, safe terminal input, the failure/retry/abort paths, and reset to defaults.
