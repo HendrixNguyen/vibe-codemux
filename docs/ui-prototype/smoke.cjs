@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { chromium } = require('playwright');
+const { installContextMonitoring } = require('./browser-monitor.cjs');
 
 async function checkAxe(page, label) {
   if (!(await page.evaluate(() => Boolean(window.axe)))) await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') });
@@ -11,16 +12,12 @@ async function checkAxe(page, label) {
 
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  const errors = [];
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const desktopContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await installContextMonitoring(desktopContext, errors, 'desktop prototype');
+    const page = await desktopContext.newPage();
     page.setDefaultTimeout(3000);
-    const errors = [];
-    page.on('pageerror', (error) => errors.push(error.message));
-    page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
-    await page.route(/^https?:/, (route) => {
-      errors.push(`Unexpected network request: ${route.request().url()}`);
-      return route.abort();
-    });
     await page.goto(pathToFileURL(path.join(__dirname, 'index.html')).href);
     assert.deepEqual(await page.locator('[data-lane]').evaluateAll((lanes) => lanes.map((lane) => lane.dataset.lane)),
       ['needs-you', 'in-review', 'working', 'ready']);
@@ -276,7 +273,6 @@ async function checkAxe(page, label) {
     assert.equal(await usage.isVisible(), true);
     await page.getByRole('button', { name: 'Close agent usage' }).click();
     assert.equal(await usage.isVisible(), false);
-    assert.deepEqual(errors, []);
     await page.setViewportSize({ width: 1440, height: 900 });
     for (const state of ['board and drawer', 'new ticket dialog', 'new workspace dialog']) {
       if (state === 'new ticket dialog') await page.getByRole('button', { name: /New Ticket/ }).click();
@@ -284,7 +280,6 @@ async function checkAxe(page, label) {
       await checkAxe(page, state);
       if (state !== 'board and drawer') await page.getByRole('button', { name: 'Cancel' }).click();
     }
-    assert.deepEqual(errors, []);
     await page.getByRole('button', { name: 'Demo guide' }).click();
     await Promise.all([
       page.waitForEvent('load'),
@@ -294,7 +289,9 @@ async function checkAxe(page, label) {
     assert.equal(await workspace.locator('option').count(), 2);
     assert.equal(await needsYou.locator('[data-ticket="T-104"]').count(), 1);
 
-    const tablet = await browser.newPage({ viewport: { width: 768, height: 900 } });
+    const tabletContext = await browser.newContext({ viewport: { width: 768, height: 900 } });
+    await installContextMonitoring(tabletContext, errors, 'tablet prototype');
+    const tablet = await tabletContext.newPage();
     await tablet.goto(pathToFileURL(path.join(__dirname, 'index.html')).href);
     const approve = tablet.getByRole('complementary', { name: 'Inspection drawer' }).getByRole('button', { name: /Approve/ });
     assert.equal(await approve.evaluate((node) => getComputedStyle(node).backgroundColor), 'rgb(244, 244, 245)');
@@ -308,9 +305,15 @@ async function checkAxe(page, label) {
     await tablet.keyboard.press('Escape');
     assert.equal(await shortcuts.isVisible(), false);
     assert.equal(await keysButton.evaluate((node) => node === document.activeElement && node.matches(':focus-visible')), true);
-    await tablet.close();
+    await tabletContext.close();
 
-    const mobile = await browser.newPage({ viewport: { width: 375, height: 812 }, isMobile: true, hasTouch: true });
+    const mobileContext = await browser.newContext({
+      viewport: { width: 375, height: 812 },
+      isMobile: true,
+      hasTouch: true,
+    });
+    await installContextMonitoring(mobileContext, errors, 'mobile prototype');
+    const mobile = await mobileContext.newPage();
     await mobile.goto(pathToFileURL(path.join(__dirname, 'index.html')).href);
     const mobileQueue = mobile.getByRole('region', { name: 'Ticket table' });
     const mobileDrawer = mobile.getByRole('complementary', { name: 'Inspection drawer' });
@@ -344,7 +347,9 @@ async function checkAxe(page, label) {
     await lowerTicket.tap();
     await mobileDrawer.getByRole('button', { name: 'Back to tickets' }).tap();
     assert.equal(await mobileQueue.evaluate((node) => node.scrollTop), scrollTop);
-    await mobile.close();
+    await mobileContext.close();
+    await desktopContext.close();
+    assert.deepEqual(errors, [], `Prototype browser findings:\n${errors.join('\n')}`);
     console.log('AFM-7 browser smoke passed');
   } finally {
     await browser.close();
