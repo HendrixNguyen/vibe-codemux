@@ -134,9 +134,17 @@ while (-not (Test-Path -LiteralPath 'client-ready')) {
 if ($env:FLEET_TICKET_ID -ne 'T-25') { throw 'wrong ticket' }
 if ([IO.File]::ReadAllText((Join-Path $PWD 'workspace-marker')) -ne 'isolated') { throw 'wrong workspace' }
 Set-Content -LiteralPath 'worker-pid' -Value $PID
-[Console]::WriteLine('worker T-25: continue? [y/N]')
-if ([Console]::ReadLine() -ne 'y') { throw 'wrong input' }
-if ([Console]::WindowWidth -ne 109 -or [Console]::WindowHeight -ne 36) { throw 'wrong dimensions' }
+try {
+    [Console]::WriteLine('worker T-25: continue? [y/N]')
+    $inputLine = [Console]::ReadLine()
+    if ($inputLine -ne 'y') { throw "wrong input: [$inputLine]" }
+    if ([Console]::WindowWidth -ne 109 -or [Console]::WindowHeight -ne 36) {
+        throw "wrong dimensions: $([Console]::WindowWidth)x$([Console]::WindowHeight)"
+    }
+} catch {
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'worker-error'), $_.ToString())
+    throw
+}
 exit 0
 "#;
 
@@ -188,6 +196,14 @@ async fn normal_daemon_routes_interactive_pty_session() {
     struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
     impl Drop for Stop<'_> {
         fn drop(&mut self) {
+            if std::thread::panicking() {
+                let workspace = self.1.parent().unwrap().join("ticket-workspace");
+                for name in ["worker-cwd", "worker-error"] {
+                    if let Ok(detail) = std::fs::read_to_string(workspace.join(name)) {
+                        eprintln!("{name}: {detail}");
+                    }
+                }
+            }
             let _ = daemon_command(self.0, self.1).arg("--stop").output();
         }
     }
@@ -215,6 +231,7 @@ async fn normal_daemon_routes_interactive_pty_session() {
     })
     .await;
 
+    eprintln!("Observed prompt over the viewport");
     let bad_version = session_request(
         &endpoint,
         serde_json::json!({
@@ -260,6 +277,7 @@ async fn normal_daemon_routes_interactive_pty_session() {
     })
     .await;
 
+    eprintln!("Observed resized viewport");
     let approved = session_request(&endpoint, serde_json::json!({
         "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
     })).await;
