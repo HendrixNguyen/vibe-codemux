@@ -1,5 +1,6 @@
 //! Reusable daemon components shared with integration tests.
 
+pub mod artifact_writer;
 #[cfg(unix)]
 pub mod dependency_reuse;
 mod harness_config;
