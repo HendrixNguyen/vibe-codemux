@@ -125,6 +125,7 @@ fn worker_dimensions() -> (u16, u16) {
 #[cfg(windows)]
 const POWERSHELL_FIXTURE: &str = r#"
 $ErrorActionPreference = 'Stop'
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'worker-cwd'), $PWD.Path)
 $deadline = [DateTime]::UtcNow.AddSeconds(15)
 while (-not (Test-Path -LiteralPath 'client-ready')) {
     if ([DateTime]::UtcNow -gt $deadline) { throw 'missing client readiness' }
@@ -150,14 +151,16 @@ async fn normal_daemon_routes_interactive_pty_session() {
     #[cfg(unix)]
     let (binary, args) = (
         serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap(),
-        "['--ignored', '--exact', 'interactive_worker_fixture', '--nocapture']",
+        "['--ignored', '--exact', 'interactive_worker_fixture', '--nocapture']".to_owned(),
     );
     #[cfg(windows)]
     let (binary, args) = {
-        std::fs::write(workspace.join("fixture.ps1"), POWERSHELL_FIXTURE).unwrap();
+        let fixture = workspace.join("fixture.ps1");
+        std::fs::write(&fixture, POWERSHELL_FIXTURE).unwrap();
+        let script = serde_json::to_string(fixture.to_str().unwrap()).unwrap();
         (
             String::from("'powershell.exe'"),
-            "['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'fixture.ps1']",
+            format!("['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', {script}]"),
         )
     };
     std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
@@ -194,13 +197,19 @@ async fn normal_daemon_routes_interactive_pty_session() {
     let viewport_name = viewport_endpoint(&endpoint.name);
     let mut display = connect(&viewport_name).await;
     display.write_all(b"T-25\n").await.unwrap();
-    timeout(DEADLINE, async {
+    let ready = timeout(DEADLINE, async {
         while !workspace.join("worker-pid").is_file() {
             sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .expect("worker fixture did not reach its prompt");
+    .await;
+    assert!(
+        ready.is_ok(),
+        "worker fixture did not reach its prompt; reported cwd: {:?}; daemon log: {:?}",
+        std::fs::read_to_string(workspace.join("worker-cwd")),
+        std::fs::read_to_string(state.join("daemon.log"))
+    );
+
     await_frame(&mut display, "initial prompt", |frame| {
         viewport::contains(frame, "worker T-25: continue? [y/N]")
     })

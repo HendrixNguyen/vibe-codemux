@@ -90,15 +90,23 @@ impl TicketSession {
         };
         commands.close();
         let reaped = self.finish().await;
-        if result? {
-            let event = reaped?;
-            events.publish(ServerEvent::PtyExited {
-                ticket_id: event.ticket_id,
-                outcome: event.outcome,
-            })?;
-            Ok(())
-        } else {
-            check_shutdown(reaped?)
+        match result {
+            Ok(true) => {
+                let event = reaped?;
+                events.publish(ServerEvent::PtyExited {
+                    ticket_id: event.ticket_id,
+                    outcome: event.outcome,
+                })?;
+                Ok(())
+            }
+            Ok(false) => check_shutdown(reaped?),
+            Err(error) => match reaped.and_then(check_shutdown) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(io::Error::new(
+                    error.kind(),
+                    format!("{error}; session cleanup: {cleanup}"),
+                )),
+            },
         }
     }
 
