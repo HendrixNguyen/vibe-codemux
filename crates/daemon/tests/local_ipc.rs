@@ -179,7 +179,7 @@ async fn normal_daemon_routes_interactive_pty_session() {
         let output = daemon_command(&endpoint, &state)
             .args([
                 "--run-for",
-                "30",
+                "60",
                 "--ticket",
                 "T-25",
                 "--harness",
@@ -210,18 +210,31 @@ async fn normal_daemon_routes_interactive_pty_session() {
     let _stop = Stop(&endpoint, &state);
     let mut events = connect(&endpoint.name).await;
     std::fs::write(workspace.join("client-ready"), "ready").unwrap();
-    let ready = timeout(DEADLINE, async {
-        while !workspace.join("worker-pid").is_file() {
-            sleep(Duration::from_millis(10)).await;
+    // Cold PowerShell startup on a Windows CI runner has a different budget
+    // than protocol I/O. An observed exit still fails immediately.
+    let startup_deadline = if cfg!(windows) {
+        Duration::from_secs(20)
+    } else {
+        DEADLINE
+    };
+    match timeout(startup_deadline, async {
+        tokio::select! {
+            event = events.fill_buf() => Err(format!("control stream ended or sent an event before readiness: {:?}", event.map(String::from_utf8_lossy))),
+            () = async {
+                while !workspace.join("worker-pid").is_file() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            } => Ok(()),
         }
-    })
-    .await;
-    assert!(
-        ready.is_ok(),
-        "worker fixture did not reach its prompt; reported cwd: {:?}; daemon log: {:?}",
-        std::fs::read_to_string(workspace.join("worker-cwd")),
-        std::fs::read_to_string(state.join("daemon.log"))
-    );
+    }).await {
+        Ok(Ok(())) => (),
+        Ok(Err(error)) => panic!("{error}"),
+        Err(_) => panic!(
+            "worker fixture did not reach its prompt in {startup_deadline:?}; reported cwd: {:?}; daemon log: {:?}",
+            std::fs::read_to_string(workspace.join("worker-cwd")),
+            std::fs::read_to_string(state.join("daemon.log"))
+        ),
+    }
 
     // Subscribe only when ready to read immediately. Waiting for process
     // startup after subscribing can trip the slow-reader write deadline on a pipe.
