@@ -80,6 +80,63 @@ fn net_diff_counts_final_content_only() {
     );
 }
 
+#[test]
+fn ignored_tracked_files_and_recreated_deletion_are_net_counted() {
+    let tmp = fixture();
+    let p = tmp.path();
+    branches(p);
+    fs::write(p.join("ignored"), "first\n").unwrap();
+    git(p, &["add", "-f", "ignored"]);
+    let expected = DiffStats {
+        added: 1,
+        removed: 0,
+        files_changed: 1,
+    };
+    assert_eq!(reg(p).scan().unwrap(), expected);
+    git(p, &["commit", "-qm", "track ignored"]);
+    assert_eq!(reg(p).scan().unwrap(), expected);
+    fs::write(p.join("ignored"), "final\nextra\n").unwrap();
+    git(p, &["rm", "-q", "delete"]);
+    fs::write(p.join("delete"), "gone\n").unwrap();
+    assert_eq!(
+        reg(p).scan().unwrap(),
+        DiffStats {
+            added: 2,
+            removed: 0,
+            files_changed: 1
+        }
+    );
+    fs::write(p.join("delete"), "replacement\n").unwrap();
+    assert_eq!(
+        reg(p).scan().unwrap(),
+        DiffStats {
+            added: 3,
+            removed: 1,
+            files_changed: 2
+        }
+    );
+}
+
+#[test]
+fn tracked_files_inside_ignored_directory() {
+    let tmp = fixture();
+    let p = tmp.path();
+    branches(p);
+    fs::write(p.join(".gitignore"), "ignored\ncache/\n").unwrap();
+    fs::create_dir(p.join("cache")).unwrap();
+    fs::write(p.join("cache/tracked"), "one\n").unwrap();
+    fs::write(p.join("cache/other"), "ignored\n").unwrap();
+    git(p, &["add", "-f", "cache/tracked"]);
+    assert_eq!(
+        reg(p).scan().unwrap(),
+        DiffStats {
+            added: 2,
+            removed: 0,
+            files_changed: 2
+        }
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn linked_worktree_observes_changes_to_its_local_base() {
     let primary = fixture();
@@ -97,6 +154,7 @@ async fn linked_worktree_observes_changes_to_its_local_base() {
             "base",
         ],
     );
+    fs::create_dir(linked.join("nested")).unwrap();
     let mut watcher = Watcher::new();
     let mut record = reg(&linked);
     record.primary_repo = primary.path().canonicalize().unwrap();
@@ -122,6 +180,21 @@ async fn linked_worktree_observes_changes_to_its_local_base() {
     eprintln!(
         "Observed linked worktree diff update after {:?}",
         start.elapsed()
+    );
+    updates.borrow_and_update();
+    fs::write(linked.join("nested/added"), "nested\n").unwrap();
+    // The nested edit must arrive via the native watcher, before the 5s fallback.
+    tokio::time::timeout(Duration::from_secs(3), updates.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        *updates.borrow(),
+        Some(DiffStats {
+            added: 2,
+            removed: 1,
+            files_changed: 2
+        })
     );
     watcher.unregister("T-1");
 }

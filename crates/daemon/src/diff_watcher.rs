@@ -2,7 +2,7 @@
 use git2::{DiffOptions, Repository};
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     path::PathBuf,
     sync::{
@@ -64,29 +64,83 @@ impl Registration {
             .include_untracked(true)
             .recurse_untracked_dirs(true)
             .show_untracked_content(true);
-        let diff = repo
+        let net = repo
             .diff_tree_to_workdir(Some(&tree), Some(&mut options))
             .map_err(io::Error::other)?;
-        let mut stats = DiffStats {
-            files_changed: diff.deltas().count() as u64,
-            ..DiffStats::default()
-        };
-        diff.foreach(
-            &mut |_, _| true,
-            None,
-            None,
-            Some(&mut |_, _, line| {
+        let seen: HashSet<_> = net
+            .deltas()
+            .filter_map(|delta| {
+                delta
+                    .new_file()
+                    .path()
+                    .or_else(|| delta.old_file().path())
+                    .map(|path| path.to_owned())
+            })
+            .collect();
+
+        // The net diff deliberately ignores index deltas like a staged deletion
+        // followed by recreation. Its directory walk also omits ignored names
+        // absent from the base tree, even if they are currently tracked. Add
+        // only those missing tracked additions from a second, index-aware diff.
+        // Do not disable the ignore rules or descend through ignored caches.
+        let known = repo
+            .diff_tree_to_workdir_with_index(Some(&tree), None)
+            .map_err(io::Error::other)?;
+        let mut extra = HashSet::new();
+        for delta in known
+            .deltas()
+            .filter(|delta| delta.status() == git2::Delta::Added)
+        {
+            let file = delta.new_file();
+            let Some(path) = file.path().filter(|path| !seen.contains(*path)) else {
+                continue;
+            };
+            match self.worktree.join(path).symlink_metadata() {
+                Ok(_) => {
+                    extra.insert(path.to_owned());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+        }
+        let mut stats = DiffStats::default();
+        add_stats(&net, |_| true, &mut stats)?;
+        add_stats(
+            &known,
+            |delta| {
+                delta
+                    .new_file()
+                    .path()
+                    .is_some_and(|path| extra.contains(path))
+            },
+            &mut stats,
+        )?;
+        Ok(stats)
+    }
+}
+
+fn add_stats(
+    diff: &git2::Diff<'_>,
+    relevant: impl Fn(&git2::DiffDelta<'_>) -> bool,
+    stats: &mut DiffStats,
+) -> io::Result<()> {
+    stats.files_changed += diff.deltas().filter(|delta| relevant(delta)).count() as u64;
+    diff.foreach(
+        &mut |_, _| true,
+        None,
+        None,
+        Some(&mut |delta, _, line| {
+            if relevant(&delta) {
                 match line.origin() {
                     '+' => stats.added += 1,
                     '-' => stats.removed += 1,
                     _ => {}
                 }
-                true
-            }),
-        )
-        .map_err(io::Error::other)?;
-        Ok(stats)
-    }
+            }
+            true
+        }),
+    )
+    .map_err(io::Error::other)
 }
 
 const QUIET: Duration = Duration::from_millis(300);
@@ -166,17 +220,30 @@ impl Watcher {
         let repo = Repository::open(&worktree).map_err(io::Error::other)?;
         let common = repo.commondir().canonicalize()?;
         let admin = repo.path().canonicalize()?;
+        // A real linked checkout has a .git file, so recursive watching there
+        // preserves prompt nested edits without descending into Git metadata.
+        // If a primary checkout is supplied, avoid recursively watching its
+        // object database; nested edits there rely on the fallback scan.
+        let worktree_mode = if common.starts_with(&worktree) {
+            RecursiveMode::NonRecursive
+        } else {
+            RecursiveMode::Recursive
+        };
         watcher
-            .watch(&worktree, RecursiveMode::Recursive)
+            .watch(&worktree, worktree_mode)
             .map_err(io::Error::other)?;
-        if !common.starts_with(&worktree) {
+        watcher
+            .watch(&common, RecursiveMode::NonRecursive)
+            .map_err(io::Error::other)?;
+        if admin != common {
             watcher
-                .watch(&common, RecursiveMode::Recursive)
+                .watch(&admin, RecursiveMode::NonRecursive)
                 .map_err(io::Error::other)?;
         }
-        if !admin.starts_with(&common) && !admin.starts_with(&worktree) {
+        let heads = common.join("refs/heads");
+        if heads.is_dir() {
             watcher
-                .watch(&admin, RecursiveMode::Recursive)
+                .watch(&heads, RecursiveMode::Recursive)
                 .map_err(io::Error::other)?;
         }
         // Attach before scanning so concurrent edits during setup wake the worker.
