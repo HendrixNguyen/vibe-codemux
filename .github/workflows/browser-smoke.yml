@@ -1,0 +1,42 @@
+name: Prototype browser smoke
+
+on:
+  pull_request:
+    paths:
+      - "docs/ui-prototype/**"
+      - ".github/workflows/browser-smoke.yml"
+  push:
+    branches: [main]
+    paths:
+      - "docs/ui-prototype/**"
+      - ".github/workflows/browser-smoke.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Chromium smoke and axe
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: docs/ui-prototype
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.11.1
+          cache: npm
+          cache-dependency-path: docs/ui-prototype/package-lock.json
+      - name: Install pinned test dependencies
+        run: npm ci
+      - name: Install matching Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Verify browser CI configuration
+        run: npm run test:config
+      - name: Verify browser monitoring catches later-page findings
+        run: npm run test:monitoring
+      - name: Run offline browser smoke and axe checks
+        run: npm run smoke
