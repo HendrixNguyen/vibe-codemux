@@ -1,0 +1,17 @@
+{
+  "name": "vibecode-mux-ui-prototype-smoke",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Offline browser smoke and accessibility checks for the AFM-7 prototype",
+  "engines": {
+    "node": "24.11.1"
+  },
+  "scripts": {
+    "test:config": "node ci.test.cjs",
+    "smoke": "node smoke.cjs"
+  },
+  "devDependencies": {
+    "axe-core": "4.14.1",
+    "playwright": "1.65.2"
+  }
+}
