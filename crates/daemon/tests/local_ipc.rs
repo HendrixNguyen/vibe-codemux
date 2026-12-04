@@ -210,9 +210,6 @@ async fn normal_daemon_routes_interactive_pty_session() {
     let _stop = Stop(&endpoint, &state);
     let mut events = connect(&endpoint.name).await;
     std::fs::write(workspace.join("client-ready"), "ready").unwrap();
-    let viewport_name = viewport_endpoint(&endpoint.name);
-    let mut display = connect(&viewport_name).await;
-    display.write_all(b"T-25\n").await.unwrap();
     let ready = timeout(DEADLINE, async {
         while !workspace.join("worker-pid").is_file() {
             sleep(Duration::from_millis(10)).await;
@@ -226,6 +223,11 @@ async fn normal_daemon_routes_interactive_pty_session() {
         std::fs::read_to_string(state.join("daemon.log"))
     );
 
+    // Subscribe only when ready to read immediately. Waiting for process
+    // startup after subscribing can trip the slow-reader write deadline on a pipe.
+    let viewport_name = viewport_endpoint(&endpoint.name);
+    let mut display = connect(&viewport_name).await;
+    display.write_all(b"T-25\n").await.unwrap();
     await_frame(&mut display, "initial prompt", |frame| {
         viewport::contains(frame, "worker T-25: continue? [y/N]")
     })
