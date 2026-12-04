@@ -1,6 +1,6 @@
 # AFM-17 — Worktree diff watcher
 
-Register an already verified worktree with its ticket ID, primary repository, path, local branch, and local base. `Watcher` returns a watch receiver with an initial snapshot. Stats compare the configured base tree to the final working-directory content (committed, staged, unstaged, and non-ignored untracked changes without double-counting). Binary files contribute to changed files, not lines. The watcher does not modify Git metadata.
+Register an already verified linked worktree (not the primary checkout) with its ticket ID, primary repository, path, local branch, and local base. `Watcher` returns a watch receiver with an initial snapshot. Stats compare the configured base tree to the final working-directory content (committed, staged, unstaged, and non-ignored untracked changes without double-counting). Binary files contribute to changed files, not lines. The watcher does not modify Git metadata.
 
 The background worker coalesces native notifications with a bounded wake queue, a 300 ms quiet window, and a 1 s batch ceiling, with a 5 s idle fallback for missed native notifications. It watches linked Git metadata and keeps the last successful snapshot when a scan fails. Registration and teardown are synchronous and should run off the Tokio executor. The caller owns admission/recovery and publication to the ticket UI.
 

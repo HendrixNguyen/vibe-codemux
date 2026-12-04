@@ -86,56 +86,45 @@ impl Registration {
         let known = repo
             .diff_tree_to_workdir_with_index(Some(&tree), None)
             .map_err(io::Error::other)?;
-        let mut extra = HashSet::new();
-        for delta in known
+        let mut stats = DiffStats::default();
+        add_stats(&net, &mut stats)?;
+        for (idx, delta) in known
             .deltas()
-            .filter(|delta| delta.status() == git2::Delta::Added)
+            .enumerate()
+            .filter(|(_, delta)| delta.status() == git2::Delta::Added)
         {
             let file = delta.new_file();
             let Some(path) = file.path().filter(|path| !seen.contains(*path)) else {
                 continue;
             };
             match self.worktree.join(path).symlink_metadata() {
-                Ok(_) => {
-                    extra.insert(path.to_owned());
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             }
+            stats.files_changed += 1;
+            // Parse hunks only for this missing entry, not for all index deltas.
+            if let Some(patch) = git2::Patch::from_diff(&known, idx).map_err(io::Error::other)? {
+                let (_, added, removed) = patch.line_stats().map_err(io::Error::other)?;
+                stats.added += added as u64;
+                stats.removed += removed as u64;
+            }
         }
-        let mut stats = DiffStats::default();
-        add_stats(&net, |_| true, &mut stats)?;
-        add_stats(
-            &known,
-            |delta| {
-                delta
-                    .new_file()
-                    .path()
-                    .is_some_and(|path| extra.contains(path))
-            },
-            &mut stats,
-        )?;
         Ok(stats)
     }
 }
 
-fn add_stats(
-    diff: &git2::Diff<'_>,
-    relevant: impl Fn(&git2::DiffDelta<'_>) -> bool,
-    stats: &mut DiffStats,
-) -> io::Result<()> {
-    stats.files_changed += diff.deltas().filter(|delta| relevant(delta)).count() as u64;
+fn add_stats(diff: &git2::Diff<'_>, stats: &mut DiffStats) -> io::Result<()> {
+    stats.files_changed += diff.deltas().count() as u64;
     diff.foreach(
         &mut |_, _| true,
         None,
         None,
-        Some(&mut |delta, _, line| {
-            if relevant(&delta) {
-                match line.origin() {
-                    '+' => stats.added += 1,
-                    '-' => stats.removed += 1,
-                    _ => {}
-                }
+        Some(&mut |_, _, line| {
+            match line.origin() {
+                '+' => stats.added += 1,
+                '-' => stats.removed += 1,
+                _ => {}
             }
             true
         }),
@@ -220,17 +209,16 @@ impl Watcher {
         let repo = Repository::open(&worktree).map_err(io::Error::other)?;
         let common = repo.commondir().canonicalize()?;
         let admin = repo.path().canonicalize()?;
-        // A real linked checkout has a .git file, so recursive watching there
-        // preserves prompt nested edits without descending into Git metadata.
-        // If a primary checkout is supplied, avoid recursively watching its
-        // object database; nested edits there rely on the fallback scan.
-        let worktree_mode = if common.starts_with(&worktree) {
-            RecursiveMode::NonRecursive
-        } else {
-            RecursiveMode::Recursive
-        };
+        // Accept only isolated linked checkouts: every accepted checkout gets
+        // a recursive watcher without traversing the Git object database.
+        if !repo.is_worktree() || common.starts_with(&worktree) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "watching requires an isolated linked worktree",
+            ));
+        }
         watcher
-            .watch(&worktree, worktree_mode)
+            .watch(&worktree, RecursiveMode::Recursive)
             .map_err(io::Error::other)?;
         watcher
             .watch(&common, RecursiveMode::NonRecursive)

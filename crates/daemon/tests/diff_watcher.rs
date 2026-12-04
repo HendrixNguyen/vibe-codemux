@@ -15,7 +15,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 fn fixture() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
-    git(tmp.path(), &["init", "-q"]);
+    git(tmp.path(), &["init", "-qb", "main"]);
     git(tmp.path(), &["config", "core.autocrlf", "false"]);
     git(
         tmp.path(),
@@ -201,13 +201,31 @@ async fn linked_worktree_observes_changes_to_its_local_base() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn watcher_initial_burst_last_write_and_failure_retains_snapshot() {
-    let tmp = fixture();
-    let p = tmp.path();
-    branches(p);
+    let primary = fixture();
+    let root = tempfile::tempdir().unwrap();
+    let p = &root.path().join("watch fixtures");
+    git(primary.path(), &["branch", "base"]);
     let mut watcher = Watcher::new();
-    let mut updates = watcher.register(reg(p)).unwrap();
     assert_eq!(
-        *watcher.register(reg(p)).unwrap().borrow(),
+        watcher.register(reg(primary.path())).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    git(
+        primary.path(),
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "topic",
+            p.to_str().unwrap(),
+            "base",
+        ],
+    );
+    let mut record = reg(p);
+    record.primary_repo = primary.path().canonicalize().unwrap();
+    let mut updates = watcher.register(record.clone()).unwrap();
+    assert_eq!(
+        *watcher.register(record).unwrap().borrow(),
         Some(DiffStats::default())
     );
     assert_eq!(*updates.borrow(), Some(DiffStats::default()));
