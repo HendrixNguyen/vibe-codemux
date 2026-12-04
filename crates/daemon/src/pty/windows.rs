@@ -1,10 +1,12 @@
 //! Windows ConPTY uses synchronous pipes. Keep their I/O and pseudo-console
 //! lifetime off of Tokio's executor, with bounded queues for terminal data.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as thread_channel};
 use std::thread;
@@ -219,8 +221,30 @@ fn lock_working_directory(command: &mut PtyCommand) -> io::Result<Option<File>> 
     if !guard.metadata()?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    command.cwd(directory);
+    command.cwd(dos_working_directory(&directory).unwrap_or(directory));
     Ok(Some(guard))
+}
+
+// canonicalize returns a Win32 verbatim path. Using it as the actual child
+// CWD can make PowerShell treat relative paths as provider-qualified paths.
+// Use the corresponding DOS/UNC path only when it still resolves to the
+// exact canonical directory, retaining verbatim paths when required.
+fn dos_working_directory(canonical: &Path) -> Option<PathBuf> {
+    let encoded: Vec<_> = canonical.as_os_str().encode_wide().collect();
+    let prefix: Vec<_> = r"\\?\".encode_utf16().collect();
+    let rest = encoded.strip_prefix(prefix.as_slice())?;
+    let unc: Vec<_> = "UNC\\".encode_utf16().collect();
+    let native = if let Some(tail) = rest.strip_prefix(unc.as_slice()) {
+        let mut path = vec![u16::from(b'\\'); 2];
+        path.extend_from_slice(tail);
+        OsString::from_wide(&path)
+    } else if rest.get(1) == Some(&u16::from(b':')) {
+        OsString::from_wide(rest)
+    } else {
+        return None;
+    };
+    let path = PathBuf::from(native);
+    (path.is_absolute() && path.canonicalize().ok().as_deref() == Some(canonical)).then_some(path)
 }
 
 fn drain_output(
