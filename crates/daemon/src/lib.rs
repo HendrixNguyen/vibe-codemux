@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 pub mod dependency_reuse;
+pub mod diff_watcher;
 mod harness_config;
 mod lifecycle;
 #[cfg(any(unix, windows))]
