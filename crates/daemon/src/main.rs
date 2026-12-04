@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use daemon::local_ipc::viewport::{ViewportServer, viewport_endpoint};
 use daemon::local_ipc::{DEFAULT_ENDPOINT, IpcServer};
+use daemon::worktree_recovery::{RecoveredWorktree, discover};
 use daemon::{Lifecycle, Shutdown};
 use ticket_session::{SessionOptions, TicketSession};
 
@@ -40,6 +41,8 @@ struct Options {
     ipc_endpoint: OsString,
     run_for: Option<Duration>,
     session: Option<SessionOptions>,
+    trusted_repos: Vec<PathBuf>,
+    worktree_root: Option<PathBuf>,
     #[cfg(feature = "ipc-demo")]
     ipc_demo: bool,
 }
@@ -49,7 +52,7 @@ fn main() -> ExitCode {
         Ok(Some(options)) => options,
         Ok(None) => {
             println!(
-                "Usage: fleet-daemon [--state-dir PATH] [--ipc-endpoint NAME] [--foreground | --stop] [--run-for SECONDS] [--workspace DIR --ticket ID --harness ID]"
+                "Usage: fleet-daemon [--state-dir PATH] [--ipc-endpoint NAME] [--foreground | --stop] [--run-for SECONDS] [--workspace DIR --ticket ID --harness ID] [--trusted-repo DIR]... [--worktree-root DIR]"
             );
             #[cfg(feature = "ipc-demo")]
             println!("Demo build: --ipc-demo requires explicit --state-dir and --ipc-endpoint.");
@@ -87,6 +90,8 @@ fn parse_options() -> io::Result<Option<Options>> {
     let mut workspace = None;
     let mut ticket = None;
     let mut harness = None;
+    let mut trusted_repos = Vec::new();
+    let mut worktree_root = None;
     #[cfg(feature = "ipc-demo")]
     let mut ipc_demo = false;
     while let Some(arg) = args.next() {
@@ -106,6 +111,12 @@ fn parse_options() -> io::Result<Option<Options>> {
             }
             Some("--ticket") => ticket = Some(next_id(&mut args, "--ticket")?),
             Some("--harness") => harness = Some(next_id(&mut args, "--harness")?),
+            Some("--trusted-repo") => {
+                trusted_repos.push(PathBuf::from(next_value(&mut args, "--trusted-repo")?))
+            }
+            Some("--worktree-root") => {
+                worktree_root = Some(PathBuf::from(next_value(&mut args, "--worktree-root")?))
+            }
             #[cfg(feature = "ipc-demo")]
             Some("--ipc-demo") => ipc_demo = true,
             Some("--run-for") => {
@@ -132,6 +143,18 @@ fn parse_options() -> io::Result<Option<Options>> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "--stop cannot be combined with --run-for",
+        ));
+    }
+    if (!trusted_repos.is_empty() && mode == Mode::Stop)
+        || (worktree_root.is_some() && trusted_repos.is_empty())
+        || trusted_repos
+            .iter()
+            .chain(worktree_root.iter())
+            .any(|path| path.as_os_str().is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "recovery requires --trusted-repo in run mode; --worktree-root is optional",
         ));
     }
     let session = match (workspace, ticket, harness) {
@@ -184,6 +207,8 @@ fn parse_options() -> io::Result<Option<Options>> {
         ipc_endpoint,
         run_for,
         session,
+        trusted_repos,
+        worktree_root,
         #[cfg(feature = "ipc-demo")]
         ipc_demo,
     }))
@@ -231,6 +256,12 @@ fn launch(options: &Options) -> io::Result<()> {
             .arg(&session.ticket)
             .arg("--harness")
             .arg(&session.harness);
+    }
+    for repo in &options.trusted_repos {
+        command.arg("--trusted-repo").arg(repo);
+    }
+    if let Some(root) = &options.worktree_root {
+        command.arg("--worktree-root").arg(root);
     }
     if let Some(duration) = options.run_for {
         command.arg("--run-for").arg(duration.as_secs().to_string());
@@ -315,6 +346,9 @@ fn serve(options: &Options) -> io::Result<()> {
             io::Error::other(format!("cannot open {}: {error}", log_path.display()))
         })?;
 
+    // Retain the verified records for the daemon lifetime. This does not
+    // create ticket state or start a worker, even for a dirty checkout.
+    let _recovered = recover_known_worktrees(options, &mut log)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -456,6 +490,51 @@ fn serve(options: &Options) -> io::Result<()> {
             Err(error)
         }
     }
+}
+
+fn recover_known_worktrees(
+    options: &Options,
+    log: &mut File,
+) -> io::Result<Vec<RecoveredWorktree>> {
+    let default_root = options.state_dir.join("worktrees");
+    let root = options.worktree_root.as_deref().unwrap_or(&default_root);
+    let mut recovered = Vec::new();
+    for repo in &options.trusted_repos {
+        match discover(repo, root) {
+            Ok(report) => {
+                for skipped in report.skipped {
+                    trace(
+                        log,
+                        format_args!(
+                            "event=worktree_recovery_skipped repo={repo:?} name={:?} reason={:?}",
+                            skipped.name, skipped.reason
+                        ),
+                    )?;
+                }
+                for record in report.worktrees {
+                    if recovered.contains(&record) {
+                        continue;
+                    }
+                    trace(
+                        log,
+                        format_args!(
+                            "event=worktree_recovered ticket={:?} branch={:?} path={:?}",
+                            record.ticket_id, record.branch, record.worktree
+                        ),
+                    )?;
+                    recovered.push(record);
+                }
+            }
+            Err(error) => trace(
+                log,
+                format_args!(
+                    "event=worktree_recovery_skipped repo={repo:?} reason={:?}",
+                    error.to_string()
+                ),
+            )?,
+        }
+    }
+    Ok(recovered)
 }
 
 async fn wait_for_shutdown(
