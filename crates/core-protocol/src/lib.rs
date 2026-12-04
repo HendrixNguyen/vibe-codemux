@@ -7,7 +7,10 @@ mod project_config_tests;
 mod ticket;
 mod viewport;
 
-pub use control::{ClientRequest, ControlMessage, PROTOCOL_VERSION, ServerEvent, TriageAction};
+pub use control::{
+    ClientRequest, ControlMessage, ControlReply, PROTOCOL_VERSION, PtyExitOutcome, RequestError,
+    ServerEvent, TriageAction,
+};
 pub use project_config::{ProjectConfig, ProjectConfigError};
 pub use ticket::{
     CostTier, DiffFile, HarnessProfile, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,

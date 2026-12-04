@@ -1,4 +1,5 @@
 mod platform;
+mod ticket_session;
 
 #[cfg(feature = "ipc-demo")]
 mod ipc_demo;
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use daemon::local_ipc::viewport::{ViewportServer, viewport_endpoint};
 use daemon::local_ipc::{DEFAULT_ENDPOINT, IpcServer};
 use daemon::{Lifecycle, Shutdown};
+use ticket_session::{SessionOptions, TicketSession};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -37,6 +39,7 @@ struct Options {
     state_dir: PathBuf,
     ipc_endpoint: OsString,
     run_for: Option<Duration>,
+    session: Option<SessionOptions>,
     #[cfg(feature = "ipc-demo")]
     ipc_demo: bool,
 }
@@ -46,7 +49,7 @@ fn main() -> ExitCode {
         Ok(Some(options)) => options,
         Ok(None) => {
             println!(
-                "Usage: fleet-daemon [--state-dir PATH] [--ipc-endpoint NAME] [--foreground | --stop] [--run-for SECONDS]"
+                "Usage: fleet-daemon [--state-dir PATH] [--ipc-endpoint NAME] [--foreground | --stop] [--run-for SECONDS] [--workspace DIR --ticket ID --harness ID]"
             );
             #[cfg(feature = "ipc-demo")]
             println!("Demo build: --ipc-demo requires explicit --state-dir and --ipc-endpoint.");
@@ -81,6 +84,9 @@ fn parse_options() -> io::Result<Option<Options>> {
     let mut state_dir = None;
     let mut ipc_endpoint = None;
     let mut run_for = None;
+    let mut workspace = None;
+    let mut ticket = None;
+    let mut harness = None;
     #[cfg(feature = "ipc-demo")]
     let mut ipc_demo = false;
     while let Some(arg) = args.next() {
@@ -95,6 +101,11 @@ fn parse_options() -> io::Result<Option<Options>> {
             Some("--ipc-endpoint") => {
                 ipc_endpoint = Some(next_value(&mut args, "--ipc-endpoint")?);
             }
+            Some("--workspace") => {
+                workspace = Some(PathBuf::from(next_value(&mut args, "--workspace")?))
+            }
+            Some("--ticket") => ticket = Some(next_id(&mut args, "--ticket")?),
+            Some("--harness") => harness = Some(next_id(&mut args, "--harness")?),
             #[cfg(feature = "ipc-demo")]
             Some("--ipc-demo") => ipc_demo = true,
             Some("--run-for") => {
@@ -123,12 +134,31 @@ fn parse_options() -> io::Result<Option<Options>> {
             "--stop cannot be combined with --run-for",
         ));
     }
-    #[cfg(feature = "ipc-demo")]
-    if ipc_demo {
-        if mode == Mode::Stop || state_dir.is_none() || ipc_endpoint.is_none() {
+    let session = match (workspace, ticket, harness) {
+        (None, None, None) => None,
+        (Some(workspace), Some(ticket), Some(harness))
+            if mode != Mode::Stop && !workspace.as_os_str().is_empty() =>
+        {
+            Some(SessionOptions {
+                workspace,
+                ticket,
+                harness,
+            })
+        }
+        _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "--ipc-demo requires a run mode, --state-dir and --ipc-endpoint",
+                "session requires --workspace, --ticket and --harness together in run mode",
+            ));
+        }
+    };
+    #[cfg(feature = "ipc-demo")]
+    if ipc_demo {
+        if mode == Mode::Stop || session.is_some() || state_dir.is_none() || ipc_endpoint.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--ipc-demo requires a run mode without a ticket session, --state-dir and --ipc-endpoint",
             ));
         }
         run_for = Some(
@@ -153,6 +183,7 @@ fn parse_options() -> io::Result<Option<Options>> {
         state_dir,
         ipc_endpoint,
         run_for,
+        session,
         #[cfg(feature = "ipc-demo")]
         ipc_demo,
     }))
@@ -165,6 +196,16 @@ fn next_value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> io::Resu
             format!("missing value for {flag}"),
         )
     })
+}
+
+fn next_id(args: &mut impl Iterator<Item = OsString>, flag: &str) -> io::Result<String> {
+    next_value(args, flag)?
+        .into_string()
+        .ok()
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid {flag} ID")))
 }
 
 fn launch(options: &Options) -> io::Result<()> {
@@ -181,6 +222,15 @@ fn launch(options: &Options) -> io::Result<()> {
     #[cfg(feature = "ipc-demo")]
     if options.ipc_demo {
         command.arg("--ipc-demo");
+    }
+    if let Some(session) = &options.session {
+        command
+            .arg("--workspace")
+            .arg(&session.workspace)
+            .arg("--ticket")
+            .arg(&session.ticket)
+            .arg("--harness")
+            .arg(&session.harness);
     }
     if let Some(duration) = options.run_for {
         command.arg("--run-for").arg(duration.as_secs().to_string());
@@ -289,22 +339,41 @@ fn serve(options: &Options) -> io::Result<()> {
     if options.ipc_demo {
         ipc_demo::seed_viewport(&viewport.registry())?;
     }
-    trace(
-        &mut log,
-        format_args!(
-            "event=ready state_dir={:?} ipc_endpoint={:?}",
-            options.state_dir, options.ipc_endpoint
-        ),
-    )?;
-    // A contender can report a duplicate once initialization has succeeded.
-    drop(startup);
-    if let Err(error) = report(format_args!("event=ready pid={}", std::process::id()))
-        && !detached
-    {
+    let session = match &options.session {
+        Some(config) => {
+            Some(runtime.block_on(async { TicketSession::start(config, viewport.registry()) })?)
+        }
+        None => None,
+    };
+    let ready = (|| {
+        trace(
+            &mut log,
+            format_args!(
+                "event=ready state_dir={:?} ipc_endpoint={:?}",
+                options.state_dir, options.ipc_endpoint
+            ),
+        )?;
+        // A contender can report a duplicate once initialization has succeeded.
+        drop(startup);
+        let report = report(format_args!("event=ready pid={}", std::process::id()));
+        if detached { Ok(()) } else { report }
+    })();
+    if let Err(error) = ready {
+        if let Some(session) = session
+            && let Err(cleanup) = runtime.block_on(session.cancel())
+        {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{error}; session cleanup: {cleanup}"),
+            ));
+        }
         return Err(error);
     }
 
     let shutdown = lifecycle.shutdown_handle();
+    let publisher = server.publisher();
+    let (requests, commands) = tokio::sync::mpsc::channel(8);
+    let requests = session.is_some().then_some(requests);
     #[cfg(feature = "ipc-demo")]
     let demo = options.ipc_demo.then(|| server.publisher());
     let result = runtime.block_on(async {
@@ -321,14 +390,18 @@ fn serve(options: &Options) -> io::Result<()> {
         let (stop, mut shutdown_stop) = tokio::sync::watch::channel(());
         let mut control_stop = shutdown_stop.clone();
         let mut viewport_stop = shutdown_stop.clone();
+        let mut session_stop = shutdown_stop.clone();
         // A listener error also signals shutdown, so its peer cancels and
         // joins all clients before the daemon releases the instance lock.
-        let (control_result, viewport_result, reason) = tokio::join!(
+        let (control_result, viewport_result, session_result, reason) = tokio::join!(
             async {
                 let result = server
-                    .run(async {
-                        let _ = control_stop.changed().await;
-                    })
+                    .run_with_requests(
+                        async {
+                            let _ = control_stop.changed().await;
+                        },
+                        requests,
+                    )
                     .await;
                 stop.send_replace(());
                 result
@@ -343,6 +416,20 @@ fn serve(options: &Options) -> io::Result<()> {
                 result
             },
             async {
+                let Some(session) = session else {
+                    return Ok(());
+                };
+                let result = session
+                    .run(commands, publisher, async {
+                        let _ = session_stop.changed().await;
+                    })
+                    .await;
+                if result.is_err() {
+                    stop.send_replace(());
+                }
+                result
+            },
+            async {
                 tokio::select! {
                     reason = shutdown => {
                         stop.send_replace(());
@@ -354,6 +441,7 @@ fn serve(options: &Options) -> io::Result<()> {
         );
         control_result?;
         viewport_result?;
+        session_result?;
         reason.ok_or_else(|| io::Error::other("IPC ended without a shutdown reason"))?
     });
 

@@ -65,5 +65,38 @@ pub enum TriageAction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ServerEvent {
-    TicketUpdated { ticket: TaskTicket },
+    TicketUpdated {
+        ticket: TaskTicket,
+    },
+    PtyExited {
+        ticket_id: String,
+        outcome: PtyExitOutcome,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PtyExitOutcome {
+    Exited { code: i32 },
+    Signaled { signal: i32 },
+    WaitFailed { message: String },
+}
+
+/// Reply to one request on a command connection, separate from event frames.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "response", rename_all = "snake_case")]
+pub enum ControlReply {
+    Ok,
+    Error { code: RequestError },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestError {
+    InvalidRequest,
+    UnsupportedVersion,
+    UnsupportedRequest,
+    NotFound,
+    Busy,
+    SessionIo,
 }

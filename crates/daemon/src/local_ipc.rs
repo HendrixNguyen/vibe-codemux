@@ -1,7 +1,8 @@
-//! Local, outbound-only AFM-3 event stream. Each frame is a compact UTF-8
-//! `ControlMessage<ServerEvent>` JSON object followed by one LF byte. Frames
-//! are delivered in publication order to clients already accepted at publish
-//! time, with no replay. Clients must keep their write side open and send no data.
+//! Local AFM-3 control stream. Subscribers keep their write side open and send
+//! no data. Events are compact LF-terminated JSON with no replay. If a request
+//! handler is enabled, an inbound line switches that connection to handling one
+//! command and returning a reply before closing. A previously queued event
+//! may arrive before the reply; command clients identify replies by their tag.
 
 use std::ffi::OsStr;
 use std::future::Future;
@@ -9,11 +10,15 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use core_protocol::{ControlMessage, ServerEvent};
+use core_protocol::{
+    ClientRequest, ControlMessage, ControlReply, PROTOCOL_VERSION, RequestError, ServerEvent,
+};
 #[cfg(unix)]
 use interprocess::local_socket::traits::tokio::Listener as _;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::broadcast;
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 #[cfg(unix)]
@@ -31,6 +36,13 @@ pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 const EVENT_BACKLOG: usize = 32;
 const MAX_CLIENTS: usize = 32;
 const WRITE_DEADLINE: Duration = Duration::from_secs(1);
+const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
+const MAX_REQUEST_BYTES: u64 = 32 * 1024;
+
+pub struct RoutedRequest {
+    pub request: ClientRequest,
+    pub reply: oneshot::Sender<ControlReply>,
+}
 
 /// A bound listener ready to run independently of daemon startup.
 pub struct IpcServer {
@@ -68,9 +80,17 @@ impl IpcServer {
     /// When `shutdown` resolves, stop accepting and close and join all client
     /// tasks. Pending writes can be discarded during shutdown.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+        self.run_with_requests(shutdown, None).await
+    }
+
+    pub async fn run_with_requests(
+        self,
+        shutdown: impl Future<Output = ()>,
+        requests: Option<mpsc::Sender<RoutedRequest>>,
+    ) -> io::Result<()> {
         let frames = self.publisher.frames;
         run_clients(self.listener, shutdown, |client| {
-            client.serve(frames.subscribe())
+            client.serve(frames.subscribe(), requests.clone())
         })
         .await
     }
@@ -147,19 +167,40 @@ impl Write for JsonBuffer {
 struct Client(transport::Stream);
 
 impl Client {
-    async fn serve(mut self, frames: broadcast::Receiver<Arc<[u8]>>) {
-        serve_stream(&mut self.0, frames).await;
+    async fn serve(
+        mut self,
+        frames: broadcast::Receiver<Arc<[u8]>>,
+        requests: Option<mpsc::Sender<RoutedRequest>>,
+    ) {
+        serve_stream(&mut self.0, frames, requests.as_ref()).await;
     }
 }
 
 async fn serve_stream(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     mut frames: broadcast::Receiver<Arc<[u8]>>,
+    requests: Option<&mpsc::Sender<RoutedRequest>>,
 ) {
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
     tokio::select! {
-        // EOF, an I/O error or any inbound byte ends the subscription.
-        _ = reader.read_u8() => {},
+        biased;
+        first = reader.read_u8() => {
+            if let (Ok(first), Some(requests)) = (first, requests) {
+                let reply = command_reply(first, &mut reader, requests).await;
+                if let Ok(mut json) = serde_json::to_vec(&ControlMessage::new(reply)) {
+                    json.push(b'\n');
+                    if matches!(tokio::time::timeout(WRITE_DEADLINE, writer.write_all(&json)).await, Ok(Ok(()))) {
+                        // Named pipe teardown can discard unread bytes. Give
+                        // the client a bounded opportunity to read and close.
+                        let _ = tokio::time::timeout(
+                            WRITE_DEADLINE,
+                            tokio::io::copy(&mut reader, &mut tokio::io::sink()),
+                        ).await;
+                    }
+                }
+            }
+        },
         () = async {
             // A lagged receiver disconnects rather than silently skipping events.
             while let Ok(frame) = frames.recv().await {
@@ -169,6 +210,64 @@ async fn serve_stream(
                 }
             }
         } => {},
+    }
+}
+
+async fn command_reply(
+    first: u8,
+    reader: &mut (impl AsyncBufRead + Unpin),
+    requests: &mpsc::Sender<RoutedRequest>,
+) -> ControlReply {
+    let result = async {
+        if first == b'\n' {
+            return Err(RequestError::InvalidRequest);
+        }
+        // Permit at most MAX_REQUEST_BYTES payload bytes plus the LF. One
+        // payload byte was already read. A partial line is never dispatched.
+        let mut line = vec![first];
+        let mut bounded = reader.take(MAX_REQUEST_BYTES);
+        tokio::time::timeout(REQUEST_DEADLINE, bounded.read_until(b'\n', &mut line))
+            .await
+            .map_err(|_| RequestError::InvalidRequest)?
+            .map_err(|_| RequestError::InvalidRequest)?;
+        if line.last() != Some(&b'\n') {
+            return Err(RequestError::InvalidRequest);
+        }
+        #[derive(serde::Deserialize)]
+        struct Version {
+            protocol_version: u16,
+        }
+        let version: Version =
+            serde_json::from_slice(&line).map_err(|_| RequestError::InvalidRequest)?;
+        if version.protocol_version != PROTOCOL_VERSION {
+            return Err(RequestError::UnsupportedVersion);
+        }
+        let envelope: ControlMessage<ClientRequest> =
+            serde_json::from_slice(&line).map_err(|_| RequestError::InvalidRequest)?;
+        let (reply, receive) = oneshot::channel();
+        requests
+            .try_send(RoutedRequest {
+                request: envelope.payload,
+                reply,
+            })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => RequestError::Busy,
+                mpsc::error::TrySendError::Closed(_) => RequestError::NotFound,
+            })?;
+        tokio::select! {
+            biased;
+            // EOF before dispatch drops the oneshot receiver. Extra input is
+            // not a second request; command clients send exactly one line.
+            _ = reader.read_u8() => Err(RequestError::InvalidRequest),
+            reply = tokio::time::timeout(REQUEST_DEADLINE, receive) => reply
+                .map_err(|_| RequestError::SessionIo)?
+                .map_err(|_| RequestError::NotFound),
+        }
+    }
+    .await;
+    match result {
+        Ok(reply) => reply,
+        Err(code) => ControlReply::Error { code },
     }
 }
 
@@ -189,6 +288,30 @@ mod tests {
     use tokio::time::timeout;
 
     const TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn disconnect_cancels_queued_command_reply() {
+        let (mut client, server) = tokio::io::duplex(256);
+        let (queue, mut requests) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server);
+            let first = reader.read_u8().await.unwrap();
+            command_reply(first, &mut reader, &queue).await
+        });
+        client.write_all(b"{\"protocol_version\":1,\"request\":\"pty_resize\",\"ticket_id\":\"T-1\",\"rows\":24,\"cols\":80}\n").await.unwrap();
+        let waiting = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(client);
+        assert_eq!(
+            task.await.unwrap(),
+            ControlReply::Error {
+                code: RequestError::InvalidRequest
+            }
+        );
+        assert!(waiting.reply.is_closed());
+    }
 
     fn test_publisher() -> EventPublisher {
         let (frames, _) = broadcast::channel(EVENT_BACKLOG);
@@ -214,7 +337,7 @@ mod tests {
     ) -> (BufReader<DuplexStream>, JoinHandle<()>) {
         let (mut server, client) = duplex(capacity);
         let frames = publisher.frames.subscribe();
-        let task = tokio::spawn(async move { serve_stream(&mut server, frames).await });
+        let task = tokio::spawn(async move { serve_stream(&mut server, frames, None).await });
         (BufReader::new(client), task)
     }
 
