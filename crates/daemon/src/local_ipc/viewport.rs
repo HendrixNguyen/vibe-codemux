@@ -156,6 +156,12 @@ impl ViewportInput {
         Ok(())
     }
 
+    pub fn last_nonblank_row(&self) -> io::Result<Option<String>> {
+        let state = lock(&self.0.state)?;
+        ensure_active(&state)?;
+        Ok(state.terminal.last_nonblank_row())
+    }
+
     fn mark_changed(&self, state: &mut TicketState) {
         state.encoded = None;
         self.0.revision.send_modify(|()| {});

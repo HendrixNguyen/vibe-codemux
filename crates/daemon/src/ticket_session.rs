@@ -1,16 +1,19 @@
 //! Owns the lifetime of one explicitly configured interactive ticket.
 
+mod lanes;
+
 use std::env;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use core_protocol::{ClientRequest, ControlReply, RequestError, ServerEvent};
+use core_protocol::{ClientRequest, ControlReply, RequestError, ServerEvent, TriageAction};
 use daemon::load_harnesses;
 use daemon::local_ipc::viewport::{ViewportInput, ViewportRegistry};
 use daemon::local_ipc::{EventPublisher, RoutedRequest};
 use daemon::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
+use lanes::Lanes;
 use state_engine::TerminalViewport;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout};
@@ -19,6 +22,7 @@ const INPUT_LIMIT: usize = 4096;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 const EXIT_DRAIN: Duration = Duration::from_millis(500);
 const REAP_DEADLINE: Duration = Duration::from_secs(4);
+const PROMPT_QUIET: Duration = Duration::from_millis(1500);
 
 pub struct SessionOptions {
     pub(crate) workspace: PathBuf,
@@ -33,6 +37,7 @@ pub struct TicketSession {
     viewport: ViewportInput,
     exits: mpsc::UnboundedReceiver<PtyExitEvent>,
     exit: Option<PtyExitEvent>,
+    lanes: Option<Lanes>,
 }
 
 impl TicketSession {
@@ -55,6 +60,7 @@ impl TicketSession {
                 "empty harness binary",
             ));
         }
+        let lanes = Lanes::load(&workspace, &options.ticket, &options.harness)?;
         let mut command = PtyCommand::new(&harness.binary);
         command.args(&harness.interactive_args);
         set_workspace(&mut command, &workspace);
@@ -69,6 +75,7 @@ impl TicketSession {
                 viewport,
                 exits,
                 exit: None,
+                lanes,
             }),
             Err(error) => {
                 registry.retire(&options.ticket, &viewport)?;
@@ -83,20 +90,34 @@ impl TicketSession {
         events: EventPublisher,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        let result = tokio::select! {
-            biased;
-            () = shutdown => Ok(false),
-            result = self.pump(&mut commands) => result.map(|()| true),
+        tokio::pin!(shutdown);
+        let result = match self
+            .lanes
+            .as_ref()
+            .map_or(Ok(()), |lanes| lanes.publish(&events))
+        {
+            Ok(()) => tokio::select! {
+                biased;
+                () = &mut shutdown => Ok(false),
+                result = self.pump(&mut commands, &events) => result.map(|()| true),
+            },
+            Err(error) => Err(error),
         };
         commands.close();
+        let lanes = self.lanes.take();
         let reaped = self.finish().await;
         match result {
             Ok(true) => {
                 let event = reaped?;
                 events.publish(ServerEvent::PtyExited {
                     ticket_id: event.ticket_id,
-                    outcome: event.outcome,
+                    outcome: event.outcome.clone(),
                 })?;
+                if let Some(lanes) = lanes {
+                    lanes
+                        .complete(&event.outcome, &events, &mut shutdown)
+                        .await?;
+                }
                 Ok(())
             }
             Ok(false) => check_shutdown(reaped?),
@@ -123,6 +144,7 @@ impl TicketSession {
             viewport,
             mut exits,
             exit,
+            ..
         } = self;
         // Native backends request termination on drop but reap on a thread.
         // Wait for the direct child's status while the daemon is still alive.
@@ -139,11 +161,17 @@ impl TicketSession {
         Ok(event)
     }
 
-    async fn pump(&mut self, commands: &mut mpsc::Receiver<RoutedRequest>) -> io::Result<()> {
+    async fn pump(
+        &mut self,
+        commands: &mut mpsc::Receiver<RoutedRequest>,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
         let mut buffer = [0u8; 8192];
         let mut eof = false;
         let drain = sleep_until(Instant::now());
-        tokio::pin!(drain);
+        let prompt = sleep_until(Instant::now());
+        tokio::pin!(drain, prompt);
+        let mut pending_scan = false;
         loop {
             if eof && self.exit.is_some() {
                 return Ok(());
@@ -154,13 +182,24 @@ impl TicketSession {
                     drain.as_mut().reset(Instant::now() + EXIT_DRAIN);
                 }
                 () = &mut drain, if self.exit.is_some() => return Ok(()),
+                () = &mut prompt, if pending_scan && !eof && self.exit.is_none() => {
+                    pending_scan = false;
+                    if let Some(lanes) = &mut self.lanes {
+                        lanes.observe_prompt(self.viewport.last_nonblank_row()?, events)?;
+                    }
+                }
                 command = commands.recv(), if !commands.is_closed() => {
                     if let Some(RoutedRequest { request, reply }) = command && !reply.is_closed() {
+                        let approving = matches!(request, ClientRequest::TriageAction { action: TriageAction::ApproveTool, .. });
                         let result = if self.exit.is_some() || eof {
                             Err(RequestError::NotFound)
                         } else {
-                            self.apply(request).await
+                            self.apply(request, events).await
                         };
+                        if approving && result.is_ok() {
+                            // Only output arriving after approval can arm a new prompt.
+                            pending_scan = false;
+                        }
                         let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok));
                     }
                 }
@@ -169,13 +208,25 @@ impl TicketSession {
                     eof = count == 0;
                     if !eof {
                         self.viewport.feed(&buffer[..count])?;
+                        if let Some(lanes) = &mut self.lanes {
+                            if lanes.awaiting_approval() {
+                                let line = self.viewport.last_nonblank_row()?;
+                                lanes.invalidate_changed_prompt(line.as_deref(), events)?;
+                            }
+                            pending_scan = true;
+                            prompt.as_mut().reset(Instant::now() + PROMPT_QUIET);
+                        }
                     }
                 }
             }
         }
     }
 
-    async fn apply(&self, request: ClientRequest) -> Result<(), RequestError> {
+    async fn apply(
+        &mut self,
+        request: ClientRequest,
+        events: &EventPublisher,
+    ) -> Result<(), RequestError> {
         match &request {
             ClientRequest::PtyInputBytes {
                 ticket_id,
@@ -184,15 +235,15 @@ impl TicketSession {
                 if ticket_id != &self.ticket {
                     return Err(RequestError::NotFound);
                 }
-                if raw_bytes.is_empty() || raw_bytes.len() > INPUT_LIMIT {
+                if raw_bytes.is_empty()
+                    || raw_bytes.len() > INPUT_LIMIT
+                    || self.lanes.as_ref().is_some_and(Lanes::awaiting_approval)
+                {
                     return Err(RequestError::InvalidRequest);
                 }
                 // Cancellation can leave a partial write; clients must not
                 // automatically retry an input request after an error.
-                timeout(COMMAND_TIMEOUT, self.pty.write_all(raw_bytes))
-                    .await
-                    .map_err(|_| RequestError::SessionIo)?
-                    .map_err(|_| RequestError::SessionIo)
+                self.write(raw_bytes).await
             }
             ClientRequest::PtyResize {
                 ticket_id,
@@ -212,8 +263,42 @@ impl TicketSession {
                     .resize(*rows, *cols)
                     .map_err(|_| RequestError::SessionIo)
             }
+            ClientRequest::TriageAction {
+                ticket_id,
+                action: TriageAction::ApproveTool,
+            } => {
+                if ticket_id != &self.ticket {
+                    return Err(RequestError::NotFound);
+                }
+                let Some(lanes) = &mut self.lanes else {
+                    return Err(RequestError::UnsupportedRequest);
+                };
+                let visible = self
+                    .viewport
+                    .last_nonblank_row()
+                    .map_err(|_| RequestError::SessionIo)?;
+                lanes
+                    .invalidate_changed_prompt(visible.as_deref(), events)
+                    .map_err(|_| RequestError::SessionIo)?;
+                if !lanes.awaiting_approval() {
+                    return Err(RequestError::InvalidRequest);
+                }
+                self.write(b"y\r").await?;
+                self.lanes
+                    .as_mut()
+                    .unwrap()
+                    .resume(events)
+                    .map_err(|_| RequestError::SessionIo)
+            }
             _ => Err(RequestError::UnsupportedRequest),
         }
+    }
+
+    async fn write(&self, bytes: &[u8]) -> Result<(), RequestError> {
+        timeout(COMMAND_TIMEOUT, self.pty.write_all(bytes))
+            .await
+            .map_err(|_| RequestError::SessionIo)?
+            .map_err(|_| RequestError::SessionIo)
     }
 }
 

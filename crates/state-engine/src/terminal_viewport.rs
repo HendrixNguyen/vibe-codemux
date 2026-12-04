@@ -60,6 +60,15 @@ impl TerminalViewport {
         Ok(())
     }
 
+    /// Plain text from the last nonblank visible row, independent of ANSI styling.
+    pub fn last_nonblank_row(&self) -> Option<String> {
+        let screen = self.parser.screen();
+        screen
+            .rows(0, screen.size().1.get())
+            .filter(|text| !text.trim().is_empty())
+            .last()
+    }
+
     /// Captures visible cells (including styled blanks) and the zero-based
     /// physical cursor. Adjacent cells with equal resolved style share a run.
     pub fn snapshot(&self) -> Vt100Snapshot {

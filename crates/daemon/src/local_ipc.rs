@@ -1,5 +1,6 @@
 //! Local AFM-3 control stream. Subscribers keep their write side open and send
-//! no data. Events are compact LF-terminated JSON with no replay. If a request
+//! no data. Events are compact LF-terminated JSON. Tracked sessions send the
+//! latest ticket state to new subscribers; other events are not replayed. If a request
 //! handler is enabled, an inbound line switches that connection to handling one
 //! command and returning a reply before closing. A previously queued event
 //! may arrive before the reply; command clients identify replies by their tag.
@@ -7,11 +8,12 @@
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io::{self, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use core_protocol::{
     ClientRequest, ControlMessage, ControlReply, PROTOCOL_VERSION, RequestError, ServerEvent,
+    TaskTicket,
 };
 #[cfg(unix)]
 use interprocess::local_socket::traits::tokio::Listener as _;
@@ -53,7 +55,8 @@ pub struct IpcServer {
 /// Publishes events without waiting for any client's I/O.
 #[derive(Clone)]
 pub struct EventPublisher {
-    frames: broadcast::Sender<Arc<[u8]>>,
+    frames: broadcast::Sender<EventFrame>,
+    current: Arc<Mutex<Option<EventFrame>>>,
 }
 
 impl IpcServer {
@@ -64,10 +67,9 @@ impl IpcServer {
     /// a socket left by a previous instance of this service with no listener.
     pub fn bind(endpoint: impl AsRef<OsStr>) -> io::Result<Self> {
         let listener = transport::Listener::bind(endpoint.as_ref())?;
-        let (frames, _) = broadcast::channel(EVENT_BACKLOG);
         Ok(Self {
             listener,
-            publisher: EventPublisher { frames },
+            publisher: EventPublisher::new(),
         })
     }
 
@@ -88,9 +90,9 @@ impl IpcServer {
         shutdown: impl Future<Output = ()>,
         requests: Option<mpsc::Sender<RoutedRequest>>,
     ) -> io::Result<()> {
-        let frames = self.publisher.frames;
         run_clients(self.listener, shutdown, |client| {
-            client.serve(frames.subscribe(), requests.clone())
+            let (frames, current) = self.publisher.subscribe();
+            client.serve(frames, current, requests.clone())
         })
         .await
     }
@@ -128,15 +130,39 @@ where
 }
 
 impl EventPublisher {
+    fn new() -> Self {
+        Self {
+            frames: broadcast::channel(EVENT_BACKLOG).0,
+            current: Arc::default(),
+        }
+    }
+
+    fn subscribe(&self) -> (broadcast::Receiver<EventFrame>, Option<EventFrame>) {
+        let current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        (self.frames.subscribe(), current.clone())
+    }
+
+    /// Store the active ticket's latest state and broadcast it. The same lock
+    /// during subscription prevents a gap or duplicate snapshot.
+    pub fn publish_current_ticket(&self, ticket: TaskTicket) -> io::Result<()> {
+        let frame = encode(ServerEvent::TicketUpdated { ticket })?;
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *current = Some(frame.clone());
+        let _ = self.frames.send(frame);
+        Ok(())
+    }
+
     /// Returns the number of clients subscribed at the point of publication.
     /// `Ok(0)` means there were no subscribers. An oversized event returns
     /// `InvalidData` before any bytes are published.
     pub fn publish(&self, event: ServerEvent) -> io::Result<usize> {
-        let mut frame = JsonBuffer(Vec::new());
-        serde_json::to_writer(&mut frame, &ControlMessage::new(event))
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        frame.0.push(b'\n');
-        Ok(self.frames.send(frame.0.into()).unwrap_or(0))
+        Ok(self.frames.send(encode(event)?).unwrap_or(0))
     }
 
     /// Snapshot of the number of clients subscribed to future events.
@@ -145,6 +171,15 @@ impl EventPublisher {
     }
 }
 
+fn encode(event: ServerEvent) -> io::Result<Arc<[u8]>> {
+    let mut frame = JsonBuffer(Vec::new());
+    serde_json::to_writer(&mut frame, &ControlMessage::new(event))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    frame.0.push(b'\n');
+    Ok(frame.0.into())
+}
+
+type EventFrame = Arc<[u8]>;
 struct JsonBuffer(Vec<u8>);
 
 impl Write for JsonBuffer {
@@ -169,16 +204,18 @@ struct Client(transport::Stream);
 impl Client {
     async fn serve(
         mut self,
-        frames: broadcast::Receiver<Arc<[u8]>>,
+        frames: broadcast::Receiver<EventFrame>,
+        initial: Option<EventFrame>,
         requests: Option<mpsc::Sender<RoutedRequest>>,
     ) {
-        serve_stream(&mut self.0, frames, requests.as_ref()).await;
+        serve_stream(&mut self.0, frames, initial, requests.as_ref()).await;
     }
 }
 
 async fn serve_stream(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    mut frames: broadcast::Receiver<Arc<[u8]>>,
+    mut frames: broadcast::Receiver<EventFrame>,
+    mut initial: Option<EventFrame>,
     requests: Option<&mpsc::Sender<RoutedRequest>>,
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
@@ -203,7 +240,14 @@ async fn serve_stream(
         },
         () = async {
             // A lagged receiver disconnects rather than silently skipping events.
-            while let Ok(frame) = frames.recv().await {
+            loop {
+                let frame = match initial.take() {
+                    Some(frame) => frame,
+                    None => match frames.recv().await {
+                        Ok(frame) => frame,
+                        Err(_) => break,
+                    },
+                };
                 let result = tokio::time::timeout(WRITE_DEADLINE, writer.write_all(&frame)).await;
                 if !matches!(result, Ok(Ok(()))) {
                     break;
@@ -314,8 +358,7 @@ mod tests {
     }
 
     fn test_publisher() -> EventPublisher {
-        let (frames, _) = broadcast::channel(EVENT_BACKLOG);
-        EventPublisher { frames }
+        EventPublisher::new()
     }
 
     fn event(title: &str) -> ServerEvent {
@@ -337,7 +380,7 @@ mod tests {
     ) -> (BufReader<DuplexStream>, JoinHandle<()>) {
         let (mut server, client) = duplex(capacity);
         let frames = publisher.frames.subscribe();
-        let task = tokio::spawn(async move { serve_stream(&mut server, frames, None).await });
+        let task = tokio::spawn(async move { serve_stream(&mut server, frames, None, None).await });
         (BufReader::new(client), task)
     }
 

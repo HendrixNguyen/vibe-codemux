@@ -109,10 +109,17 @@ fn interactive_worker_fixture() {
         "isolated"
     );
     std::fs::write("worker-pid", std::process::id().to_string()).unwrap();
-    println!("worker {id}: continue? [y/N]");
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input).unwrap();
-    assert_eq!(input.trim(), "y");
+    let prompts = if std::path::Path::new("repeat-prompt").exists() {
+        2
+    } else {
+        1
+    };
+    for _ in 0..prompts {
+        println!("worker {id}: continue? [y/N]");
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).unwrap();
+        assert_eq!(input.trim(), "y");
+    }
     assert_eq!(worker_dimensions(), (36, 109));
 }
 
@@ -150,6 +157,16 @@ exit 0
 
 #[tokio::test]
 async fn normal_daemon_routes_interactive_pty_session() {
+    exercise_ticket_session(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failing_verification_never_marks_ticket_ready_to_merge() {
+    exercise_ticket_session(false).await;
+}
+
+async fn exercise_ticket_session(verify_ok: bool) {
     let endpoint = Endpoint::private();
     let root = endpoint._directory.path();
     let state = root.join("daemon-state");
@@ -174,6 +191,26 @@ async fn normal_daemon_routes_interactive_pty_session() {
     std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
         "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = {args}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
     )).unwrap();
+
+    let verifier = if verify_ok {
+        "git tag afm25-verified"
+    } else {
+        "git rev-parse --verify nonexistent-afm25-ref"
+    };
+    std::fs::write(
+        workspace.join(".fleet/config.toml"),
+        format!("verify_cmd = '{verifier}'\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".gitignore"),
+        "client-ready\nworker-pid\nworker-cwd\nworker-error\nrepeat-prompt\n",
+    )
+    .unwrap();
+    let repo = fixture_ticket_repo(&workspace);
+    if !verify_ok {
+        std::fs::write(workspace.join("repeat-prompt"), "repeat").unwrap();
+    }
 
     let start_session = || {
         let output = daemon_command(&endpoint, &state)
@@ -209,6 +246,11 @@ async fn normal_daemon_routes_interactive_pty_session() {
     }
     let _stop = Stop(&endpoint, &state);
     let mut events = connect(&endpoint.name).await;
+    expect_lane(&mut events, "Working").await;
+    let premature = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_tool"}
+    })).await;
+    assert_eq!(premature["code"], "invalid_request");
     std::fs::write(workspace.join("client-ready"), "ready").unwrap();
     // Cold PowerShell startup on a Windows CI runner has a different budget
     // than protocol I/O. An observed exit still fails immediately.
@@ -247,6 +289,11 @@ async fn normal_daemon_routes_interactive_pty_session() {
     .await;
 
     eprintln!("Observed prompt over the viewport");
+    expect_lane(&mut events, "NeedsYou").await;
+    let raw_approval = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
+    })).await;
+    assert_eq!(raw_approval["code"], "invalid_request");
     let bad_version = session_request(
         &endpoint,
         serde_json::json!({
@@ -293,10 +340,11 @@ async fn normal_daemon_routes_interactive_pty_session() {
     .await;
 
     eprintln!("Observed resized viewport");
-    let approved = session_request(&endpoint, serde_json::json!({
-        "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
-    })).await;
-    assert_eq!(approved["response"], "ok", "{approved}");
+    approve_tool(&endpoint, &mut events).await;
+    if !verify_ok {
+        expect_lane(&mut events, "NeedsYou").await;
+        approve_tool(&endpoint, &mut events).await;
+    }
     let mut line = String::new();
     timeout(DEADLINE, events.read_line(&mut line))
         .await
@@ -309,6 +357,17 @@ async fn normal_daemon_routes_interactive_pty_session() {
         exit["outcome"],
         serde_json::json!({"type":"exited", "code":0})
     );
+    expect_lane(&mut events, "InReview").await;
+    let terminal_lane = if verify_ok { "ReadyToMerge" } else { "Failed" };
+    expect_lane(&mut events, terminal_lane).await;
+    assert_eq!(
+        repo.find_reference("refs/tags/afm25-verified").is_ok(),
+        verify_ok
+    );
+    // A subscriber attaching after exit receives the latest lane, not old events.
+    let mut reconnected = connect(&endpoint.name).await;
+    expect_lane(&mut reconnected, terminal_lane).await;
+    drop(reconnected);
     let mut retired = connect(&viewport_name).await;
     retired.write_all(b"T-25\n").await.unwrap();
     viewport::expect_closed(&mut retired).await;
@@ -320,7 +379,7 @@ async fn normal_daemon_routes_interactive_pty_session() {
     wait_for_daemon_unlock(&state).await;
 
     #[cfg(unix)]
-    {
+    if verify_ok {
         // Restart and stop while the worker is still waiting for input. The
         // daemon must not release its lock before the direct child is gone.
         std::fs::remove_file(workspace.join("worker-pid")).unwrap();
@@ -345,6 +404,69 @@ async fn normal_daemon_routes_interactive_pty_session() {
             Err(rustix::io::Errno::SRCH)
         );
     }
+}
+
+fn fixture_ticket_repo(workspace: &std::path::Path) -> git2::Repository {
+    let repo = git2::Repository::init(workspace).unwrap();
+    let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    {
+        repo.set_head("refs/heads/main").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new(".gitignore")).unwrap();
+        let base_tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let base_id = repo
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "base",
+                &base_tree,
+                &[],
+            )
+            .unwrap();
+        let base = repo.find_commit(base_id).unwrap();
+        repo.set_head("refs/heads/fleet/t-25-fixture").unwrap();
+        index
+            .add_all(
+                [".fleet/*", "workspace-marker", "fixture.ps1"],
+                git2::IndexAddOption::DEFAULT,
+                None,
+            )
+            .unwrap();
+        index.write().unwrap();
+        let worker_tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "fixture changes",
+            &worker_tree,
+            &[&base],
+        )
+        .unwrap();
+    }
+    repo
+}
+
+async fn approve_tool(endpoint: &Endpoint, events: &mut BufReader<Client>) {
+    let approved = session_request(endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_tool"}
+    })).await;
+    assert_eq!(approved["response"], "ok", "{approved}");
+    expect_lane(events, "Working").await;
+}
+
+async fn expect_lane(client: &mut BufReader<Client>, expected: &str) {
+    let mut line = String::new();
+    timeout(DEADLINE, client.read_line(&mut line))
+        .await
+        .expect("ticket lane event")
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(event["event"], "ticket_updated", "{event}");
+    assert_eq!(event["ticket"]["id"], "T-25");
+    assert_eq!(event["ticket"]["lane"]["type"], expected, "{event}");
+    eprintln!("Observed ticket lane: {expected}");
 }
 
 async fn wait_for_daemon_unlock(state: &std::path::Path) {
