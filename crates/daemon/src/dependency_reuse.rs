@@ -1,5 +1,6 @@
 //! Dependency reuse for workers in existing worktrees.
 
+#[cfg(unix)]
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -66,23 +67,23 @@ impl DependencyReuse {
         }
 
         let metadata = git_metadata_roots(&source)?;
+        #[cfg(unix)]
         let mut destinations = HashSet::new();
         let mut plans = Vec::new();
         for configured in &config.junction_paths {
             let relative = dependency_path(configured)?;
-            let destination = worktree.join(&relative);
-            if destination.starts_with(&source) && source.starts_with(&worktree) {
-                return Err(invalid(
-                    &destination,
-                    "destination is inside the source repo",
-                ));
-            }
             #[cfg(unix)]
-            let key = relative.clone();
-            #[cfg(windows)]
-            let key = relative.to_string_lossy().to_uppercase();
-            if !destinations.insert(key) {
-                return Err(invalid(configured, "duplicate dependency path"));
+            {
+                let destination = worktree.join(&relative);
+                if destination.starts_with(&source) && source.starts_with(&worktree) {
+                    return Err(invalid(
+                        &destination,
+                        "destination is inside the source repo",
+                    ));
+                }
+                if !destinations.insert(relative.clone()) {
+                    return Err(invalid(configured, "duplicate dependency path"));
+                }
             }
             let candidate = source.join(&relative);
             let target = candidate
@@ -99,13 +100,21 @@ impl DependencyReuse {
             if has_git_component(&target) || metadata.iter().any(|root| target.starts_with(root)) {
                 return Err(invalid(&candidate, "dependency target is Git metadata"));
             }
+            #[cfg(windows)]
+            let plan = {
+                let plan = LinkPlan::new(&worktree, &relative, target.clone())?;
+                plan.validate_destination(&source, &plans)?;
+                plan
+            };
             if target.starts_with(&worktree) || worktree.starts_with(&target) {
                 return Err(invalid(
                     &candidate,
                     "dependency target overlaps the worktree",
                 ));
             }
-            plans.push(LinkPlan::new(&worktree, &relative, target)?);
+            #[cfg(unix)]
+            let plan = LinkPlan::new(&worktree, &relative, target)?;
+            plans.push(plan);
         }
 
         let mut reuse = Self {

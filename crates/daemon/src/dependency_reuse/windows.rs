@@ -2,22 +2,32 @@
 //! junction itself are opened without following its reparse point.
 
 use std::ffi::OsStr;
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::GENERIC_WRITE;
+use windows_sys::Wdk::{
+    Foundation::OBJECT_ATTRIBUTES,
+    Storage::FileSystem::{
+        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+        NtCreateFile,
+    },
+};
+use windows_sys::Win32::Foundation::{
+    GENERIC_WRITE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+};
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
     FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileAttributeTagInfo, FileDispositionInfo, FileIdInfo,
-    GetFileInformationByHandleEx, SetFileInformationByHandle,
+    FILE_SHARE_WRITE, FILE_TRAVERSE, FileAttributeTagInfo, FileDispositionInfo, FileIdInfo,
+    GetFileInformationByHandleEx, SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::{
     IO::DeviceIoControl, Ioctl::FSCTL_SET_REPARSE_POINT, SystemServices::IO_REPARSE_TAG_MOUNT_POINT,
@@ -37,7 +47,7 @@ pub(super) struct LinkPlan {
     reparse_data: Vec<u8>,
     parent: Identity,
     // Keep every ancestor open without delete-sharing through creation.
-    _parents: Vec<File>,
+    parents: Vec<File>,
 }
 
 #[derive(Debug)]
@@ -63,39 +73,43 @@ impl LinkPlan {
             destination,
             reparse_data: mount_point(&target)?,
             parent,
-            _parents: parents,
+            parents,
         })
     }
 
-    pub(super) fn create(self) -> io::Result<OwnedLink> {
-        // A late occupant is never opened with mutation rights.
-        fs::create_dir(&self.destination).map_err(|error| at_path(&self.destination, error))?;
-        let entry = match open_entry(
-            &self.destination,
-            GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
-            SHARED,
-        ) {
-            Ok(entry) => entry,
-            Err(error) => {
-                // We have no handle to prove what is now at this path.
-                return Err(at_path(
+    pub(super) fn validate_destination(&self, source: &Path, prior: &[Self]) -> io::Result<()> {
+        let source_id = identity(&open_entry(source, FILE_READ_ATTRIBUTES, SHARED)?)?;
+        for ancestor in &self.parents {
+            if identity(ancestor)? == source_id {
+                return Err(invalid(
                     &self.destination,
-                    io::Error::new(
-                        error.kind(),
-                        format!(
-                            "{error}; newly created directory could not be opened to roll back"
-                        ),
-                    ),
+                    "destination is inside the source repo",
                 ));
             }
-        };
-        if reparse(&entry.metadata()?) {
-            return Err(invalid(
-                &self.destination,
-                "new junction directory was replaced during preparation",
-            ));
         }
-        if let Err(error) = set_junction(&entry, &self.reparse_data) {
+        for other in prior {
+            if self.parent == other.parent && same_leaf(self.leaf(), other.leaf())? {
+                return Err(invalid(&self.destination, "duplicate dependency path"));
+            }
+        }
+        Ok(())
+    }
+
+    fn leaf(&self) -> &OsStr {
+        self.relative.file_name().unwrap()
+    }
+
+    pub(super) fn create(self) -> io::Result<OwnedLink> {
+        self.create_with(set_junction)
+    }
+
+    fn create_with(
+        self,
+        set: impl FnOnce(&File, &[u8]) -> io::Result<()>,
+    ) -> io::Result<OwnedLink> {
+        let entry = create_directory(self.parents.last().unwrap(), self.leaf())
+            .map_err(|error| at_path(&self.destination, error))?;
+        if let Err(error) = set(&entry, &self.reparse_data) {
             let error = match delete_entry(&entry) {
                 Ok(()) => error,
                 Err(rollback) => io::Error::new(
@@ -197,7 +211,7 @@ fn lock_parents(worktree: &Path, relative: &Path) -> io::Result<(Vec<File>, Iden
 fn lock_directory(path: &Path) -> io::Result<File> {
     let directory = open_entry(
         path,
-        FILE_READ_ATTRIBUTES,
+        FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
     )
     .map_err(|error| at_path(path, error))?;
@@ -209,6 +223,73 @@ fn lock_directory(path: &Path) -> io::Result<File> {
         ));
     }
     Ok(directory)
+}
+
+// Ordinal comparison on the original UTF-16 units: no lossy conversion or
+// multi-character expansions. Conservatively reject case-only duplicates even
+// in a case-sensitive destination parent.
+fn same_leaf(left: &OsStr, right: &OsStr) -> io::Result<bool> {
+    let left: Vec<_> = left.encode_wide().collect();
+    let right: Vec<_> = right.encode_wide().collect();
+    // SAFETY: both slices contain exactly the specified number of UTF-16 units
+    // (preflighted single filesystem components).
+    let order = unsafe {
+        CompareStringOrdinal(
+            left.as_ptr(),
+            left.len() as i32,
+            right.as_ptr(),
+            right.len() as i32,
+            1,
+        )
+    };
+    checked(order)?;
+    Ok(order == CSTR_EQUAL)
+}
+
+// CreateDirectoryW doesn't return a handle. FILE_CREATE returns a handle to
+// the new directory or fails if the leaf is occupied; never reopen by name.
+fn create_directory(parent: &File, leaf: &OsStr) -> io::Result<File> {
+    let mut units: Vec<_> = leaf.encode_wide().collect();
+    let len = u16::try_from(size_of_val(units.as_slice()))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "junction name too long"))?;
+    let name = UNICODE_STRING {
+        Length: len,
+        MaximumLength: len,
+        Buffer: units.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut handle = ptr::null_mut();
+    // SAFETY: parent, counted name and out-parameters live through this
+    // synchronous call. No optional allocation or extended attributes.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+            &attributes,
+            &mut Default::default(),
+            ptr::null(),
+            0,
+            SHARED,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        // SAFETY: pure translation of the returned NTSTATUS.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    // SAFETY: FILE_CREATE succeeded and transferred this handle to us.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 fn open_entry(path: &Path, access: u32, share: u32) -> io::Result<File> {
@@ -277,6 +358,53 @@ fn delete_entry(entry: &File) -> io::Result<()> {
         )
     };
     checked(result)
+}
+
+#[cfg(test)]
+#[test]
+fn setup_failure_removes_the_owned_empty_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let plan = LinkPlan::new(&path, Path::new("leaf"), path.clone()).unwrap();
+    let err = plan
+        .create_with(|entry, _| {
+            assert_eq!(
+                identity(entry)?,
+                identity(&open_entry(
+                    &path.join("leaf"),
+                    FILE_READ_ATTRIBUTES,
+                    SHARED
+                )?)?
+            );
+            Err(io::Error::other("fixture setup failure"))
+        })
+        .unwrap_err();
+    assert!(err.to_string().ends_with("fixture setup failure"), "{err}");
+    assert_eq!(
+        path.join("leaf").symlink_metadata().unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn failed_rollback_reports_both_errors_without_removing_contents() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let plan = LinkPlan::new(&path, Path::new("leaf"), path.clone()).unwrap();
+    let sentinel = path.join("leaf/sentinel");
+    let err = plan
+        .create_with(|_, _| {
+            std::fs::write(&sentinel, b"keep")?;
+            Err(io::Error::other("fixture setup failure"))
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("fixture setup failure; junction rollback failed:"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
 }
 
 fn checked(result: i32) -> io::Result<()> {
