@@ -34,10 +34,41 @@ pub struct DependencyReuse {
     owned: Vec<OwnedLink>,
 }
 
+/// Preparation failed and some owned entries could not be rolled back.
+/// Retain this error to retry cleanup without relying on path ownership alone.
+#[derive(Debug)]
+pub struct PrepareRollbackError {
+    setup: io::Error,
+    rollback: io::Error,
+    pending: DependencyReuse,
+}
+
+impl std::fmt::Display for PrepareRollbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; rollback also failed: {}", self.setup, self.rollback)
+    }
+}
+
+impl std::error::Error for PrepareRollbackError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.setup)
+    }
+}
+
+impl PrepareRollbackError {
+    /// Retry removing owned entries. Coordinate filesystem changes as for
+    /// [`DependencyReuse::cleanup`]. Replacements are never removed.
+    pub fn retry_cleanup(&mut self) -> io::Result<()> {
+        self.pending.cleanup()
+    }
+}
+
 impl DependencyReuse {
     /// Validate the roots, shared target, and all configured links before
     /// creating any links. A missing source or destination parent is an error.
     /// The target directory may be absent and is created by Cargo when needed.
+    /// If rollback fails, downcast the inner error to [`PrepareRollbackError`]
+    /// to retain ownership and retry cleanup.
     pub fn prepare(
         source_repo: &Path,
         worktree: &Path,
@@ -151,20 +182,34 @@ impl DependencyReuse {
 
     fn install(&mut self, plans: impl IntoIterator<Item = LinkPlan>) -> io::Result<()> {
         for plan in plans {
-            match plan.create() {
+            let result = plan.create();
+            #[cfg(unix)]
+            let result = result.map_err(|error| (error, None));
+            match result {
                 Ok(link) => self.owned.push(link),
-                Err(error) => {
-                    return match self.cleanup() {
-                        Ok(()) => Err(error),
-                        Err(rollback) => Err(io::Error::new(
-                            error.kind(),
-                            format!("{error}; rollback also failed: {rollback}"),
-                        )),
-                    };
-                }
+                Err((error, incomplete)) => return Err(self.failed_install(error, incomplete)),
             }
         }
         Ok(())
+    }
+
+    fn failed_install(&mut self, setup: io::Error, incomplete: Option<OwnedLink>) -> io::Error {
+        self.owned.extend(incomplete);
+        match self.cleanup() {
+            Ok(()) => setup,
+            Err(rollback) => io::Error::new(
+                setup.kind(),
+                PrepareRollbackError {
+                    setup,
+                    rollback,
+                    pending: Self {
+                        worktree: self.worktree.clone(),
+                        cargo_target: self.cargo_target.clone(),
+                        owned: std::mem::take(&mut self.owned),
+                    },
+                },
+            ),
+        }
     }
 }
 

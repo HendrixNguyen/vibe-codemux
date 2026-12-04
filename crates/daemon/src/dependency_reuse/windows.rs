@@ -56,7 +56,10 @@ pub(super) struct OwnedLink {
     parent: Identity,
     // Keep the original file object alive so identity cannot be reused.
     entry: File,
+    expected_tag: u32,
 }
+
+type CreateResult = Result<OwnedLink, (io::Error, Option<OwnedLink>)>;
 
 impl LinkPlan {
     pub(super) fn new(worktree: &Path, relative: &Path, target: PathBuf) -> io::Result<Self> {
@@ -99,31 +102,29 @@ impl LinkPlan {
         self.relative.file_name().unwrap()
     }
 
-    pub(super) fn create(self) -> io::Result<OwnedLink> {
+    pub(super) fn create(self) -> CreateResult {
         self.create_with(set_junction)
     }
 
-    fn create_with(
-        self,
-        set: impl FnOnce(&File, &[u8]) -> io::Result<()>,
-    ) -> io::Result<OwnedLink> {
+    fn create_with(self, set: impl FnOnce(&File, &[u8]) -> io::Result<()>) -> CreateResult {
         let entry = create_directory(self.parents.last().unwrap(), self.leaf())
-            .map_err(|error| at_path(&self.destination, error))?;
-        if let Err(error) = set(&entry, &self.reparse_data) {
-            let error = match delete_entry(&entry) {
-                Ok(()) => error,
-                Err(rollback) => io::Error::new(
-                    error.kind(),
-                    format!("{error}; junction rollback failed: {rollback}"),
-                ),
-            };
-            return Err(at_path(&self.destination, error));
-        }
-        Ok(OwnedLink {
+            .map_err(|error| (at_path(&self.destination, error), None))?;
+        let result = set(&entry, &self.reparse_data);
+        let link = OwnedLink {
             relative: self.relative,
             parent: self.parent,
             entry,
-        })
+            // A failed set leaves an ordinary directory, not a junction.
+            expected_tag: if result.is_ok() {
+                IO_REPARSE_TAG_MOUNT_POINT
+            } else {
+                0
+            },
+        };
+        match result {
+            Ok(()) => Ok(link),
+            Err(error) => Err((at_path(&self.destination, error), Some(link))),
+        }
     }
 }
 
@@ -153,8 +154,7 @@ impl OwnedLink {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(at_path(&destination, error)),
         };
-        if identity(&candidate)? != identity(&self.entry)?
-            || tag(&candidate)? != IO_REPARSE_TAG_MOUNT_POINT
+        if identity(&candidate)? != identity(&self.entry)? || tag(&candidate)? != self.expected_tag
         {
             return Ok(());
         }
@@ -361,24 +361,40 @@ fn delete_entry(entry: &File) -> io::Result<()> {
 }
 
 #[cfg(test)]
+fn install_fixture(
+    path: &Path,
+    plan: LinkPlan,
+    set: impl FnOnce(&File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut reuse = crate::dependency_reuse::DependencyReuse {
+        worktree: path.to_owned(),
+        cargo_target: path.join("unused"),
+        owned: Vec::new(),
+    };
+    match plan.create_with(set) {
+        Ok(_) => panic!("expected a fixture setup failure"),
+        Err((setup, incomplete)) => Err(reuse.failed_install(setup, incomplete)),
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn setup_failure_removes_the_owned_empty_directory() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().canonicalize().unwrap();
     let plan = LinkPlan::new(&path, Path::new("leaf"), path.clone()).unwrap();
-    let err = plan
-        .create_with(|entry, _| {
-            assert_eq!(
-                identity(entry)?,
-                identity(&open_entry(
-                    &path.join("leaf"),
-                    FILE_READ_ATTRIBUTES,
-                    SHARED
-                )?)?
-            );
-            Err(io::Error::other("fixture setup failure"))
-        })
-        .unwrap_err();
+    let err = install_fixture(&path, plan, |entry, _| {
+        assert_eq!(
+            identity(entry)?,
+            identity(&open_entry(
+                &path.join("leaf"),
+                FILE_READ_ATTRIBUTES,
+                SHARED
+            )?)?
+        );
+        Err(io::Error::other("fixture setup failure"))
+    })
+    .unwrap_err();
     assert!(err.to_string().ends_with("fixture setup failure"), "{err}");
     assert_eq!(
         path.join("leaf").symlink_metadata().unwrap_err().kind(),
@@ -388,23 +404,43 @@ fn setup_failure_removes_the_owned_empty_directory() {
 
 #[cfg(test)]
 #[test]
-fn failed_rollback_reports_both_errors_without_removing_contents() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().canonicalize().unwrap();
-    let plan = LinkPlan::new(&path, Path::new("leaf"), path.clone()).unwrap();
-    let sentinel = path.join("leaf/sentinel");
-    let err = plan
-        .create_with(|_, _| {
+fn failed_rollback_can_be_retried_without_deleting_a_replacement() {
+    for replace in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let leaf = path.join("leaf");
+        let sentinel = leaf.join("sentinel");
+        let plan = LinkPlan::new(&path, Path::new("leaf"), path.clone()).unwrap();
+        let mut err = install_fixture(&path, plan, |_, _| {
             std::fs::write(&sentinel, b"keep")?;
             Err(io::Error::other("fixture setup failure"))
         })
         .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("fixture setup failure; junction rollback failed:"),
-        "{err}"
-    );
-    assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
+        assert!(
+            err.to_string()
+                .contains("fixture setup failure; rollback also failed:"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
+        let rollback = err
+            .get_mut()
+            .unwrap()
+            .downcast_mut::<super::PrepareRollbackError>()
+            .unwrap();
+        assert!(rollback.retry_cleanup().is_err());
+        if replace {
+            std::fs::rename(&leaf, path.join("moved")).unwrap();
+            std::fs::create_dir(&leaf).unwrap();
+        } else {
+            std::fs::remove_file(&sentinel).unwrap();
+        }
+        rollback.retry_cleanup().unwrap();
+        rollback.retry_cleanup().unwrap();
+        assert_eq!(leaf.exists(), replace);
+        if replace {
+            assert_eq!(std::fs::read(path.join("moved/sentinel")).unwrap(), b"keep");
+        }
+    }
 }
 
 fn checked(result: i32) -> io::Result<()> {
