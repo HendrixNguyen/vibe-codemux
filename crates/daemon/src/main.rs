@@ -7,6 +7,7 @@ mod ipc_demo;
 #[cfg(test)]
 mod lifecycle_process_test;
 
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
@@ -499,8 +500,29 @@ fn recover_known_worktrees(
     let default_root = options.state_dir.join("worktrees");
     let root = options.worktree_root.as_deref().unwrap_or(&default_root);
     let mut recovered = Vec::new();
+    let mut supplied = HashSet::new();
+    let mut primary_repos = HashSet::new();
     for repo in &options.trusted_repos {
-        match discover(repo, root) {
+        // An inaccessible path has no canonical identity. Also deduplicate
+        // identical inputs so that its diagnostic is emitted once.
+        if !supplied.insert(repo) {
+            continue;
+        }
+        let primary = match repo.canonicalize() {
+            Ok(primary) if primary_repos.insert(primary.clone()) => primary,
+            Ok(_) => continue,
+            Err(error) => {
+                trace(
+                    log,
+                    format_args!(
+                        "event=worktree_recovery_skipped repo={repo:?} reason={:?}",
+                        error.to_string()
+                    ),
+                )?;
+                continue;
+            }
+        };
+        match discover(&primary, root) {
             Ok(report) => {
                 for skipped in report.skipped {
                     trace(
