@@ -8,6 +8,7 @@
   },
   "scripts": {
     "test:config": "node ci.test.cjs",
+    "test:monitoring": "node browser-monitor.test.cjs",
     "smoke": "node smoke.cjs"
   },
   "devDependencies": {
