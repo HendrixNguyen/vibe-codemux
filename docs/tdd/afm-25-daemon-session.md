@@ -1,16 +1,24 @@
-# AFM-25 prerequisite — daemon PTY session integration
+# AFM-25 — daemon ticket lifecycle integration
 
 A normal `fleet-daemon` build can run one opt-in interactive session when started with `--workspace DIR --ticket ID --harness ID`. The workspace is an **existing trusted checkout**; the daemon reads its `.fleet/harnesses.toml` (or the normal global/default registry) and runs that profile's `binary` and `interactive_args` directly in the workspace. Use a separate `--state-dir` and `--ipc-endpoint` for a disposable session. Starting without the session flags preserves the outbound-only daemon behavior. IPC clients cannot supply a command or workspace or create a ticket in this slice.
 
 The daemon registers a viewport before readiness. A client subscribes by writing the ticket ID plus LF to the `.viewport` endpoint. The session pumps real PTY output into that viewport and handles native resize and input. After normal process exit the daemon drains outstanding output for up to 500 ms, retires the viewport, and broadcasts a `pty_exited` event to existing control subscribers. It then stays up until stopped. `--stop` shuts down the session, waits for direct-child termination before releasing the instance lock, and releases the endpoints. It does not implement descendant process-tree cleanup. This event is not a ticket-lane transition.
 
+## Enable ticket lane events
+
+Set `verify_cmd` in the trusted workspace’s `.fleet/config.toml`, for example `verify_cmd = "cargo test --locked"`. The daemon parses it as a quoted executable and arguments, without shell expansion, and runs it directly in the workspace. Use an executable script for multi-command verification. A missing `verify_cmd` leaves the terminal-only behavior unchanged.
+
+The tracked session publishes `Working` at startup. Once the last visible line ends in `[y/N]` and output is quiet for 1.5 seconds, it publishes `NeedsYou`. A matching `approve_tool` request writes `y\r` and publishes `Working` again after the write succeeds. A failed request does not approve the worker. New control subscribers receive the latest tracked ticket state before subsequent events; the daemon does not replay previous transitions or exits.
+
+After exit code zero, the daemon requires the ticket to be on its original local branch, with a clean worktree and a nonempty committed change on top of the configured local base. It publishes `InReview`, runs `verify_cmd` (five-minute limit), and rechecks that the base and ticket commits did not change and the worktree stayed clean. Only then does it publish `ReadyToMerge`. Failures publish `Failed`; the daemon does not merge the branch, generate commits, or retry verification automatically. This is the single configured session path, not the general hook/triage state machine.
+
 ## Send a command
 
-Use an owner-local control connection, separate from a passive event subscription. Send LF-terminated versioned JSON and read one reply identified by `response`. A previously published event may precede the reply; close the connection after reading it. The daemon bounds frame size, queue size, and the request/reply deadlines; malformed, unsupported, and unknown-ticket operations are rejected. A timeout or I/O error may follow a partially delivered input; do not retry it automatically. The event stream has no replay.
+Use an owner-local control connection, separate from a passive event subscription. Send LF-terminated versioned JSON and read one reply identified by `response`. A previously published event may precede the reply; close the connection after reading it. The daemon bounds frame size, queue size, and the request/reply deadlines; malformed, unsupported, and unknown-ticket operations are rejected. A timeout or I/O error may follow a partially delivered input; do not retry it automatically. Only the latest tracked ticket state is sent to new subscribers.
 
 ```json
 {"protocol_version":1,"request":"pty_resize","ticket_id":"T-25","rows":36,"cols":109}
-{"protocol_version":1,"request":"pty_input_bytes","ticket_id":"T-25","raw_bytes":[121,13]}
+{"protocol_version":1,"request":"triage_action","ticket_id":"T-25","action":{"type":"approve_tool"}}
 ```
 
 ## Run the regression
@@ -21,4 +29,6 @@ cargo test -p daemon --locked --test local_ipc normal_daemon_routes_interactive_
 
 A Rust subprocess fixture on Unix and a local PowerShell fixture on Windows run in the daemon's native PTY and check their working directory and ticket ID. A real client sees its prompt in a binary viewport frame, exercises rejected requests, resizes to 109×36, and sends `y\r`. The worker checks its terminal dimensions after receiving input, and the client observes exit code zero, viewport retirement, and rejection of input to the finished session. The regression runs in the existing workspace CI suite with no `ipc-demo` feature. The initial run failed at startup with `unexpected argument "--ticket"` before the session path existed.
 
-Full AFM-25 is not complete: extend the fixture to assert `Working → NeedsYou → Working → ReadyToMerge` when the production state machine, prompt detection, and verification policy are available. `CreateTicket`, worktree provision from IPC, multiple sessions, and reconnect/state replay are not part of this change.
+The lane regression additionally observes `Working → NeedsYou → Working → InReview → ReadyToMerge` on the control socket, verifies that the configured command actually ran, and checks the latest state on reconnect. Before lane integration, the test timed out waiting for the first `Working` event. The Unix negative fixture exercises a nonzero verifier result and verifies `Failed` rather than `ReadyToMerge`.
+
+`CreateTicket`, worktree provisioning from IPC, multiple sessions, persisted state, the full AFM-23 transition table, and the desktop UI are outside this slice.

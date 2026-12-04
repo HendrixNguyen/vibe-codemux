@@ -150,6 +150,16 @@ exit 0
 
 #[tokio::test]
 async fn normal_daemon_routes_interactive_pty_session() {
+    exercise_ticket_session(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failing_verification_never_marks_ticket_ready_to_merge() {
+    exercise_ticket_session(false).await;
+}
+
+async fn exercise_ticket_session(verify_ok: bool) {
     let endpoint = Endpoint::private();
     let root = endpoint._directory.path();
     let state = root.join("daemon-state");
@@ -175,9 +185,14 @@ async fn normal_daemon_routes_interactive_pty_session() {
         "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = {args}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
     )).unwrap();
 
+    let verifier = if verify_ok {
+        "git tag afm25-verified"
+    } else {
+        "git rev-parse --verify nonexistent-afm25-ref"
+    };
     std::fs::write(
         workspace.join(".fleet/config.toml"),
-        "verify_cmd = 'git tag afm25-verified'\n",
+        format!("verify_cmd = '{verifier}'\n"),
     )
     .unwrap();
     std::fs::write(
@@ -223,7 +238,7 @@ async fn normal_daemon_routes_interactive_pty_session() {
     let mut events = connect(&endpoint.name).await;
     expect_lane(&mut events, "Working").await;
     let premature = session_request(&endpoint, serde_json::json!({
-        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"ApproveTool"}
+        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_tool"}
     })).await;
     assert_eq!(premature["code"], "invalid_request");
     std::fs::write(workspace.join("client-ready"), "ready").unwrap();
@@ -312,7 +327,7 @@ async fn normal_daemon_routes_interactive_pty_session() {
 
     eprintln!("Observed resized viewport");
     let approved = session_request(&endpoint, serde_json::json!({
-        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"ApproveTool"}
+        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_tool"}
     })).await;
     assert_eq!(approved["response"], "ok", "{approved}");
     expect_lane(&mut events, "Working").await;
@@ -329,8 +344,16 @@ async fn normal_daemon_routes_interactive_pty_session() {
         serde_json::json!({"type":"exited", "code":0})
     );
     expect_lane(&mut events, "InReview").await;
-    expect_lane(&mut events, "ReadyToMerge").await;
-    assert!(repo.find_reference("refs/tags/afm25-verified").is_ok());
+    let terminal_lane = if verify_ok { "ReadyToMerge" } else { "Failed" };
+    expect_lane(&mut events, terminal_lane).await;
+    assert_eq!(
+        repo.find_reference("refs/tags/afm25-verified").is_ok(),
+        verify_ok
+    );
+    // A subscriber attaching after exit receives the latest lane, not old events.
+    let mut reconnected = connect(&endpoint.name).await;
+    expect_lane(&mut reconnected, terminal_lane).await;
+    drop(reconnected);
     let mut retired = connect(&viewport_name).await;
     retired.write_all(b"T-25\n").await.unwrap();
     viewport::expect_closed(&mut retired).await;
@@ -342,7 +365,7 @@ async fn normal_daemon_routes_interactive_pty_session() {
     wait_for_daemon_unlock(&state).await;
 
     #[cfg(unix)]
-    {
+    if verify_ok {
         // Restart and stop while the worker is still waiting for input. The
         // daemon must not release its lock before the direct child is gone.
         std::fs::remove_file(workspace.join("worker-pid")).unwrap();
