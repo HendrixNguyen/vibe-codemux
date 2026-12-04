@@ -1,0 +1,169 @@
+//! Read-only discovery of existing Fleet worktrees in explicitly trusted repositories.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use core_protocol::ProjectConfig;
+use git2::Repository;
+
+use crate::worktree::{repo_hash, valid_ticket_id};
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct RecoveredWorktree {
+    pub ticket_id: String,
+    pub primary_repo: PathBuf,
+    pub worktree: PathBuf,
+    pub branch: String,
+    pub base_branch: String,
+}
+
+#[derive(Debug, Default)]
+pub struct RecoveryReport {
+    pub worktrees: Vec<RecoveredWorktree>,
+    pub skipped: Vec<SkippedWorktree>,
+}
+
+#[derive(Debug)]
+pub struct SkippedWorktree {
+    pub name: String,
+    pub reason: String,
+}
+
+/// Discover the valid Fleet worktrees owned by one known primary checkout.
+/// Unknown, missing or inaccessible entries are not mutated. Locked valid
+/// worktrees may be discovered, but are never unlocked or started here.
+pub fn discover(primary: &Path, root: &Path) -> io::Result<RecoveryReport> {
+    let primary = primary.canonicalize()?;
+    let repo = Repository::open(&primary).map_err(io::Error::other)?;
+    let actual = repo
+        .workdir()
+        .filter(|_| !repo.is_worktree())
+        .ok_or_else(|| invalid("recovery requires a primary checkout"))?
+        .canonicalize()?;
+    if actual != primary {
+        return Err(invalid("path does not identify this primary checkout"));
+    }
+    let root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(RecoveryReport::default());
+        }
+        Err(error) => return Err(error),
+    };
+    if !root.is_dir() || root.starts_with(&primary) {
+        return Err(invalid(
+            "managed root must be a directory outside the primary checkout",
+        ));
+    }
+    let gitdir = repo.commondir().canonicalize()?;
+    if root.starts_with(&gitdir) {
+        return Err(invalid("managed root is inside the primary Git metadata"));
+    }
+    let base = ProjectConfig::load(&primary)
+        .map_err(io::Error::other)?
+        .base_branch;
+    let parent = root.join(repo_hash(&primary));
+    let mut report = RecoveryReport::default();
+    for name in repo.worktrees().map_err(io::Error::other)?.iter() {
+        let name = match name {
+            Ok(Some(name)) if valid_ticket_id(name) => name,
+            _ => continue,
+        };
+        match discover_one(&repo, &gitdir, &parent, name) {
+            Ok((worktree, branch)) => report.worktrees.push(RecoveredWorktree {
+                ticket_id: name.to_owned(),
+                primary_repo: primary.clone(),
+                worktree,
+                branch,
+                base_branch: base.clone(),
+            }),
+            Err(error) => report.skipped.push(SkippedWorktree {
+                name: name.to_owned(),
+                reason: error.to_string(),
+            }),
+        }
+    }
+    report
+        .worktrees
+        .sort_by(|a, b| a.ticket_id.cmp(&b.ticket_id));
+    report.skipped.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(report)
+}
+
+fn discover_one(
+    repo: &Repository,
+    gitdir: &Path,
+    parent: &Path,
+    name: &str,
+) -> io::Result<(PathBuf, String)> {
+    ordinary_directory(parent)?;
+    let expected = parent.join(name);
+    ordinary_directory(&expected)?;
+    let checkout = expected.canonicalize()?;
+    if checkout != expected {
+        return Err(invalid("checkout is not at the exact managed path"));
+    }
+    let expected_admin = gitdir.join("worktrees").join(name);
+    ordinary_directory(&gitdir.join("worktrees"))?;
+    ordinary_directory(&expected_admin)?;
+    if expected_admin.canonicalize()? != expected_admin {
+        return Err(invalid("worktree metadata is not at its expected path"));
+    }
+    let record = repo.find_worktree(name).map_err(io::Error::other)?;
+    record.validate().map_err(io::Error::other)?;
+    if record.path().canonicalize()? != checkout {
+        return Err(invalid(
+            "Git worktree path does not match the managed checkout",
+        ));
+    }
+    let linked = Repository::open(&checkout).map_err(io::Error::other)?;
+    if !linked.is_worktree()
+        || linked.commondir().canonicalize()? != gitdir
+        || linked.path().canonicalize()? != expected_admin
+        || linked
+            .workdir()
+            .ok_or_else(|| invalid("linked checkout has no workdir"))?
+            .canonicalize()?
+            != checkout
+    {
+        return Err(invalid(
+            "linked checkout does not point back to the expected repository",
+        ));
+    }
+    let head = linked.head().map_err(io::Error::other)?;
+    let branch = head.shorthand().map_err(io::Error::other)?;
+    let prefix = format!("fleet/{}-", name.to_ascii_lowercase());
+    if !head.is_branch()
+        || !branch.strip_prefix(&prefix).is_some_and(|slug| {
+            !slug.is_empty()
+                && slug
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+    {
+        return Err(invalid(
+            "linked checkout is not on the expected Fleet branch",
+        ));
+    }
+    Ok((checkout, branch.to_owned()))
+}
+
+fn ordinary_directory(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(invalid("expected an ordinary managed directory"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(invalid("managed path is a Windows reparse point"));
+        }
+    }
+    Ok(())
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}

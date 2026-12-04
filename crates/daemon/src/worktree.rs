@@ -96,10 +96,7 @@ fn provision_inner<'repo>(
     checkpoint: impl Fn(Stage, &Path) -> io::Result<()>,
     owned: &mut Acquired<'repo>,
 ) -> Result<ProvisionedWorktree, Cause> {
-    let valid_id = ticket_id.strip_prefix("T-").is_some_and(|number| {
-        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-    });
-    if !valid_id {
+    if !valid_ticket_id(ticket_id) {
         return Err(invalid("ticket ID must have the form T-104").into());
     }
     if slug.is_empty()
@@ -159,11 +156,7 @@ fn provision_inner<'repo>(
     let root = std::path::absolute(root)?;
     let forbidden = [checkout.as_path(), git_dir.as_path()];
     let root = create_root(&root, &forbidden)?;
-    let repo_hash = format!(
-        "{:x}",
-        Sha256::digest(checkout.as_os_str().as_encoded_bytes())
-    );
-    let parent = create_child_directory(&root, &repo_hash, &forbidden)?;
+    let parent = create_child_directory(&root, repo_hash(&checkout), &forbidden)?;
     let path = parent.join(ticket_id);
     let metadata_parent = create_child_directory(&git_dir, "worktrees", &[])?;
     let metadata = metadata_parent.join(ticket_id);
@@ -193,6 +186,19 @@ fn provision_inner<'repo>(
     linked.checkout_head(None)?;
     repo.find_worktree(ticket_id)?.validate()?;
     Ok(ProvisionedWorktree { branch, path })
+}
+
+pub(crate) fn valid_ticket_id(ticket_id: &str) -> bool {
+    ticket_id.strip_prefix("T-").is_some_and(|number| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+pub(crate) fn repo_hash(checkout: &Path) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(checkout.as_os_str().as_encoded_bytes())
+    )
 }
 
 /// Follow HEAD one hop at a time: resolving it outright loses unborn targets.
