@@ -345,18 +345,28 @@ fn serve(options: &Options) -> io::Result<()> {
         }
         None => None,
     };
-    trace(
-        &mut log,
-        format_args!(
-            "event=ready state_dir={:?} ipc_endpoint={:?}",
-            options.state_dir, options.ipc_endpoint
-        ),
-    )?;
-    // A contender can report a duplicate once initialization has succeeded.
-    drop(startup);
-    if let Err(error) = report(format_args!("event=ready pid={}", std::process::id()))
-        && !detached
-    {
+    let ready = (|| {
+        trace(
+            &mut log,
+            format_args!(
+                "event=ready state_dir={:?} ipc_endpoint={:?}",
+                options.state_dir, options.ipc_endpoint
+            ),
+        )?;
+        // A contender can report a duplicate once initialization has succeeded.
+        drop(startup);
+        let report = report(format_args!("event=ready pid={}", std::process::id()));
+        if detached { Ok(()) } else { report }
+    })();
+    if let Err(error) = ready {
+        if let Some(session) = session
+            && let Err(cleanup) = runtime.block_on(session.cancel())
+        {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{error}; session cleanup: {cleanup}"),
+            ));
+        }
         return Err(error);
     }
 

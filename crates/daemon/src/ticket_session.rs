@@ -18,6 +18,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 const INPUT_LIMIT: usize = 4096;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 const EXIT_DRAIN: Duration = Duration::from_millis(500);
+const REAP_DEADLINE: Duration = Duration::from_secs(4);
 
 pub struct SessionOptions {
     pub(crate) workspace: PathBuf,
@@ -31,6 +32,7 @@ pub struct TicketSession {
     registry: ViewportRegistry,
     viewport: ViewportInput,
     exits: mpsc::UnboundedReceiver<PtyExitEvent>,
+    exit: Option<PtyExitEvent>,
 }
 
 impl TicketSession {
@@ -66,6 +68,7 @@ impl TicketSession {
                 registry,
                 viewport,
                 exits,
+                exit: None,
             }),
             Err(error) => {
                 registry.retire(&options.ticket, &viewport)?;
@@ -82,51 +85,70 @@ impl TicketSession {
     ) -> io::Result<()> {
         let result = tokio::select! {
             biased;
-            () = shutdown => Ok(None),
-            result = self.pump(&mut commands) => result.map(Some),
+            () = shutdown => Ok(false),
+            result = self.pump(&mut commands) => result.map(|()| true),
         };
-        // Retire and drop the PTY before telling clients the session is over.
+        commands.close();
+        let reaped = self.finish().await;
+        if result? {
+            let event = reaped?;
+            events.publish(ServerEvent::PtyExited {
+                ticket_id: event.ticket_id,
+                outcome: event.outcome,
+            })?;
+            Ok(())
+        } else {
+            check_shutdown(reaped?)
+        }
+    }
+
+    /// Also used if daemon initialization fails after starting this session.
+    pub async fn cancel(self) -> io::Result<()> {
+        check_shutdown(self.finish().await?)
+    }
+
+    async fn finish(self) -> io::Result<PtyExitEvent> {
         let Self {
             ticket,
             pty,
             registry,
             viewport,
-            ..
+            mut exits,
+            exit,
         } = self;
-        commands.close();
+        // Native backends request termination on drop but reap on a thread.
+        // Wait for the direct child's status while the daemon is still alive.
         drop(pty);
-        registry.retire(&ticket, &viewport)?;
-        if let Some(event) = result? {
-            events.publish(ServerEvent::PtyExited {
-                ticket_id: event.ticket_id,
-                outcome: event.outcome,
-            })?;
-        }
-        Ok(())
+        let retirement = registry.retire(&ticket, &viewport);
+        let event = match exit {
+            Some(event) => event,
+            None => timeout(REAP_DEADLINE, exits.recv())
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PTY child did not reap"))?
+                .ok_or_else(|| io::Error::other("PTY reaper ended without child status"))?,
+        };
+        retirement?;
+        Ok(event)
     }
 
-    async fn pump(
-        &mut self,
-        commands: &mut mpsc::Receiver<RoutedRequest>,
-    ) -> io::Result<PtyExitEvent> {
+    async fn pump(&mut self, commands: &mut mpsc::Receiver<RoutedRequest>) -> io::Result<()> {
         let mut buffer = [0u8; 8192];
         let mut eof = false;
-        let mut exit = None;
         let drain = sleep_until(Instant::now());
         tokio::pin!(drain);
         loop {
-            if eof && let Some(exit) = exit.take() {
-                return Ok(exit);
+            if eof && self.exit.is_some() {
+                return Ok(());
             }
             tokio::select! {
-                status = self.exits.recv(), if exit.is_none() => {
-                    exit = Some(status.ok_or_else(|| io::Error::other("PTY exited without a status"))?);
+                status = self.exits.recv(), if self.exit.is_none() => {
+                    self.exit = Some(status.ok_or_else(|| io::Error::other("PTY exited without a status"))?);
                     drain.as_mut().reset(Instant::now() + EXIT_DRAIN);
                 }
-                () = &mut drain, if exit.is_some() => return Ok(exit.take().unwrap()),
+                () = &mut drain, if self.exit.is_some() => return Ok(()),
                 command = commands.recv(), if !commands.is_closed() => {
                     if let Some(RoutedRequest { request, reply }) = command && !reply.is_closed() {
-                        let result = if exit.is_some() || eof {
+                        let result = if self.exit.is_some() || eof {
                             Err(RequestError::NotFound)
                         } else {
                             self.apply(request).await
@@ -185,6 +207,13 @@ impl TicketSession {
             _ => Err(RequestError::UnsupportedRequest),
         }
     }
+}
+
+fn check_shutdown(event: PtyExitEvent) -> io::Result<()> {
+    if let core_protocol::PtyExitOutcome::WaitFailed { message } = event.outcome {
+        return Err(io::Error::other(message));
+    }
+    Ok(())
 }
 
 fn set_workspace(command: &mut PtyCommand, workspace: &Path) {

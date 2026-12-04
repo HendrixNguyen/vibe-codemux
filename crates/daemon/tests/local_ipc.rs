@@ -92,11 +92,22 @@ async fn occupied_endpoint_prevents_readiness_and_releases_instance_lock() {
 #[test]
 #[ignore = "subprocess fixture launched by the normal daemon"]
 fn interactive_worker_fixture() {
+    // Gate the fixture so the no-replay exit subscription is connected before
+    // the child can report a result. This is test coordination only.
+    let started = std::time::Instant::now();
+    while !std::path::Path::new("client-ready").exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "fixture did not see client readiness in its workspace"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let id = std::env::var("FLEET_TICKET_ID").unwrap();
     assert_eq!(
         std::fs::read_to_string("workspace-marker").unwrap(),
         "isolated"
     );
+    std::fs::write("worker-pid", std::process::id().to_string()).unwrap();
     println!("worker {id}: continue? [y/N]");
     let mut input = String::new();
     std::io::stdin().read_line(&mut input).unwrap();
@@ -145,20 +156,23 @@ async fn normal_daemon_routes_interactive_pty_session() {
         "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'interactive_worker_fixture', '--nocapture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
     )).unwrap();
 
-    let output = daemon_command(&endpoint, &state)
-        .args([
-            "--run-for",
-            "20",
-            "--ticket",
-            "T-25",
-            "--harness",
-            "fixture",
-            "--workspace",
-        ])
-        .arg(&workspace)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    let start_session = || {
+        let output = daemon_command(&endpoint, &state)
+            .args([
+                "--run-for",
+                "30",
+                "--ticket",
+                "T-25",
+                "--harness",
+                "fixture",
+                "--workspace",
+            ])
+            .arg(&workspace)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    start_session();
 
     struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
     impl Drop for Stop<'_> {
@@ -168,17 +182,22 @@ async fn normal_daemon_routes_interactive_pty_session() {
     }
     let _stop = Stop(&endpoint, &state);
     let mut events = connect(&endpoint.name).await;
+    std::fs::write(workspace.join("client-ready"), "ready").unwrap();
     let viewport_name = viewport_endpoint(&endpoint.name);
     let mut display = connect(&viewport_name).await;
     display.write_all(b"T-25\n").await.unwrap();
-    await_frame(&mut display, |frame| {
+    await_frame(&mut display, "initial prompt", |frame| {
         viewport::contains(frame, "worker T-25: continue? [y/N]")
     })
     .await;
 
-    let bad_version = session_request(&endpoint, serde_json::json!({
-        "protocol_version": 2, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
-    })).await;
+    let bad_version = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 2, "request": "future_request"
+        }),
+    )
+    .await;
     assert_eq!(bad_version["code"], "unsupported_version");
     assert_eq!(
         session_raw_request(&endpoint, b"not-json\n").await["code"],
@@ -207,7 +226,7 @@ async fn normal_daemon_routes_interactive_pty_session() {
         "protocol_version": 1, "request": "pty_resize", "ticket_id": "T-25", "rows": 36, "cols": 109
     })).await;
     assert_eq!(resized["response"], "ok", "{resized}");
-    await_frame(&mut display, |frame| {
+    await_frame(&mut display, "resized viewport", |frame| {
         frame.rows.len() == 36
             && frame.rows[35]
                 .iter()
@@ -241,8 +260,39 @@ async fn normal_daemon_routes_interactive_pty_session() {
     })).await;
     assert_eq!(ended["code"], "not_found");
     drop(_stop);
+    wait_for_daemon_unlock(&state).await;
+
+    #[cfg(unix)]
+    {
+        // Restart and stop while the worker is still waiting for input. The
+        // daemon must not release its lock before the direct child is gone.
+        std::fs::remove_file(workspace.join("worker-pid")).unwrap();
+        start_session();
+        let stop = Stop(&endpoint, &state);
+        let mut display = connect(&viewport_name).await;
+        display.write_all(b"T-25\n").await.unwrap();
+        await_frame(&mut display, "prompt before stop", |frame| {
+            viewport::contains(frame, "continue? [y/N]")
+        })
+        .await;
+        let raw_pid = std::fs::read_to_string(workspace.join("worker-pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(raw_pid).unwrap();
+        assert!(rustix::process::test_kill_process(pid).is_ok());
+        drop(stop);
+        wait_for_daemon_unlock(&state).await;
+        assert_eq!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        );
+    }
+}
+
+async fn wait_for_daemon_unlock(state: &std::path::Path) {
     timeout(DEADLINE, async {
-        while daemon::Lifecycle::try_acquire(&state).unwrap().is_none() {
+        while daemon::Lifecycle::try_acquire(state).unwrap().is_none() {
             sleep(Duration::from_millis(10)).await;
         }
     })
@@ -252,17 +302,28 @@ async fn normal_daemon_routes_interactive_pty_session() {
 
 async fn await_frame(
     client: &mut BufReader<Client>,
+    target: &str,
     predicate: impl Fn(&core_protocol::Vt100Snapshot) -> bool,
 ) {
-    timeout(DEADLINE, async {
+    let mut last = None;
+    let result = timeout(DEADLINE, async {
         loop {
-            if predicate(&viewport::snapshot(client).await) {
+            let frame = viewport::snapshot(client).await;
+            if predicate(&frame) {
                 break;
             }
+            last = Some(
+                frame
+                    .rows
+                    .iter()
+                    .map(|row| row.iter().map(|run| run.text.as_str()).collect::<String>())
+                    .map(|row| row.trim_end().to_owned())
+                    .collect::<Vec<_>>(),
+            );
         }
     })
-    .await
-    .expect("matching viewport frame");
+    .await;
+    assert!(result.is_ok(), "missing {target}; last frame: {last:?}");
 }
 
 async fn session_request(endpoint: &Endpoint, request: serde_json::Value) -> serde_json::Value {

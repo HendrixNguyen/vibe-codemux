@@ -15,7 +15,9 @@ use core_protocol::{
 };
 #[cfg(unix)]
 use interprocess::local_socket::traits::tokio::Listener as _;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
@@ -191,7 +193,10 @@ async fn serve_stream(
                     if matches!(tokio::time::timeout(WRITE_DEADLINE, writer.write_all(&json)).await, Ok(Ok(()))) {
                         // Named pipe teardown can discard unread bytes. Give
                         // the client a bounded opportunity to read and close.
-                        let _ = tokio::time::timeout(WRITE_DEADLINE, reader.read_u8()).await;
+                        let _ = tokio::time::timeout(
+                            WRITE_DEADLINE,
+                            tokio::io::copy(&mut reader, &mut tokio::io::sink()),
+                        ).await;
                     }
                 }
             }
@@ -210,7 +215,7 @@ async fn serve_stream(
 
 async fn command_reply(
     first: u8,
-    reader: &mut (impl AsyncRead + Unpin),
+    reader: &mut (impl AsyncBufRead + Unpin),
     requests: &mpsc::Sender<RoutedRequest>,
 ) -> ControlReply {
     let result = async {
@@ -220,7 +225,7 @@ async fn command_reply(
         // Permit at most MAX_REQUEST_BYTES payload bytes plus the LF. One
         // payload byte was already read. A partial line is never dispatched.
         let mut line = vec![first];
-        let mut bounded = BufReader::new(reader.take(MAX_REQUEST_BYTES));
+        let mut bounded = reader.take(MAX_REQUEST_BYTES);
         tokio::time::timeout(REQUEST_DEADLINE, bounded.read_until(b'\n', &mut line))
             .await
             .map_err(|_| RequestError::InvalidRequest)?
@@ -228,11 +233,17 @@ async fn command_reply(
         if line.last() != Some(&b'\n') {
             return Err(RequestError::InvalidRequest);
         }
-        let envelope: ControlMessage<ClientRequest> =
+        #[derive(serde::Deserialize)]
+        struct Version {
+            protocol_version: u16,
+        }
+        let version: Version =
             serde_json::from_slice(&line).map_err(|_| RequestError::InvalidRequest)?;
-        if envelope.protocol_version != PROTOCOL_VERSION {
+        if version.protocol_version != PROTOCOL_VERSION {
             return Err(RequestError::UnsupportedVersion);
         }
+        let envelope: ControlMessage<ClientRequest> =
+            serde_json::from_slice(&line).map_err(|_| RequestError::InvalidRequest)?;
         let (reply, receive) = oneshot::channel();
         requests
             .try_send(RoutedRequest {
@@ -243,10 +254,15 @@ async fn command_reply(
                 mpsc::error::TrySendError::Full(_) => RequestError::Busy,
                 mpsc::error::TrySendError::Closed(_) => RequestError::NotFound,
             })?;
-        tokio::time::timeout(REQUEST_DEADLINE, receive)
-            .await
-            .map_err(|_| RequestError::SessionIo)?
-            .map_err(|_| RequestError::NotFound)
+        tokio::select! {
+            biased;
+            // EOF before dispatch drops the oneshot receiver. Extra input is
+            // not a second request; command clients send exactly one line.
+            _ = reader.read_u8() => Err(RequestError::InvalidRequest),
+            reply = tokio::time::timeout(REQUEST_DEADLINE, receive) => reply
+                .map_err(|_| RequestError::SessionIo)?
+                .map_err(|_| RequestError::NotFound),
+        }
     }
     .await;
     match result {
@@ -272,6 +288,30 @@ mod tests {
     use tokio::time::timeout;
 
     const TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn disconnect_cancels_queued_command_reply() {
+        let (mut client, server) = tokio::io::duplex(256);
+        let (queue, mut requests) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server);
+            let first = reader.read_u8().await.unwrap();
+            command_reply(first, &mut reader, &queue).await
+        });
+        client.write_all(b"{\"protocol_version\":1,\"request\":\"pty_resize\",\"ticket_id\":\"T-1\",\"rows\":24,\"cols\":80}\n").await.unwrap();
+        let waiting = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(client);
+        assert_eq!(
+            task.await.unwrap(),
+            ControlReply::Error {
+                code: RequestError::InvalidRequest
+            }
+        );
+        assert!(waiting.reply.is_closed());
+    }
 
     fn test_publisher() -> EventPublisher {
         let (frames, _) = broadcast::channel(EVENT_BACKLOG);
