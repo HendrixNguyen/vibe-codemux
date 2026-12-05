@@ -1,17 +1,20 @@
-//! Dependency reuse for workers in existing Unix worktrees.
+//! Dependency reuse for workers in existing worktrees.
 
+#[cfg(unix)]
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use core_protocol::ProjectConfig;
-use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, Stat, fstat, open, openat, statat, symlinkat, unlinkat,
-};
-use rustix::io::Errno;
+#[cfg(any(windows, test))]
+mod mount_point;
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
+use unix::{LinkPlan, OwnedLink};
+#[cfg(windows)]
+use windows::{LinkPlan, OwnedLink};
 
 use crate::pty::PtyCommand;
 
@@ -31,10 +34,41 @@ pub struct DependencyReuse {
     owned: Vec<OwnedLink>,
 }
 
+/// Preparation failed and some owned entries could not be rolled back.
+/// Retain this error to retry cleanup without relying on path ownership alone.
+#[derive(Debug)]
+pub struct PrepareRollbackError {
+    setup: io::Error,
+    rollback: io::Error,
+    pending: DependencyReuse,
+}
+
+impl std::fmt::Display for PrepareRollbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; rollback also failed: {}", self.setup, self.rollback)
+    }
+}
+
+impl std::error::Error for PrepareRollbackError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.setup)
+    }
+}
+
+impl PrepareRollbackError {
+    /// Retry removing owned entries. Coordinate filesystem changes as for
+    /// [`DependencyReuse::cleanup`]. Replacements are never removed.
+    pub fn retry_cleanup(&mut self) -> io::Result<()> {
+        self.pending.cleanup()
+    }
+}
+
 impl DependencyReuse {
     /// Validate the roots, shared target, and all configured links before
     /// creating any links. A missing source or destination parent is an error.
     /// The target directory may be absent and is created by Cargo when needed.
+    /// If rollback fails, downcast the inner error to [`PrepareRollbackError`]
+    /// to retain ownership and retry cleanup.
     pub fn prepare(
         source_repo: &Path,
         worktree: &Path,
@@ -43,7 +77,12 @@ impl DependencyReuse {
     ) -> io::Result<Self> {
         let source = source_repo.canonicalize()?;
         let worktree: PathBuf = worktree.components().collect();
-        if !worktree.symlink_metadata()?.is_dir() {
+        let root = worktree.symlink_metadata()?;
+        #[cfg(windows)]
+        if windows::reparse(&root) {
+            return Err(invalid(&worktree, "unexpected worktree reparse point"));
+        }
+        if !root.is_dir() {
             return Err(invalid(&worktree, "expected a real worktree directory"));
         }
         let worktree = worktree.canonicalize()?;
@@ -59,19 +98,23 @@ impl DependencyReuse {
         }
 
         let metadata = git_metadata_roots(&source)?;
+        #[cfg(unix)]
         let mut destinations = HashSet::new();
         let mut plans = Vec::new();
         for configured in &config.junction_paths {
             let relative = dependency_path(configured)?;
-            let destination = worktree.join(&relative);
-            if destination.starts_with(&source) && source.starts_with(&worktree) {
-                return Err(invalid(
-                    &destination,
-                    "destination is inside the source repo",
-                ));
-            }
-            if !destinations.insert(relative.clone()) {
-                return Err(invalid(configured, "duplicate dependency path"));
+            #[cfg(unix)]
+            {
+                let destination = worktree.join(&relative);
+                if destination.starts_with(&source) && source.starts_with(&worktree) {
+                    return Err(invalid(
+                        &destination,
+                        "destination is inside the source repo",
+                    ));
+                }
+                if !destinations.insert(relative.clone()) {
+                    return Err(invalid(configured, "duplicate dependency path"));
+                }
             }
             let candidate = source.join(&relative);
             let target = candidate
@@ -88,13 +131,21 @@ impl DependencyReuse {
             if has_git_component(&target) || metadata.iter().any(|root| target.starts_with(root)) {
                 return Err(invalid(&candidate, "dependency target is Git metadata"));
             }
+            #[cfg(windows)]
+            let plan = {
+                let plan = LinkPlan::new(&worktree, &relative, target.clone())?;
+                plan.validate_destination(&source, &plans)?;
+                plan
+            };
             if target.starts_with(&worktree) || worktree.starts_with(&target) {
                 return Err(invalid(
                     &candidate,
                     "dependency target overlaps the worktree",
                 ));
             }
-            plans.push(LinkPlan::new(&worktree, &relative, target)?);
+            #[cfg(unix)]
+            let plan = LinkPlan::new(&worktree, &relative, target)?;
+            plans.push(plan);
         }
 
         let mut reuse = Self {
@@ -108,9 +159,11 @@ impl DependencyReuse {
 
     /// Set the working directory and Cargo target for this direct worker.
     pub fn configure_command(&self, command: &mut PtyCommand) {
-        command
-            .current_dir(&self.worktree)
-            .env("CARGO_TARGET_DIR", &self.cargo_target);
+        #[cfg(unix)]
+        command.current_dir(&self.worktree);
+        #[cfg(windows)]
+        command.cwd(&self.worktree);
+        command.env("CARGO_TARGET_DIR", &self.cargo_target);
     }
 
     /// Remove owned links still at their original locations. Missing or
@@ -129,142 +182,172 @@ impl DependencyReuse {
 
     fn install(&mut self, plans: impl IntoIterator<Item = LinkPlan>) -> io::Result<()> {
         for plan in plans {
-            match plan.create() {
+            let result = plan.create();
+            #[cfg(unix)]
+            let result = result.map_err(|error| (error, None));
+            match result {
                 Ok(link) => self.owned.push(link),
+                Err((error, incomplete)) => return Err(self.failed_install(error, incomplete)),
+            }
+        }
+        Ok(())
+    }
+
+    fn failed_install(&mut self, setup: io::Error, incomplete: Option<OwnedLink>) -> io::Error {
+        self.owned.extend(incomplete);
+        match self.cleanup() {
+            Ok(()) => setup,
+            Err(rollback) => io::Error::new(
+                setup.kind(),
+                PrepareRollbackError {
+                    setup,
+                    rollback,
+                    pending: Self {
+                        worktree: self.worktree.clone(),
+                        cargo_target: self.cargo_target.clone(),
+                        owned: std::mem::take(&mut self.owned),
+                    },
+                },
+            ),
+        }
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use rustix::fs::{
+        AtFlags, FileType, Mode, OFlags, Stat, fstat, open, openat, statat, symlinkat, unlinkat,
+    };
+    use rustix::io::Errno;
+    use std::os::fd::OwnedFd;
+
+    #[derive(Debug)]
+    pub(super) struct LinkPlan {
+        relative: PathBuf,
+        destination: PathBuf,
+        target: PathBuf,
+        parent: OwnedFd,
+        parent_stat: Stat,
+    }
+
+    impl LinkPlan {
+        pub(super) fn new(worktree: &Path, relative: &Path, target: PathBuf) -> io::Result<Self> {
+            let destination = worktree.join(relative);
+            let parent =
+                open_parent(worktree, relative).map_err(|err| at_path(&destination, err.into()))?;
+            let parent_stat = fstat(&parent)?;
+            let name = relative.file_name().unwrap();
+            match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => Ok(Self {
+                    relative: relative.to_owned(),
+                    destination,
+                    target,
+                    parent,
+                    parent_stat,
+                }),
+                Ok(_) => Err(at_path(&destination, io::ErrorKind::AlreadyExists.into())),
+                Err(err) => Err(at_path(&destination, err.into())),
+            }
+        }
+
+        pub(super) fn create(self) -> io::Result<OwnedLink> {
+            let name = self.relative.file_name().unwrap();
+            symlinkat(&self.target, &self.parent, name)
+                .map_err(|err| at_path(&self.destination, err.into()))?;
+            let stat = match statat(&self.parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
                 Err(error) => {
-                    return match self.cleanup() {
-                        Ok(()) => Err(error),
-                        Err(rollback) => Err(io::Error::new(
-                            error.kind(),
-                            format!("{error}; rollback also failed: {rollback}"),
-                        )),
-                    };
+                    // Creation succeeded. Under the caller's filesystem coordination
+                    // contract this entry is still ours, even if stat failed.
+                    if let Err(rollback) = unlinkat(&self.parent, name, AtFlags::empty())
+                        && rollback != Errno::NOENT
+                    {
+                        return Err(io::Error::new(
+                            io::Error::from(error).kind(),
+                            format!(
+                                "{}: {error}; rollback also failed: {rollback}",
+                                self.destination.display()
+                            ),
+                        ));
+                    }
+                    return Err(at_path(&self.destination, error.into()));
                 }
+            };
+            Ok(OwnedLink {
+                relative: self.relative,
+                parent_stat: self.parent_stat,
+                stat,
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct OwnedLink {
+        relative: PathBuf,
+        parent_stat: Stat,
+        stat: Stat,
+    }
+
+    impl OwnedLink {
+        pub(super) fn remove(&self, worktree: &Path) -> io::Result<()> {
+            self.remove_at(worktree)
+                .map_err(|err| at_path(&worktree.join(&self.relative), err))
+        }
+
+        fn remove_at(&self, worktree: &Path) -> io::Result<()> {
+            let parent = match open_parent(worktree, &self.relative) {
+                Ok(parent) => parent,
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(()),
+                Err(err) => return Err(err.into()),
+            };
+            if !same_inode(&self.parent_stat, &fstat(&parent)?) {
+                return Ok(());
             }
-        }
-        Ok(())
-    }
-}
 
-#[derive(Debug)]
-struct LinkPlan {
-    relative: PathBuf,
-    destination: PathBuf,
-    target: PathBuf,
-    parent: OwnedFd,
-    parent_stat: Stat,
-}
-
-impl LinkPlan {
-    fn new(worktree: &Path, relative: &Path, target: PathBuf) -> io::Result<Self> {
-        let destination = worktree.join(relative);
-        let parent =
-            open_parent(worktree, relative).map_err(|err| at_path(&destination, err.into()))?;
-        let parent_stat = fstat(&parent)?;
-        let name = relative.file_name().unwrap();
-        match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(Errno::NOENT) => Ok(Self {
-                relative: relative.to_owned(),
-                destination,
-                target,
-                parent,
-                parent_stat,
-            }),
-            Ok(_) => Err(at_path(&destination, io::ErrorKind::AlreadyExists.into())),
-            Err(err) => Err(at_path(&destination, err.into())),
-        }
-    }
-
-    fn create(self) -> io::Result<OwnedLink> {
-        let name = self.relative.file_name().unwrap();
-        symlinkat(&self.target, &self.parent, name)
-            .map_err(|err| at_path(&self.destination, err.into()))?;
-        let stat = match statat(&self.parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(error) => {
-                // Creation succeeded. Under the caller's filesystem coordination
-                // contract this entry is still ours, even if stat failed.
-                if let Err(rollback) = unlinkat(&self.parent, name, AtFlags::empty())
-                    && rollback != Errno::NOENT
-                {
-                    return Err(io::Error::new(
-                        io::Error::from(error).kind(),
-                        format!(
-                            "{}: {error}; rollback also failed: {rollback}",
-                            self.destination.display()
-                        ),
-                    ));
-                }
-                return Err(at_path(&self.destination, error.into()));
+            let name = self.relative.file_name().unwrap();
+            let stat = match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => return Ok(()),
+                Err(err) => return Err(err.into()),
+            };
+            // Check change time as well because a removed link's inode may be reused.
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
+                && same_inode(&self.stat, &stat)
+                && self.stat.st_ctime == stat.st_ctime
+                && self.stat.st_ctime_nsec == stat.st_ctime_nsec
+            {
+                unlinkat(&parent, name, AtFlags::empty())?;
             }
-        };
-        Ok(OwnedLink {
-            relative: self.relative,
-            parent_stat: self.parent_stat,
-            stat,
-        })
-    }
-}
-
-#[derive(Debug)]
-struct OwnedLink {
-    relative: PathBuf,
-    parent_stat: Stat,
-    stat: Stat,
-}
-
-impl OwnedLink {
-    fn remove(&self, worktree: &Path) -> io::Result<()> {
-        self.remove_at(worktree)
-            .map_err(|err| at_path(&worktree.join(&self.relative), err))
-    }
-
-    fn remove_at(&self, worktree: &Path) -> io::Result<()> {
-        let parent = match open_parent(worktree, &self.relative) {
-            Ok(parent) => parent,
-            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(()),
-            Err(err) => return Err(err.into()),
-        };
-        if !same_inode(&self.parent_stat, &fstat(&parent)?) {
-            return Ok(());
+            Ok(())
         }
+    }
 
-        let name = self.relative.file_name().unwrap();
-        let stat = match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(Errno::NOENT) => return Ok(()),
-            Err(err) => return Err(err.into()),
-        };
-        // Check change time as well because a removed link's inode may be reused.
-        if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
-            && same_inode(&self.stat, &stat)
-            && self.stat.st_ctime == stat.st_ctime
-            && self.stat.st_ctime_nsec == stat.st_ctime_nsec
-        {
-            unlinkat(&parent, name, AtFlags::empty())?;
+    fn same_inode(left: &Stat, right: &Stat) -> bool {
+        left.st_dev == right.st_dev && left.st_ino == right.st_ino
+    }
+
+    fn open_parent(worktree: &Path, relative: &Path) -> Result<OwnedFd, Errno> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir = open(worktree, flags, Mode::empty())?;
+        for component in relative.parent().unwrap().components() {
+            dir = openat(&dir, component.as_os_str(), flags, Mode::empty())?;
         }
-        Ok(())
+        Ok(dir)
     }
-}
-
-fn same_inode(left: &Stat, right: &Stat) -> bool {
-    left.st_dev == right.st_dev && left.st_ino == right.st_ino
-}
-
-fn open_parent(worktree: &Path, relative: &Path) -> Result<OwnedFd, Errno> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut dir = open(worktree, flags, Mode::empty())?;
-    for component in relative.parent().unwrap().components() {
-        dir = openat(&dir, component.as_os_str(), flags, Mode::empty())?;
-    }
-    Ok(dir)
 }
 
 fn dependency_path(path: &Path) -> io::Result<PathBuf> {
     let mut relative = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::Normal(part) if !is_git_component(part) => relative.push(part),
+            Component::Normal(part) if !is_git_component(part) => {
+                #[cfg(windows)]
+                if !windows::safe_component(part) {
+                    return Err(invalid(path, "ambiguous Windows dependency path"));
+                }
+                relative.push(part)
+            }
             Component::CurDir => (),
             _ => return Err(invalid(path, "expected a safe relative dependency path")),
         }
@@ -279,7 +362,7 @@ fn dependency_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn is_git_component(part: &std::ffi::OsStr) -> bool {
-    part.as_bytes().eq_ignore_ascii_case(b".git")
+    part.as_encoded_bytes().eq_ignore_ascii_case(b".git")
 }
 
 fn has_git_component(path: &Path) -> bool {
