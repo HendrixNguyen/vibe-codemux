@@ -157,9 +157,13 @@ impl ViewportInput {
     }
 
     pub fn last_nonblank_row(&self) -> io::Result<Option<String>> {
+        Ok(self.last_nonblank_row_with_index()?.map(|(_, text)| text))
+    }
+
+    pub fn last_nonblank_row_with_index(&self) -> io::Result<Option<(usize, String)>> {
         let state = lock(&self.0.state)?;
         ensure_active(&state)?;
-        Ok(state.terminal.last_nonblank_row())
+        Ok(state.terminal.last_nonblank_row_with_index())
     }
 
     fn mark_changed(&self, state: &mut TicketState) {
