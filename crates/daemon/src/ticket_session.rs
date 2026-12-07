@@ -8,14 +8,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use core_protocol::{ClientRequest, ControlReply, RequestError, ServerEvent, TriageAction};
+use core_protocol::{
+    ClientRequest, ControlReply, RequestError, ServerEvent, TaskTicket, TicketDiff, TriageAction,
+};
+use daemon::diff_watcher::{DiffStats, Registration, Watcher};
 use daemon::load_harnesses;
 use daemon::local_ipc::viewport::{ViewportInput, ViewportRegistry};
 use daemon::local_ipc::{EventPublisher, RoutedRequest};
 use daemon::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
 use lanes::Lanes;
 use state_engine::TerminalViewport;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
 const INPUT_LIMIT: usize = 4096;
@@ -38,6 +41,9 @@ pub struct TicketSession {
     exits: mpsc::UnboundedReceiver<PtyExitEvent>,
     exit: Option<PtyExitEvent>,
     lanes: Option<Lanes>,
+    watched_ticket: Option<TaskTicket>,
+    watcher: Option<Watcher>,
+    updates: Option<watch::Receiver<Option<DiffStats>>>,
 }
 
 impl TicketSession {
@@ -76,11 +82,57 @@ impl TicketSession {
                 exits,
                 exit: None,
                 lanes,
+                watched_ticket: None,
+                watcher: None,
+                updates: None,
             }),
             Err(error) => {
                 registry.retire(&options.ticket, &viewport)?;
                 Err(error)
             }
+        }
+    }
+
+    pub async fn watch(&mut self, record: Registration, harness: &str) -> io::Result<()> {
+        let branch = record.branch.clone();
+        let (watcher, updates) = tokio::task::spawn_blocking(move || {
+            let mut watcher = Watcher::new();
+            let updates = watcher.register(record)?;
+            Ok::<_, io::Error>((watcher, updates))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        if self.lanes.is_none() {
+            self.watched_ticket = Some(lanes::new_ticket(&self.ticket, harness, branch));
+        }
+        self.watcher = Some(watcher);
+        self.updates = Some(updates);
+        Ok(())
+    }
+
+    async fn stop_watcher(&mut self) -> io::Result<()> {
+        self.updates = None;
+        if let Some(watcher) = self.watcher.take() {
+            tokio::task::spawn_blocking(move || drop(watcher))
+                .await
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    fn publish_diff(&mut self, stats: DiffStats, events: &EventPublisher) -> io::Result<()> {
+        let diff = TicketDiff {
+            added: stats.added,
+            removed: stats.removed,
+            files_changed: stats.files_changed,
+        };
+        if let Some(lanes) = &mut self.lanes {
+            lanes.update_diff(diff, events)
+        } else if let Some(ticket) = &mut self.watched_ticket {
+            ticket.diff = diff;
+            events.publish_current_ticket(ticket.clone())
+        } else {
+            Ok(())
         }
     }
 
@@ -91,11 +143,18 @@ impl TicketSession {
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
         tokio::pin!(shutdown);
-        let result = match self
-            .lanes
-            .as_ref()
-            .map_or(Ok(()), |lanes| lanes.publish(&events))
-        {
+        let initial = self
+            .updates
+            .as_mut()
+            .and_then(|updates| *updates.borrow_and_update());
+        let published = if let Some(stats) = initial {
+            self.publish_diff(stats, &events)
+        } else {
+            self.lanes
+                .as_ref()
+                .map_or(Ok(()), |lanes| lanes.publish(&events))
+        };
+        let result = match published {
             Ok(()) => tokio::select! {
                 biased;
                 () = &mut shutdown => Ok(false),
@@ -104,8 +163,30 @@ impl TicketSession {
             Err(error) => Err(error),
         };
         commands.close();
+        let final_registration = if matches!(&result, Ok(true)) {
+            // A successful pump has already received the worker exit. The
+            // last edit can precede it by less than the watcher's debounce.
+            self.watcher
+                .as_ref()
+                .and_then(|watcher| watcher.registration(&self.ticket).cloned())
+        } else {
+            None
+        };
+        let watcher_stopped = self.stop_watcher().await;
+        let final_update = if let Some(registration) = final_registration {
+            match tokio::task::spawn_blocking(move || registration.scan()).await {
+                Ok(Ok(stats)) => self.publish_diff(stats, &events),
+                // Like the watcher, preserve the last valid diff on a scan error.
+                Ok(Err(_)) => Ok(()),
+                Err(error) => Err(io::Error::other(error)),
+            }
+        } else {
+            Ok(())
+        };
         let lanes = self.lanes.take();
         let reaped = self.finish().await;
+        watcher_stopped?;
+        final_update?;
         match result {
             Ok(true) => {
                 let event = reaped?;
@@ -132,8 +213,11 @@ impl TicketSession {
     }
 
     /// Also used if daemon initialization fails after starting this session.
-    pub async fn cancel(self) -> io::Result<()> {
-        check_shutdown(self.finish().await?)
+    pub async fn cancel(mut self) -> io::Result<()> {
+        let stopped = self.stop_watcher().await;
+        let reaped = self.finish().await;
+        stopped?;
+        check_shutdown(reaped?)
     }
 
     async fn finish(self) -> io::Result<PtyExitEvent> {
@@ -186,6 +270,16 @@ impl TicketSession {
                     pending_scan = false;
                     if let Some(lanes) = &mut self.lanes {
                         lanes.observe_prompt(self.viewport.last_nonblank_row()?, events)?;
+                    }
+                }
+                changed = async { self.updates.as_mut().unwrap().changed().await }, if self.updates.is_some() && self.exit.is_none() && !eof => {
+                    if changed.is_err() {
+                        self.updates = None;
+                    } else {
+                        let stats = *self.updates.as_mut().unwrap().borrow_and_update();
+                        if let Some(stats) = stats {
+                            self.publish_diff(stats, events)?;
+                        }
                     }
                 }
                 command = commands.recv(), if !commands.is_closed() => {
