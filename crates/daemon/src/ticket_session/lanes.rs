@@ -51,6 +51,15 @@ impl Lanes {
         events.publish_current_ticket(self.ticket.clone())
     }
 
+    pub(super) fn update_diff(
+        &mut self,
+        diff: TicketDiff,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        self.ticket.diff = diff;
+        self.publish(events)
+    }
+
     pub(super) fn observe_prompt(
         &mut self,
         line: Option<String>,
