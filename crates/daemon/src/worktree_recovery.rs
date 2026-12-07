@@ -8,6 +8,7 @@ use core_protocol::ProjectConfig;
 use git2::Repository;
 
 use crate::worktree::{repo_hash, valid_ticket_id};
+use crate::worktree_receipt::{self, Evidence};
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct RecoveredWorktree {
@@ -24,9 +25,19 @@ pub struct RecoveryReport {
     pub skipped: Vec<SkippedWorktree>,
 }
 
+/// Classification is diagnostic only; even a matching receipt is not deletion authority.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum SkipKind {
+    Legacy,
+    Foreign,
+    Ambiguous,
+    Inaccessible,
+}
+
 #[derive(Debug)]
 pub struct SkippedWorktree {
     pub name: String,
+    pub kind: SkipKind,
     pub reason: String,
 }
 
@@ -70,6 +81,35 @@ pub fn discover(primary: &Path, root: &Path) -> io::Result<RecoveryReport> {
             Ok(Some(name)) if valid_ticket_id(name) => name,
             _ => continue,
         };
+        let admin = gitdir.join("worktrees").join(name);
+        let evidence = ordinary_directory(&gitdir.join("worktrees"))
+            .and_then(|()| ordinary_directory(&admin))
+            .map(|()| worktree_receipt::inspect(&primary, &gitdir, &admin, &parent.join(name)));
+        let (evidence, diagnostic) = match evidence {
+            Ok(value) => value,
+            Err(error) => {
+                report.skipped.push(SkippedWorktree {
+                    name: name.to_owned(),
+                    kind: if error.kind() == io::ErrorKind::InvalidInput { SkipKind::Ambiguous } else { SkipKind::Inaccessible },
+                    reason: format!("cannot inspect worktree metadata: {error}; preserved (automatic pruning unavailable)"),
+                });
+                continue;
+            }
+        };
+        if !matches!(evidence, Evidence::Owned | Evidence::Legacy) {
+            let kind = match evidence {
+                Evidence::Foreign => SkipKind::Foreign,
+                Evidence::Ambiguous => SkipKind::Ambiguous,
+                Evidence::Inaccessible => SkipKind::Inaccessible,
+                Evidence::Owned | Evidence::Legacy => unreachable!(),
+            };
+            report.skipped.push(SkippedWorktree {
+                name: name.to_owned(),
+                kind,
+                reason: format!("{diagnostic}; preserved (automatic pruning unavailable)"),
+            });
+            continue;
+        }
         match discover_one(&repo, &gitdir, &parent, name) {
             Ok((worktree, branch)) => report.worktrees.push(RecoveredWorktree {
                 ticket_id: name.to_owned(),
@@ -80,7 +120,14 @@ pub fn discover(primary: &Path, root: &Path) -> io::Result<RecoveryReport> {
             }),
             Err(error) => report.skipped.push(SkippedWorktree {
                 name: name.to_owned(),
-                reason: error.to_string(),
+                kind: if error.kind() == io::ErrorKind::PermissionDenied {
+                    SkipKind::Inaccessible
+                } else if evidence == Evidence::Legacy {
+                    SkipKind::Legacy
+                } else {
+                    SkipKind::Ambiguous
+                },
+                reason: format!("{diagnostic}; checkout validation failed: {error}; preserved (automatic pruning unavailable)"),
             }),
         }
     }

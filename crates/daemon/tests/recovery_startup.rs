@@ -85,6 +85,123 @@ fn startup_accepts_explicit_trusted_repository() {
     }
 }
 
+#[test]
+fn missing_and_foreign_metadata_are_reported_without_pruning() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    let repository = initialize_repository(&repo);
+    let root = fixture.path().join("worktrees");
+    let valid = provision(&repo, "T-21", "valid", Some(&root)).unwrap();
+    let missing = provision(&repo, "T-22", "missing", Some(&root)).unwrap();
+    fs::remove_dir_all(&missing.path).unwrap();
+    let foreign_checkout = valid.path.with_file_name("T-23");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "add", "-b", "foreign-branch"])
+        .arg(&foreign_checkout)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    fs::remove_dir_all(&foreign_checkout).unwrap();
+    let foreign = repository.path().join("worktrees/T-23");
+    fs::write(foreign.join("keep"), "foreign").unwrap();
+
+    for _ in 0..2 {
+        let report = daemon::worktree_recovery::discover(&repo, &root).unwrap();
+        assert!(
+            report
+                .worktrees
+                .iter()
+                .any(|entry| entry.worktree == valid.path)
+        );
+        for name in ["T-22", "T-23"] {
+            let entry = report
+                .skipped
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap();
+            assert!(
+                entry.reason.contains("automatic pruning unavailable"),
+                "{}",
+                entry.reason
+            );
+            assert!(repository.path().join("worktrees").join(name).is_dir());
+        }
+        assert_eq!(fs::read_to_string(foreign.join("keep")).unwrap(), "foreign");
+        assert!(
+            repository
+                .find_reference("refs/heads/fleet/t-22-missing")
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn receipts_bind_original_paths_without_breaking_legacy_discovery() {
+    use daemon::worktree_recovery::{SkipKind, discover};
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    let repository = initialize_repository(&repo);
+    let root = fixture.path().join("worktrees");
+    let good = provision(&repo, "T-31", "good", Some(&root)).unwrap();
+    let legacy = provision(&repo, "T-32", "legacy", Some(&root)).unwrap();
+    let copied = provision(&repo, "T-33", "copied", Some(&root)).unwrap();
+    let bad = provision(&repo, "T-34", "bad", Some(&root)).unwrap();
+    let version = provision(&repo, "T-35", "version", Some(&root)).unwrap();
+    let moved = provision(&repo, "T-36", "moved", Some(&root)).unwrap();
+    let receipt = |id: &str| {
+        repository
+            .path()
+            .join("worktrees")
+            .join(id)
+            .join("fleet-ownership.json")
+    };
+    fs::remove_file(receipt("T-32")).unwrap();
+    fs::copy(receipt("T-31"), receipt("T-33")).unwrap();
+    fs::write(receipt("T-34"), b"not json").unwrap();
+    let mut future: serde_json::Value =
+        serde_json::from_slice(&fs::read(receipt("T-35")).unwrap()).unwrap();
+    future["version"] = 2.into();
+    fs::write(receipt("T-35"), serde_json::to_vec(&future).unwrap()).unwrap();
+    let destination = fixture.path().join("moved");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "move"])
+        .arg(&moved.path)
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    for _ in 0..2 {
+        let report = discover(&repo, &root).unwrap();
+        assert_eq!(report.worktrees.len(), 2);
+        assert_eq!(report.worktrees[0].worktree, good.path);
+        assert_eq!(report.worktrees[1].worktree, legacy.path);
+        for (id, kind) in [
+            ("T-33", SkipKind::Foreign),
+            ("T-34", SkipKind::Ambiguous),
+            ("T-35", SkipKind::Ambiguous),
+            ("T-36", SkipKind::Ambiguous),
+        ] {
+            assert_eq!(
+                report.skipped.iter().find(|s| s.name == id).unwrap().kind,
+                kind
+            );
+        }
+        for path in [
+            &legacy.path,
+            &copied.path,
+            &bad.path,
+            &version.path,
+            &destination,
+        ] {
+            assert!(path.is_dir());
+        }
+    }
+}
+
 fn initialize_repository(repo: &std::path::Path) -> git2::Repository {
     std::fs::create_dir(repo).unwrap();
     let repository = git2::Repository::init(repo).unwrap();

@@ -579,8 +579,8 @@ fn recover_known_worktrees(
                     trace(
                         log,
                         format_args!(
-                            "event=worktree_recovery_skipped repo={repo:?} name={:?} reason={:?}",
-                            skipped.name, skipped.reason
+                            "event=worktree_recovery_skipped repo={repo:?} name={:?} kind={:?} reason={:?}",
+                            skipped.name, skipped.kind, skipped.reason
                         ),
                     )?;
                 }
