@@ -163,10 +163,30 @@ impl TicketSession {
             Err(error) => Err(error),
         };
         commands.close();
+        let final_registration = if matches!(&result, Ok(true)) {
+            // A successful pump has already received the worker exit. The
+            // last edit can precede it by less than the watcher's debounce.
+            self.watcher
+                .as_ref()
+                .and_then(|watcher| watcher.registration(&self.ticket).cloned())
+        } else {
+            None
+        };
         let watcher_stopped = self.stop_watcher().await;
+        let final_update = if let Some(registration) = final_registration {
+            match tokio::task::spawn_blocking(move || registration.scan()).await {
+                Ok(Ok(stats)) => self.publish_diff(stats, &events),
+                // Like the watcher, preserve the last valid diff on a scan error.
+                Ok(Err(_)) => Ok(()),
+                Err(error) => Err(io::Error::other(error)),
+            }
+        } else {
+            Ok(())
+        };
         let lanes = self.lanes.take();
         let reaped = self.finish().await;
         watcher_stopped?;
+        final_update?;
         match result {
             Ok(true) => {
                 let event = reaped?;

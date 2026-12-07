@@ -158,7 +158,21 @@ exit 0
 #[test]
 #[ignore = "subprocess fixture launched by the diff integration test"]
 fn idle_diff_worker_fixture() {
-    std::thread::sleep(Duration::from_secs(30));
+    let workspace = std::env::current_dir().unwrap();
+    let exit_request = workspace
+        .parent()
+        .unwrap()
+        .join("diff-worker-exit-requested");
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    while !exit_request.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "diff worker exit was not requested"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Exit immediately: polling/debounce alone cannot publish this change.
+    std::fs::write(workspace.join("final-edit"), "last change\n").unwrap();
 }
 
 #[tokio::test]
@@ -250,6 +264,43 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
         .unwrap();
     let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(snapshot["ticket"]["diff"], update["ticket"]["diff"]);
+
+    std::fs::write(
+        worktree
+            .path
+            .parent()
+            .unwrap()
+            .join("diff-worker-exit-requested"),
+        "",
+    )
+    .unwrap();
+    let final_diff = serde_json::json!({"added": 4, "removed": 0, "files_changed": 3});
+    let mut final_update = false;
+    timeout(DEADLINE, async {
+        loop {
+            line.clear();
+            assert_ne!(events.read_line(&mut line).await.unwrap(), 0);
+            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if event["event"] == "pty_exited" {
+                assert!(
+                    final_update,
+                    "worker exited before its final diff was published"
+                );
+                break;
+            }
+            final_update |= event["ticket"]["diff"] == final_diff;
+        }
+    })
+    .await
+    .unwrap();
+    let mut after_exit = connect(&endpoint.name).await;
+    line.clear();
+    timeout(DEADLINE, after_exit.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(snapshot["ticket"]["diff"], final_diff);
 }
 
 #[tokio::test]
