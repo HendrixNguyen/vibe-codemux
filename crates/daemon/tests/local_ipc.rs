@@ -110,9 +110,22 @@ async fn create_ticket_on_normal_daemon_returns_success() {
     )
     .await;
     assert_eq!(reply["response"], "ok", "{reply}");
+    let id = reply["ticket_id"].as_str().unwrap();
+    let mut subscriber = connect(&endpoint.name).await;
+    let mut line = String::new();
+    timeout(DEADLINE, subscriber.read_line(&mut line))
+        .await
+        .expect("unverified admitted ticket must publish Working")
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(event["protocol_version"], 1);
+    assert_eq!(event["event"], "ticket_updated");
+    assert_eq!(event["ticket"]["id"], id);
+    assert_eq!(event["ticket"]["title"], "fixture");
+    assert_eq!(event["ticket"]["harness_id"], "fixture");
+    assert_eq!(event["ticket"]["lane"]["type"], "Working");
     #[cfg(unix)]
     {
-        let id = reply["ticket_id"].as_str().unwrap();
         let parent = std::fs::read_dir(state.join("worktrees"))
             .unwrap()
             .next()
@@ -138,6 +151,81 @@ async fn create_ticket_on_normal_daemon_returns_success() {
                 .contains("touch SHOULD_NOT_EXIST")
         );
     }
+}
+
+#[tokio::test]
+async fn failed_create_ticket_preserves_existing_worktree() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("state");
+    let workspace = root.join("project");
+    let managed = root.join("worktrees");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    let missing_worker = root.join("does-not-exist.exe");
+    let binary = serde_json::to_string(missing_worker.to_str().unwrap()).unwrap();
+    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
+        "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = []\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+    )).unwrap();
+    let repo = git2::Repository::init(&workspace).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    let base = repo
+        .commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+        .unwrap();
+    let existing = daemon::worktree::provision(&workspace, "T-11", "keep", Some(&managed)).unwrap();
+    std::fs::write(existing.path.join("keep"), "untouched").unwrap();
+    let started = daemon_command(&endpoint, &state)
+        .args(["--run-for", "60", "--trusted-repo"])
+        .arg(&workspace)
+        .arg("--worktree-root")
+        .arg(&managed)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let reply = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+            "harness_id": "fixture", "base_branch": "main", "prompt": "failed start"
+        }),
+    )
+    .await;
+    assert_eq!(reply["response"], "error", "{reply}");
+    assert_eq!(
+        std::fs::read_to_string(existing.path.join("keep")).unwrap(),
+        "untouched"
+    );
+    assert_eq!(
+        std::fs::read_dir(existing.path.parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+    let names = repo.worktrees().unwrap();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names.get(0).unwrap().unwrap(), "T-11");
+    assert_eq!(
+        repo.find_reference("refs/heads/main").unwrap().target(),
+        Some(base)
+    );
+    assert_eq!(
+        repo.branches(Some(git2::BranchType::Local))
+            .unwrap()
+            .count(),
+        2
+    );
 }
 
 #[cfg(unix)]

@@ -620,6 +620,11 @@ fn reports_cleanup_failure_without_losing_the_original_error() {
     .unwrap_err();
     assert!(error.to_string().contains("fixture failure"));
     assert_eq!(error.cleanup_failures().len(), 1);
+    let reply = crate::session_dispatch::admission_failure(&error);
+    assert_eq!(
+        serde_json::to_value(reply).unwrap(),
+        serde_json::json!({"response": "error", "code": "admission_cleanup_failed"})
+    );
     assert_eq!(
         fixture
             .repo

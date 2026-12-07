@@ -12,7 +12,9 @@ use crate::load_harnesses;
 use crate::local_ipc::viewport::{ViewportInput, ViewportRegistry};
 use crate::local_ipc::{EventPublisher, RoutedRequest};
 use crate::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
-use core_protocol::{ClientRequest, ControlReply, RequestError, ServerEvent, TriageAction};
+use core_protocol::{
+    ClientRequest, ControlReply, RequestError, ServerEvent, TaskTicket, TriageAction,
+};
 use lanes::Lanes;
 use state_engine::TerminalViewport;
 use tokio::sync::mpsc;
@@ -38,6 +40,7 @@ pub struct TicketSession {
     exits: mpsc::UnboundedReceiver<PtyExitEvent>,
     exit: Option<PtyExitEvent>,
     lanes: Option<Lanes>,
+    admitted_ticket: Option<TaskTicket>,
 }
 
 impl TicketSession {
@@ -46,19 +49,36 @@ impl TicketSession {
         project: &crate::admission::TrustedProject,
         base: &str,
         harness: &str,
-        slug: &str,
+        title: &str,
         prompt: &str,
         root: Option<&Path>,
         registry: ViewportRegistry,
     ) -> Result<crate::admission::Admission<Self>, Box<dyn std::error::Error + Send + Sync>> {
-        project.provision_and_start(base, harness, slug, root, |ticket, harness, worktree| {
-            let options = SessionOptions {
-                workspace: worktree.path.clone(),
-                ticket: ticket.to_owned(),
-                harness: harness.to_owned(),
-            };
-            Ok(Self::start_with_prompt(&options, registry, Some(prompt))?)
-        })
+        project.provision_and_start(
+            base,
+            harness,
+            "ticket",
+            root,
+            |ticket, harness, worktree| {
+                let options = SessionOptions {
+                    workspace: worktree.path.clone(),
+                    ticket: ticket.to_owned(),
+                    harness: harness.to_owned(),
+                };
+                let mut session = Self::start_with_prompt(&options, registry, Some(prompt))?;
+                if let Some(lanes) = &mut session.lanes {
+                    lanes.set_title(title);
+                } else {
+                    session.admitted_ticket = Some(lanes::initial_ticket(
+                        ticket,
+                        harness,
+                        worktree.branch.clone(),
+                        title,
+                    ));
+                }
+                Ok(session)
+            },
+        )
     }
 
     pub fn ticket_id(&self) -> &str {
@@ -111,6 +131,7 @@ impl TicketSession {
                 exits,
                 exit: None,
                 lanes,
+                admitted_ticket: None,
             }),
             Err(error) => {
                 registry.retire(&options.ticket, &viewport)?;
@@ -126,11 +147,14 @@ impl TicketSession {
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
         tokio::pin!(shutdown);
-        let result = match self
-            .lanes
-            .as_ref()
-            .map_or(Ok(()), |lanes| lanes.publish(&events))
-        {
+        let initial = if let Some(lanes) = &self.lanes {
+            lanes.publish(&events)
+        } else if let Some(ticket) = self.admitted_ticket.take() {
+            events.publish_current_ticket(ticket)
+        } else {
+            Ok(())
+        };
+        let result = match initial {
             Ok(()) => tokio::select! {
                 biased;
                 () = &mut shutdown => Ok(false),

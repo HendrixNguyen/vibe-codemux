@@ -39,24 +39,12 @@ impl Lanes {
             workspace: workspace.to_owned(),
             base: config.base_branch,
             verifier,
-            ticket: TaskTicket {
-                id: ticket.to_owned(),
-                parent_id: None,
-                title: ticket.to_owned(),
-                harness_id: harness.to_owned(),
-                branch_name,
-                lane: working(),
-                diff: TicketDiff {
-                    added: 0,
-                    removed: 0,
-                    files_changed: 0,
-                },
-                telemetry: TicketTelemetry {
-                    cost_usd: 0.0,
-                    cache_hit_ratio: 0.0,
-                },
-            },
+            ticket: initial_ticket(ticket, harness, branch_name, ticket),
         }))
+    }
+
+    pub(super) fn set_title(&mut self, title: &str) {
+        self.ticket.title = title.to_owned();
     }
 
     pub(super) fn publish(&self, events: &EventPublisher) -> io::Result<()> {
@@ -206,6 +194,31 @@ impl Lanes {
             error: message.chars().take(512).collect(),
         };
         self.publish(events)
+    }
+}
+
+pub(super) fn initial_ticket(
+    ticket: &str,
+    harness: &str,
+    branch_name: String,
+    title: &str,
+) -> TaskTicket {
+    TaskTicket {
+        id: ticket.to_owned(),
+        parent_id: None,
+        title: title.to_owned(),
+        harness_id: harness.to_owned(),
+        branch_name,
+        lane: working(),
+        diff: TicketDiff {
+            added: 0,
+            removed: 0,
+            files_changed: 0,
+        },
+        telemetry: TicketTelemetry {
+            cost_usd: 0.0,
+            cache_hit_ratio: 0.0,
+        },
     }
 }
 

@@ -62,7 +62,7 @@ pub async fn run(
                                 add(admission.session, &events, &stop, &mut workers, &mut routes);
                                 let _ = reply.send(ControlReply::Ok { ticket_id: Some(id) });
                             }
-                            Err(_) => { let _ = reply.send(ControlReply::Error { code: RequestError::InvalidRequest }); }
+                            Err(error) => { let _ = reply.send(admission_failure(error.as_ref())); }
                         }
                     }
                     Some(Err(error)) => break Err(io::Error::other(error)),
@@ -74,7 +74,13 @@ pub async fn run(
                 if request.reply.is_closed() { continue; }
                 match &request.request {
                     ClientRequest::CreateTicket { title, harness_id, base_branch, parent_id, prompt } => {
-                        let error = if title.trim().is_empty() || parent_id.is_some() || prompt.len() > 8192 || prompt.contains('\0') {
+                        let error = if title.trim().is_empty()
+                            || title.len() > 256
+                            || title.chars().any(char::is_control)
+                            || parent_id.is_some()
+                            || prompt.len() > 8192
+                            || prompt.contains('\0')
+                        {
                             Some(RequestError::InvalidRequest)
                         } else if let Some(limit) = limit {
                             if !has_capacity(limit, routes.len(), admissions.len()) || !admissions.is_empty() {
@@ -89,6 +95,7 @@ pub async fn run(
                             let project = project.as_ref().unwrap().clone();
                             let base = base_branch.clone();
                             let harness = harness_id.clone();
+                            let title = title.clone();
                             let prompt = prompt.clone();
                             let root = root.clone();
                             let registry = registry.clone();
@@ -96,7 +103,7 @@ pub async fn run(
                                 let outcome = if request.reply.is_closed() {
                                     Err(io::Error::new(io::ErrorKind::Interrupted, "admission requester disconnected").into())
                                 } else {
-                                    TicketSession::provision_and_start(&project, &base, &harness, "ticket", &prompt, Some(&root), registry)
+                                    TicketSession::provision_and_start(&project, &base, &harness, &title, &prompt, Some(&root), registry)
                                 };
                                 (request.reply, outcome)
                             });
@@ -134,10 +141,8 @@ pub async fn run(
                     result = Err(error);
                 }
             }
-            Ok((reply, Err(_))) => {
-                let _ = reply.send(ControlReply::Error {
-                    code: RequestError::InvalidRequest,
-                });
+            Ok((reply, Err(error))) => {
+                let _ = reply.send(admission_failure(error.as_ref()));
             }
             Err(error) => {
                 if result.is_ok() {
@@ -162,17 +167,17 @@ fn has_capacity(limit: u64, active: usize, pending: usize) -> bool {
     (active as u64).saturating_add(pending as u64) < limit
 }
 
-#[cfg(test)]
-mod tests {
-    use super::has_capacity;
-
-    #[test]
-    fn configured_limit_counts_reservations_and_zero_disables_admission() {
-        assert!(!has_capacity(0, 0, 0));
-        assert!(has_capacity(3, 1, 1));
-        assert!(!has_capacity(3, 2, 1));
-        assert!(!has_capacity(3, 3, 0));
-    }
+pub(crate) fn admission_failure(error: &(dyn std::error::Error + 'static)) -> ControlReply {
+    let code = if error
+        .downcast_ref::<crate::worktree::ProvisionError>()
+        .is_some_and(|error| !error.cleanup_failures().is_empty())
+    {
+        RequestError::AdmissionCleanupFailed
+    } else {
+        RequestError::InvalidRequest
+    };
+    // Do not expose filesystem paths or command data in replies.
+    ControlReply::Error { code }
 }
 
 fn add(
@@ -195,4 +200,17 @@ fn add(
             .await;
         (id, result)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_capacity;
+
+    #[test]
+    fn configured_limit_counts_reservations_and_zero_disables_admission() {
+        assert!(!has_capacity(0, 0, 0));
+        assert!(has_capacity(3, 1, 1));
+        assert!(!has_capacity(3, 2, 1));
+        assert!(!has_capacity(3, 3, 0));
+    }
 }

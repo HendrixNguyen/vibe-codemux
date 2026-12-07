@@ -104,4 +104,6 @@ pub enum RequestError {
     NotFound,
     Busy,
     SessionIo,
+    /// Admission failed and at least one owned resource could not be rolled back.
+    AdmissionCleanupFailed,
 }
