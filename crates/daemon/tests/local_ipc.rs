@@ -155,6 +155,103 @@ try {
 exit 0
 "#;
 
+#[test]
+#[ignore = "subprocess fixture launched by the diff integration test"]
+fn idle_diff_worker_fixture() {
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn recovered_session_publishes_live_diff_without_verifier() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let repo_path = root.join("repo");
+    std::fs::create_dir_all(repo_path.join(".fleet")).unwrap();
+    let binary = serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(repo_path.join(".fleet/harnesses.toml"), format!("[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'idle_diff_worker_fixture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n")).unwrap();
+    let repo = git2::Repository::init(&repo_path).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    let tree_id = index.write_tree().unwrap();
+    let tree = repo.find_tree(tree_id).unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+        .unwrap();
+    let worktrees = root.join("worktrees");
+    let worktree =
+        daemon::worktree::provision(&repo_path, "T-17", "diff", Some(&worktrees)).unwrap();
+    let linked = git2::Repository::open(&worktree.path).unwrap();
+    std::fs::write(worktree.path.join("committed"), "branch change\n").unwrap();
+    let mut index = linked.index().unwrap();
+    index.add_path(std::path::Path::new("committed")).unwrap();
+    index.write().unwrap();
+    let tree = linked.find_tree(index.write_tree().unwrap()).unwrap();
+    let head = linked.head().unwrap().peel_to_commit().unwrap();
+    linked
+        .commit(Some("HEAD"), &sig, &sig, "worker edit", &tree, &[&head])
+        .unwrap();
+    let state = root.join("state");
+    let output = daemon_command(&endpoint, &state)
+        .args([
+            "--run-for",
+            "30",
+            "--ticket",
+            "T-17",
+            "--harness",
+            "fixture",
+            "--workspace",
+        ])
+        .arg(&worktree.path)
+        .arg("--trusted-repo")
+        .arg(&repo_path)
+        .arg("--worktree-root")
+        .arg(&worktrees)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let mut events = connect(&endpoint.name).await;
+    let mut line = String::new();
+    timeout(DEADLINE, events.read_line(&mut line))
+        .await
+        .expect("initial snapshot")
+        .unwrap();
+    let initial: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(initial["protocol_version"], 1);
+    assert_eq!(
+        initial["ticket"]["diff"],
+        serde_json::json!({"added": 1, "removed": 0, "files_changed": 1})
+    );
+    std::fs::write(worktree.path.join("new-file"), "one\ntwo\n").unwrap();
+    line.clear();
+    timeout(Duration::from_secs(2), events.read_line(&mut line))
+        .await
+        .expect("live diff event")
+        .unwrap();
+    let update: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        update["ticket"]["diff"],
+        serde_json::json!({"added": 3, "removed": 0, "files_changed": 2})
+    );
+    let mut late = connect(&endpoint.name).await;
+    line.clear();
+    timeout(DEADLINE, late.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(snapshot["ticket"]["diff"], update["ticket"]["diff"]);
+}
+
 #[tokio::test]
 async fn normal_daemon_routes_interactive_pty_session() {
     exercise_ticket_session(true).await;

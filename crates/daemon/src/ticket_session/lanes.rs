@@ -39,28 +39,21 @@ impl Lanes {
             workspace: workspace.to_owned(),
             base: config.base_branch,
             verifier,
-            ticket: TaskTicket {
-                id: ticket.to_owned(),
-                parent_id: None,
-                title: ticket.to_owned(),
-                harness_id: harness.to_owned(),
-                branch_name,
-                lane: working(),
-                diff: TicketDiff {
-                    added: 0,
-                    removed: 0,
-                    files_changed: 0,
-                },
-                telemetry: TicketTelemetry {
-                    cost_usd: 0.0,
-                    cache_hit_ratio: 0.0,
-                },
-            },
+            ticket: new_ticket(ticket, harness, branch_name),
         }))
     }
 
     pub(super) fn publish(&self, events: &EventPublisher) -> io::Result<()> {
         events.publish_current_ticket(self.ticket.clone())
+    }
+
+    pub(super) fn update_diff(
+        &mut self,
+        diff: TicketDiff,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        self.ticket.diff = diff;
+        self.publish(events)
     }
 
     pub(super) fn observe_prompt(
@@ -206,6 +199,26 @@ impl Lanes {
             error: message.chars().take(512).collect(),
         };
         self.publish(events)
+    }
+}
+
+pub(super) fn new_ticket(ticket: &str, harness: &str, branch_name: String) -> TaskTicket {
+    TaskTicket {
+        id: ticket.to_owned(),
+        parent_id: None,
+        title: ticket.to_owned(),
+        harness_id: harness.to_owned(),
+        branch_name,
+        lane: working(),
+        diff: TicketDiff {
+            added: 0,
+            removed: 0,
+            files_changed: 0,
+        },
+        telemetry: TicketTelemetry {
+            cost_usd: 0.0,
+            cache_hit_ratio: 0.0,
+        },
     }
 }
 

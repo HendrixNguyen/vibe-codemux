@@ -19,6 +19,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use daemon::diff_watcher::Registration;
 use daemon::local_ipc::viewport::{ViewportServer, viewport_endpoint};
 use daemon::local_ipc::{DEFAULT_ENDPOINT, IpcServer};
 use daemon::worktree_recovery::{RecoveredWorktree, discover};
@@ -347,9 +348,8 @@ fn serve(options: &Options) -> io::Result<()> {
             io::Error::other(format!("cannot open {}: {error}", log_path.display()))
         })?;
 
-    // Retain the verified records for the daemon lifetime. This does not
-    // create ticket state or start a worker, even for a dirty checkout.
-    let _recovered = recover_known_worktrees(options, &mut log)?;
+    // Recovery alone never creates ticket state or starts a worker.
+    let recovered = recover_known_worktrees(options, &mut log)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -376,7 +376,36 @@ fn serve(options: &Options) -> io::Result<()> {
     }
     let session = match &options.session {
         Some(config) => {
-            Some(runtime.block_on(async { TicketSession::start(config, viewport.registry()) })?)
+            let workspace = config.workspace.canonicalize()?;
+            let matches: Vec<_> = recovered
+                .iter()
+                .filter(|record| record.ticket_id == config.ticket && record.worktree == workspace)
+                .collect();
+            if matches.len() > 1 {
+                return Err(io::Error::other("ambiguous recovered worktree identity"));
+            }
+            let mut session =
+                runtime.block_on(async { TicketSession::start(config, viewport.registry()) })?;
+            if let Some(record) = matches.first() {
+                let registration = Registration {
+                    ticket_id: record.ticket_id.clone(),
+                    primary_repo: record.primary_repo.clone(),
+                    worktree: record.worktree.clone(),
+                    branch: record.branch.clone(),
+                    base_branch: record.base_branch.clone(),
+                };
+                if let Err(error) = runtime.block_on(session.watch(registration, &config.harness)) {
+                    let cleanup = runtime.block_on(session.cancel());
+                    return match cleanup {
+                        Ok(()) => Err(error),
+                        Err(cleanup) => Err(io::Error::new(
+                            error.kind(),
+                            format!("{error}; session cleanup: {cleanup}"),
+                        )),
+                    };
+                }
+            }
+            Some(session)
         }
         None => None,
     };
