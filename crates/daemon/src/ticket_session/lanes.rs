@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::local_ipc::EventPublisher;
 use core_protocol::{
     ProjectConfig, PtyExitOutcome, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
 };
-use daemon::local_ipc::EventPublisher;
 use git2::{BranchType, Oid, Repository, StatusOptions};
 use tokio::process::Command;
 use tokio::time::timeout;

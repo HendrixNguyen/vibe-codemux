@@ -1,5 +1,6 @@
 //! Reusable daemon components shared with integration tests.
 
+pub mod admission;
 pub mod artifact_writer;
 #[cfg(any(unix, windows))]
 pub mod dependency_reuse;
@@ -10,6 +11,8 @@ mod lifecycle;
 pub mod local_ipc;
 #[cfg(any(unix, windows))]
 pub mod pty;
+#[cfg(any(unix, windows))]
+pub mod ticket_session;
 pub mod worktree;
 pub mod worktree_recovery;
 

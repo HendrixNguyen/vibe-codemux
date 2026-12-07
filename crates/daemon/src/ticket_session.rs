@@ -8,11 +8,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::load_harnesses;
+use crate::local_ipc::viewport::{ViewportInput, ViewportRegistry};
+use crate::local_ipc::{EventPublisher, RoutedRequest};
+use crate::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
 use core_protocol::{ClientRequest, ControlReply, RequestError, ServerEvent, TriageAction};
-use daemon::load_harnesses;
-use daemon::local_ipc::viewport::{ViewportInput, ViewportRegistry};
-use daemon::local_ipc::{EventPublisher, RoutedRequest};
-use daemon::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
 use lanes::Lanes;
 use state_engine::TerminalViewport;
 use tokio::sync::mpsc;
@@ -25,9 +25,9 @@ const REAP_DEADLINE: Duration = Duration::from_secs(4);
 const PROMPT_QUIET: Duration = Duration::from_millis(1500);
 
 pub struct SessionOptions {
-    pub(crate) workspace: PathBuf,
-    pub(crate) ticket: String,
-    pub(crate) harness: String,
+    pub workspace: PathBuf,
+    pub ticket: String,
+    pub harness: String,
 }
 
 pub struct TicketSession {
@@ -41,6 +41,26 @@ pub struct TicketSession {
 }
 
 impl TicketSession {
+    /// Construct a real session under the trusted provisioning rollback guard.
+    /// This is not yet connected to normal IPC admission.
+    pub fn provision_and_start(
+        project: &crate::admission::TrustedProject,
+        base: &str,
+        harness: &str,
+        slug: &str,
+        root: Option<&Path>,
+        registry: ViewportRegistry,
+    ) -> Result<crate::admission::Admission<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        project.provision_and_start(base, harness, slug, root, |ticket, harness, worktree| {
+            let options = SessionOptions {
+                workspace: worktree.path.clone(),
+                ticket: ticket.to_owned(),
+                harness: harness.to_owned(),
+            };
+            Ok(Self::start(&options, registry)?)
+        })
+    }
+
     pub fn start(options: &SessionOptions, registry: ViewportRegistry) -> io::Result<Self> {
         let workspace = options.workspace.canonicalize()?;
         if !workspace.is_dir() {
@@ -191,8 +211,13 @@ impl TicketSession {
                 command = commands.recv(), if !commands.is_closed() => {
                     if let Some(RoutedRequest { request, reply }) = command && !reply.is_closed() {
                         let approving = matches!(request, ClientRequest::TriageAction { action: TriageAction::ApproveTool, .. });
+                        let aborting = matches!(&request, ClientRequest::TriageAction {
+                            ticket_id, action: TriageAction::AbortTicket
+                        } if ticket_id == &self.ticket);
                         let result = if self.exit.is_some() || eof {
                             Err(RequestError::NotFound)
+                        } else if aborting {
+                            Ok(())
                         } else {
                             self.apply(request, events).await
                         };
@@ -200,7 +225,11 @@ impl TicketSession {
                             // Only output arriving after approval can arm a new prompt.
                             pending_scan = false;
                         }
+                        let stop = aborting && result.is_ok();
                         let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok));
+                        if stop {
+                            return Ok(());
+                        }
                     }
                 }
                 read = self.pty.read(&mut buffer), if !eof => {

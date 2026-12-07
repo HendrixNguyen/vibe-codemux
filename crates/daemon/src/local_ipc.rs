@@ -1,10 +1,11 @@
 //! Local AFM-3 control stream. Subscribers keep their write side open and send
 //! no data. Events are compact LF-terminated JSON. Tracked sessions send the
-//! latest ticket state to new subscribers; other events are not replayed. If a request
+//! latest state for each tracked ticket to new subscribers; other events are not replayed. If a request
 //! handler is enabled, an inbound line switches that connection to handling one
 //! command and returning a reply before closing. A previously queued event
 //! may arrive before the reply; command clients identify replies by their tag.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io::{self, Write};
@@ -56,7 +57,7 @@ pub struct IpcServer {
 #[derive(Clone)]
 pub struct EventPublisher {
     frames: broadcast::Sender<EventFrame>,
-    current: Arc<Mutex<Option<EventFrame>>>,
+    current: Arc<Mutex<BTreeMap<String, EventFrame>>>,
 }
 
 impl IpcServer {
@@ -137,23 +138,24 @@ impl EventPublisher {
         }
     }
 
-    fn subscribe(&self) -> (broadcast::Receiver<EventFrame>, Option<EventFrame>) {
+    fn subscribe(&self) -> (broadcast::Receiver<EventFrame>, VecDeque<EventFrame>) {
         let current = self
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        (self.frames.subscribe(), current.clone())
+        (self.frames.subscribe(), current.values().cloned().collect())
     }
 
-    /// Store the active ticket's latest state and broadcast it. The same lock
+    /// Store each ticket's latest state and broadcast it. The same lock
     /// during subscription prevents a gap or duplicate snapshot.
     pub fn publish_current_ticket(&self, ticket: TaskTicket) -> io::Result<()> {
+        let id = ticket.id.clone();
         let frame = encode(ServerEvent::TicketUpdated { ticket })?;
         let mut current = self
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        *current = Some(frame.clone());
+        current.insert(id, frame.clone());
         let _ = self.frames.send(frame);
         Ok(())
     }
@@ -205,7 +207,7 @@ impl Client {
     async fn serve(
         mut self,
         frames: broadcast::Receiver<EventFrame>,
-        initial: Option<EventFrame>,
+        initial: VecDeque<EventFrame>,
         requests: Option<mpsc::Sender<RoutedRequest>>,
     ) {
         serve_stream(&mut self.0, frames, initial, requests.as_ref()).await;
@@ -215,7 +217,7 @@ impl Client {
 async fn serve_stream(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     mut frames: broadcast::Receiver<EventFrame>,
-    mut initial: Option<EventFrame>,
+    mut initial: VecDeque<EventFrame>,
     requests: Option<&mpsc::Sender<RoutedRequest>>,
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
@@ -241,7 +243,7 @@ async fn serve_stream(
         () = async {
             // A lagged receiver disconnects rather than silently skipping events.
             loop {
-                let frame = match initial.take() {
+                let frame = match initial.pop_front() {
                     Some(frame) => frame,
                     None => match frames.recv().await {
                         Ok(frame) => frame,
@@ -380,7 +382,10 @@ mod tests {
     ) -> (BufReader<DuplexStream>, JoinHandle<()>) {
         let (mut server, client) = duplex(capacity);
         let frames = publisher.frames.subscribe();
-        let task = tokio::spawn(async move { serve_stream(&mut server, frames, None, None).await });
+        let task =
+            tokio::spawn(
+                async move { serve_stream(&mut server, frames, VecDeque::new(), None).await },
+            );
         (BufReader::new(client), task)
     }
 

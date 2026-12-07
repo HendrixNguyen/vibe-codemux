@@ -155,6 +155,67 @@ try {
 exit 0
 "#;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn abort_reaps_explicit_session_and_emits_exit() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let workspace = root.join("workspace");
+    let state = root.join("state");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    std::fs::write(workspace.join(".fleet/harnesses.toml"),
+        "[harnesses.fixture]\nbinary = '/bin/sleep'\ninteractive_args = ['60']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n").unwrap();
+    let output = daemon_command(&endpoint, &state)
+        .args([
+            "--run-for",
+            "60",
+            "--ticket",
+            "T-25",
+            "--harness",
+            "fixture",
+            "--workspace",
+        ])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let mut events = connect(&endpoint.name).await;
+    let wrong = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "triage_action", "ticket_id": "T-26",
+            "action": {"type": "abort_ticket"}
+        }),
+    )
+    .await;
+    assert_eq!(wrong["response"], "error");
+    let reply = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25",
+            "action": {"type": "abort_ticket"}
+        }),
+    )
+    .await;
+    assert_eq!(reply["response"], "ok");
+    let mut line = String::new();
+    timeout(DEADLINE, events.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let event: ControlMessage<ServerEvent> = serde_json::from_str(&line).unwrap();
+    assert!(
+        matches!(event.payload, ServerEvent::PtyExited { ticket_id, .. } if ticket_id == "T-25")
+    );
+}
+
 #[tokio::test]
 async fn normal_daemon_routes_interactive_pty_session() {
     exercise_ticket_session(true).await;
@@ -609,6 +670,32 @@ fn start(server: IpcServer) -> (oneshot::Sender<()>, JoinHandle<io::Result<()>>)
 async fn stop_server(stop: oneshot::Sender<()>, task: JoinHandle<io::Result<()>>) {
     stop.send(()).unwrap();
     timeout(DEADLINE, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_replays_latest_state_for_each_ticket() {
+    let endpoint = Endpoint::private();
+    let server = IpcServer::bind(&endpoint.name).unwrap();
+    let publisher = server.publisher();
+    let ServerEvent::TicketUpdated { mut ticket } = event("first") else {
+        unreachable!()
+    };
+    ticket.id = "T-1".into();
+    publisher.publish_current_ticket(ticket.clone()).unwrap();
+    let first = ServerEvent::TicketUpdated {
+        ticket: ticket.clone(),
+    };
+    ticket.id = "T-2".into();
+    ticket.title = "second".into();
+    publisher.publish_current_ticket(ticket.clone()).unwrap();
+    ticket.title = "second updated".into();
+    publisher.publish_current_ticket(ticket.clone()).unwrap();
+    let second = ServerEvent::TicketUpdated { ticket };
+    let (stop, task) = start(server);
+    let mut client = connect(&endpoint.name).await;
+    receive(&mut client, &first).await;
+    receive(&mut client, &second).await;
+    stop_server(stop, task).await;
 }
 
 #[tokio::test]

@@ -1,5 +1,4 @@
 mod platform;
-mod ticket_session;
 
 #[cfg(feature = "ipc-demo")]
 mod ipc_demo;
@@ -21,9 +20,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use daemon::local_ipc::viewport::{ViewportServer, viewport_endpoint};
 use daemon::local_ipc::{DEFAULT_ENDPOINT, IpcServer};
+use daemon::ticket_session::{SessionOptions, TicketSession};
 use daemon::worktree_recovery::{RecoveredWorktree, discover};
 use daemon::{Lifecycle, Shutdown};
-use ticket_session::{SessionOptions, TicketSession};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);

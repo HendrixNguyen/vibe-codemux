@@ -106,6 +106,84 @@ fn commit_file(repo: &Repository, contents: &str) -> Oid {
 }
 
 #[test]
+fn trusted_admission_rolls_back_failed_start_without_touching_existing_state() {
+    use crate::admission::TrustedProject;
+    let f = Fixture::new();
+    let existing = provision(&f.checkout, ID, SLUG, Some(&f.root)).unwrap();
+    fs::write(existing.path.join("keep"), "existing").unwrap();
+    let project = TrustedProject::new(&f.checkout).unwrap();
+    let mut attempted = None;
+    let result = project.provision_and_start(
+        "release/stable",
+        "codex",
+        "new",
+        Some(&f.root),
+        |ticket, _, wt| {
+            assert!(wt.path.join("file").exists());
+            attempted = Some((ticket.to_owned(), wt.branch.clone(), wt.path.clone()));
+            Err::<(), _>(io::Error::other("injected startup failure").into())
+        },
+    );
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("injected startup failure")
+    );
+    let (ticket, branch, path) = attempted.unwrap();
+    assert!(!path.exists());
+    assert!(!f.repo.path().join("worktrees").join(ticket).exists());
+    assert!(f.repo.find_branch(&branch, BranchType::Local).is_err());
+    assert_eq!(
+        fs::read_to_string(existing.path.join("keep")).unwrap(),
+        "existing"
+    );
+    assert!(f.repo.find_branch(BRANCH, BranchType::Local).is_ok());
+    assert!(f.metadata().exists());
+    f.assert_primary_unchanged();
+}
+
+#[test]
+fn trusted_admission_validates_and_retains_success() {
+    use crate::admission::TrustedProject;
+    let f = Fixture::new();
+    let project = TrustedProject::new(&f.checkout).unwrap();
+    for (base, harness) in [("main", "codex"), ("release/stable", "not-a-harness")] {
+        let result = project.provision_and_start(
+            base,
+            harness,
+            "new",
+            Some(&f.root),
+            |_, _, _| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                panic!("must not start")
+            },
+        );
+        assert!(result.is_err());
+    }
+    let admission = project
+        .provision_and_start(
+            "release/stable",
+            "codex",
+            "new",
+            Some(&f.root),
+            |ticket, harness, wt| {
+                assert!(wt.path.exists());
+                Ok((ticket.to_owned(), harness.to_owned()))
+            },
+        )
+        .unwrap();
+    assert_eq!(admission.ticket, admission.session.0);
+    assert_eq!(admission.session.1, "codex");
+    assert!(admission.worktree.path.exists());
+    assert!(
+        f.repo
+            .find_branch(&admission.worktree.branch, BranchType::Local)
+            .is_ok()
+    );
+}
+
+#[test]
 fn creates_a_linked_worktree_from_configured_local_base() {
     let fixture = Fixture::new();
     let result = provision(&fixture.checkout, ID, SLUG, Some(&fixture.root)).unwrap();
