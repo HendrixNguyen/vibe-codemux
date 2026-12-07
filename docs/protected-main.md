@@ -9,9 +9,10 @@ Required checks use GitHub's strict up-to-date policy: if another PR lands first
 
 ## Merge checklist
 
-1. Open one PR per ticket and link its Notion page. Review the diff and the ticket's test evidence.
+1. Open one PR per Notion ticket and use the [PR template](../.github/pull_request_template.md). Explicitly mark a partial delivery as partial. Review the exact diff, required prerequisites, and the evidence for each claimed acceptance criterion. See the [sprint commitment gate](../.agents/skills/vibe-codemux-ticket-workflow/SKILL.md#sprint-commitment-gate).
 2. If GitHub reports that the PR is behind, use **Update branch** or merge `origin/main` locally into the PR branch and push. When both branches change `Cargo.toml` or `Cargo.lock`, inspect the combined dependencies and verify the lockfile with Cargo rather than concatenating package records.
-3. Confirm the latest PR commit has both required checks green. Use the normal PR merge flow; do not bypass the ruleset. After merge, verify the `main` build and update the ticket.
+3. Confirm the latest PR commit has both required checks green. Use the normal PR merge flow; do not bypass the ruleset.
+4. After merge, verify CI on the exact `main` merge commit and comment on the Notion ticket with evidence and any remaining work. Leave a partially delivered ticket open; mark it Done only when all applicable acceptance criteria and required post-merge CI pass.
 
 To inspect the effective rules (with authenticated GitHub CLI access):
 
