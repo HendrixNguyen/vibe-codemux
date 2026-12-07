@@ -290,6 +290,9 @@ async fn command_reply(
         }
         let envelope: ControlMessage<ClientRequest> =
             serde_json::from_slice(&line).map_err(|_| RequestError::InvalidRequest)?;
+        // An admission may require arbitrarily slow Git/process setup. Once
+        // dispatched, do not manufacture a timeout while it is still running.
+        let admission = matches!(envelope.payload, ClientRequest::CreateTicket { .. });
         let (reply, receive) = oneshot::channel();
         requests
             .try_send(RoutedRequest {
@@ -302,12 +305,17 @@ async fn command_reply(
             })?;
         tokio::select! {
             biased;
-            // EOF before dispatch drops the oneshot receiver. Extra input is
-            // not a second request; command clients send exactly one line.
+            // EOF drops the receiver; already-started admissions must still be joined.
             _ = reader.read_u8() => Err(RequestError::InvalidRequest),
-            reply = tokio::time::timeout(REQUEST_DEADLINE, receive) => reply
-                .map_err(|_| RequestError::SessionIo)?
-                .map_err(|_| RequestError::NotFound),
+            reply = async {
+                if admission {
+                    receive.await.map_err(|_| RequestError::NotFound)
+                } else {
+                    tokio::time::timeout(REQUEST_DEADLINE, receive).await
+                        .map_err(|_| RequestError::SessionIo)?
+                        .map_err(|_| RequestError::NotFound)
+                }
+            } => reply,
         }
     }
     .await;
@@ -357,6 +365,33 @@ mod tests {
             }
         );
         assert!(waiting.reply.is_closed());
+    }
+
+    #[tokio::test]
+    async fn admission_reply_does_not_expire_during_setup() {
+        let (mut client, server) = tokio::io::duplex(512);
+        let (queue, mut requests) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server);
+            let first = reader.read_u8().await.unwrap();
+            command_reply(first, &mut reader, &queue).await
+        });
+        client.write_all(b"{\"protocol_version\":1,\"request\":\"create_ticket\",\"title\":\"x\",\"harness_id\":\"x\",\"base_branch\":\"main\",\"prompt\":\"x\"}\n").await.unwrap();
+        let waiting = requests.recv().await.unwrap();
+        tokio::time::sleep(REQUEST_DEADLINE + Duration::from_millis(100)).await;
+        assert!(!waiting.reply.is_closed());
+        waiting
+            .reply
+            .send(ControlReply::Ok {
+                ticket_id: Some("T-1".into()),
+            })
+            .unwrap();
+        assert_eq!(
+            task.await.unwrap(),
+            ControlReply::Ok {
+                ticket_id: Some("T-1".into())
+            }
+        );
     }
 
     fn test_publisher() -> EventPublisher {

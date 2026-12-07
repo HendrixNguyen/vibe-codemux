@@ -83,11 +83,16 @@ pub enum PtyExitOutcome {
 }
 
 /// Reply to one request on a command connection, separate from event frames.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "response", rename_all = "snake_case")]
 pub enum ControlReply {
-    Ok,
-    Error { code: RequestError },
+    Ok {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket_id: Option<String>,
+    },
+    Error {
+        code: RequestError,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

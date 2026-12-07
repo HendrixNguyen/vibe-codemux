@@ -50,6 +50,11 @@ impl TrustedProject {
         Ok(Self { checkout })
     }
 
+    /// Load the operator-controlled configuration from the trusted checkout.
+    pub fn config(&self) -> Result<ProjectConfig, Box<dyn Error + Send + Sync>> {
+        Ok(ProjectConfig::load(&self.checkout)?)
+    }
+
     /// Allocate a ticket and construct its session before relinquishing rollback ownership.
     /// The caller must stop any partially started session before returning an error.
     /// IDs are process-monotonic; pre-existing or concurrently allocated Git names

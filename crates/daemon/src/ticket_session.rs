@@ -42,12 +42,12 @@ pub struct TicketSession {
 
 impl TicketSession {
     /// Construct a real session under the trusted provisioning rollback guard.
-    /// This is not yet connected to normal IPC admission.
     pub fn provision_and_start(
         project: &crate::admission::TrustedProject,
         base: &str,
         harness: &str,
         slug: &str,
+        prompt: &str,
         root: Option<&Path>,
         registry: ViewportRegistry,
     ) -> Result<crate::admission::Admission<Self>, Box<dyn std::error::Error + Send + Sync>> {
@@ -57,11 +57,23 @@ impl TicketSession {
                 ticket: ticket.to_owned(),
                 harness: harness.to_owned(),
             };
-            Ok(Self::start(&options, registry)?)
+            Ok(Self::start_with_prompt(&options, registry, Some(prompt))?)
         })
     }
 
+    pub fn ticket_id(&self) -> &str {
+        &self.ticket
+    }
+
     pub fn start(options: &SessionOptions, registry: ViewportRegistry) -> io::Result<Self> {
+        Self::start_with_prompt(options, registry, None)
+    }
+
+    fn start_with_prompt(
+        options: &SessionOptions,
+        registry: ViewportRegistry,
+        prompt: Option<&str>,
+    ) -> io::Result<Self> {
         let workspace = options.workspace.canonicalize()?;
         if !workspace.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
@@ -83,6 +95,9 @@ impl TicketSession {
         let lanes = Lanes::load(&workspace, &options.ticket, &options.harness)?;
         let mut command = PtyCommand::new(&harness.binary);
         command.args(&harness.interactive_args);
+        if let Some(prompt) = prompt {
+            command.env("FLEET_CREATE_PROMPT", prompt);
+        }
         set_workspace(&mut command, &workspace);
         let size = PtySize::default();
         let viewport = registry.register(&options.ticket, size.rows, size.cols)?;
@@ -226,7 +241,7 @@ impl TicketSession {
                             pending_scan = false;
                         }
                         let stop = aborting && result.is_ok();
-                        let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok));
+                        let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok { ticket_id: None }));
                         if stop {
                             return Ok(());
                         }

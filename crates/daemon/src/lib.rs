@@ -12,6 +12,8 @@ pub mod local_ipc;
 #[cfg(any(unix, windows))]
 pub mod pty;
 #[cfg(any(unix, windows))]
+pub mod session_dispatch;
+#[cfg(any(unix, windows))]
 pub mod ticket_session;
 pub mod worktree;
 pub mod worktree_recovery;

@@ -406,8 +406,18 @@ fn serve(options: &Options) -> io::Result<()> {
 
     let shutdown = lifecycle.shutdown_handle();
     let publisher = server.publisher();
+    let registry = viewport.registry();
+    // Recovery may inspect many repositories; admission is enabled only when
+    // the operator explicitly supplies exactly one trusted checkout.
+    let project = match options.trusted_repos.as_slice() {
+        [path] => daemon::admission::TrustedProject::new(path).ok(),
+        _ => None,
+    };
+    let root = options
+        .worktree_root
+        .clone()
+        .unwrap_or_else(|| options.state_dir.join("worktrees"));
     let (requests, commands) = tokio::sync::mpsc::channel(8);
-    let requests = session.is_some().then_some(requests);
     #[cfg(feature = "ipc-demo")]
     let demo = options.ipc_demo.then(|| server.publisher());
     let result = runtime.block_on(async {
@@ -434,7 +444,7 @@ fn serve(options: &Options) -> io::Result<()> {
                         async {
                             let _ = control_stop.changed().await;
                         },
-                        requests,
+                        Some(requests),
                     )
                     .await;
                 stop.send_replace(());
@@ -450,14 +460,18 @@ fn serve(options: &Options) -> io::Result<()> {
                 result
             },
             async {
-                let Some(session) = session else {
-                    return Ok(());
-                };
-                let result = session
-                    .run(commands, publisher, async {
+                let result = daemon::session_dispatch::run(
+                    session,
+                    project,
+                    root,
+                    registry,
+                    commands,
+                    publisher,
+                    async {
                         let _ = session_stop.changed().await;
-                    })
-                    .await;
+                    },
+                )
+                .await;
                 if result.is_err() {
                     stop.send_replace(());
                 }

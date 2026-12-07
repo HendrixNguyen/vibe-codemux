@@ -62,6 +62,277 @@ fn daemon_command(endpoint: &Endpoint, state: &std::path::Path) -> std::process:
 }
 
 #[tokio::test]
+async fn create_ticket_on_normal_daemon_returns_success() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("state");
+    let workspace = root.join("project");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    #[cfg(unix)]
+    let (binary, args) = (
+        serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap(),
+        "['--ignored', '--exact', 'create_prompt_fixture']",
+    );
+    #[cfg(windows)]
+    let (binary, args) = ("'cmd.exe'".to_owned(), "[]");
+    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
+        "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = {args}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+    )).unwrap();
+    let repo = git2::Repository::init(&workspace).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+        .unwrap();
+    let started = daemon_command(&endpoint, &state)
+        .args(["--run-for", "60", "--trusted-repo"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let reply = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+            "harness_id": "fixture", "base_branch": "main", "prompt": "literal $(touch SHOULD_NOT_EXIST)\n'quoted'"
+        }),
+    )
+    .await;
+    assert_eq!(reply["response"], "ok", "{reply}");
+    #[cfg(unix)]
+    {
+        let id = reply["ticket_id"].as_str().unwrap();
+        let parent = std::fs::read_dir(state.join("worktrees"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let worktree = parent.join(id);
+        timeout(DEADLINE, async {
+            while !worktree.join("received-prompt").exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("received-prompt")).unwrap(),
+            "literal $(touch SHOULD_NOT_EXIST)\n'quoted'"
+        );
+        assert!(!worktree.join("SHOULD_NOT_EXIST").exists());
+        assert!(
+            !std::fs::read_to_string(state.join("daemon.log"))
+                .unwrap()
+                .contains("touch SHOULD_NOT_EXIST")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "direct harness subprocess fixture"]
+fn create_prompt_fixture() {
+    std::fs::write(
+        "received-prompt",
+        std::env::var("FLEET_CREATE_PROMPT").unwrap(),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+#[ignore = "direct harness subprocess fixture"]
+fn routing_worker_fixture() {
+    use std::io::Write;
+    for line in std::io::stdin().lines() {
+        let line = line.unwrap();
+        if line.trim() == "quit" {
+            break;
+        }
+        if line.trim() == "dimensions" {
+            let (rows, cols) = routing_dimensions();
+            println!("DIMENSIONS-{rows}-{cols}");
+        } else {
+            println!("OUTPUT-{}", line.trim());
+        }
+        std::io::stdout().flush().unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn routing_dimensions() -> (u16, u16) {
+    worker_dimensions()
+}
+
+#[cfg(windows)]
+fn routing_dimensions() -> (u16, u16) {
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    let mut info = unsafe { std::mem::zeroed::<CONSOLE_SCREEN_BUFFER_INFO>() };
+    assert_ne!(
+        unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) },
+        0
+    );
+    (
+        (info.srWindow.Bottom - info.srWindow.Top + 1) as u16,
+        (info.srWindow.Right - info.srWindow.Left + 1) as u16,
+    )
+}
+
+#[tokio::test]
+async fn admitted_workers_route_independently() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("state");
+    let workspace = root.join("project");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    let binary = serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!("[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'routing_worker_fixture', '--nocapture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n")).unwrap();
+    std::fs::write(
+        workspace.join(".fleet/config.toml"),
+        "max_concurrent_workers = 2\n",
+    )
+    .unwrap();
+    let repo = git2::Repository::init(&workspace).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+        .unwrap();
+    let output = daemon_command(&endpoint, &state)
+        .args(["--run-for", "60", "--trusted-repo"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let create = || serde_json::json!({"protocol_version": 1, "request":"create_ticket", "title":"fixture", "harness_id":"fixture", "base_branch":"main", "prompt":"hello"});
+    let first = session_request(&endpoint, create()).await;
+    let second = session_request(&endpoint, create()).await;
+    let a = first["ticket_id"].as_str().unwrap();
+    let b = second["ticket_id"].as_str().unwrap();
+    assert_ne!(a, b);
+    let full = session_request(&endpoint, create()).await;
+    assert_eq!(full["code"], "busy");
+    let wrong = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_resize","ticket_id":"T-999","rows":24,"cols":80})).await;
+    assert_eq!(wrong["code"], "not_found");
+    let viewport_name = viewport_endpoint(&endpoint.name);
+    let mut display_a = connect(&viewport_name).await;
+    display_a
+        .write_all(format!("{a}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut display_b = connect(&viewport_name).await;
+    display_b
+        .write_all(format!("{b}\n").as_bytes())
+        .await
+        .unwrap();
+    for (id, text) in [(a, "only-first"), (b, "only-second")] {
+        let input = format!("{text}\r");
+        let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_input_bytes","ticket_id":id,"raw_bytes":input.as_bytes()})).await;
+        assert_eq!(reply["response"], "ok", "{reply}");
+    }
+    await_frame(&mut display_a, "first worker", |frame| {
+        viewport::contains(frame, "OUTPUT-only-first")
+            && !viewport::contains(frame, "OUTPUT-only-second")
+    })
+    .await;
+    await_frame(&mut display_b, "second worker", |frame| {
+        viewport::contains(frame, "OUTPUT-only-second")
+            && !viewport::contains(frame, "OUTPUT-only-first")
+    })
+    .await;
+    let resized = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_resize","ticket_id":b,"rows":36,"cols":109})).await;
+    assert_eq!(resized["response"], "ok", "{resized}");
+    await_frame(&mut display_b, "resized second worker", |frame| {
+        frame.rows.len() == 36
+            && frame.rows[35]
+                .iter()
+                .map(|run| run.text.len())
+                .sum::<usize>()
+                == 109
+    })
+    .await;
+    let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_input_bytes","ticket_id":b,"raw_bytes":b"dimensions\r"})).await;
+    assert_eq!(reply["response"], "ok", "{reply}");
+    await_frame(&mut display_b, "child PTY dimensions", |frame| {
+        viewport::contains(frame, "DIMENSIONS-36-109")
+    })
+    .await;
+    let quit = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_input_bytes","ticket_id":a,"raw_bytes":b"quit\r"})).await;
+    assert_eq!(quit["response"], "ok", "{quit}");
+    timeout(DEADLINE, async {
+        loop {
+            let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_resize","ticket_id":a,"rows":24,"cols":80})).await;
+            if reply["code"] == "not_found" { break; }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_input_bytes","ticket_id":b,"raw_bytes":b"after-exit\r"})).await;
+    assert_eq!(reply["response"], "ok", "{reply}");
+    await_frame(&mut display_b, "surviving worker", |frame| {
+        viewport::contains(frame, "OUTPUT-after-exit")
+    })
+    .await;
+    let replacement = session_request(&endpoint, create()).await;
+    assert_eq!(replacement["response"], "ok", "{replacement}");
+}
+
+#[tokio::test]
+async fn zero_worker_limit_disables_admission() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("state");
+    let workspace = root.join("project");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    std::fs::write(
+        workspace.join(".fleet/config.toml"),
+        "max_concurrent_workers = 0\n",
+    )
+    .unwrap();
+    let _repo = git2::Repository::init(&workspace).unwrap();
+    let output = daemon_command(&endpoint, &state)
+        .args(["--run-for", "60", "--trusted-repo"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"create_ticket","title":"fixture","harness_id":"fixture","base_branch":"main","prompt":"hello"})).await;
+    assert_eq!(reply["code"], "busy", "{reply}");
+    assert!(!state.join("worktrees").exists());
+}
+
+#[tokio::test]
 async fn occupied_endpoint_prevents_readiness_and_releases_instance_lock() {
     let endpoint = Endpoint::private();
     let state = endpoint._directory.path().join("daemon-state");
