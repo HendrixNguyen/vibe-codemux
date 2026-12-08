@@ -1,6 +1,8 @@
 //! Local AFM-3 control stream. Subscribers keep their write side open and send
 //! no data. Events are compact LF-terminated JSON. Tracked sessions send the
-//! latest state for each tracked ticket to new subscribers; other events are not replayed. If a request
+//! latest state for active tickets and the 64 most recently completed tickets
+//! to new subscribers; older completed metadata is evicted from memory. Replay
+//! lasts only for this daemon process. Other events are not replayed. If a request
 //! handler is enabled, an inbound line switches that connection to handling one
 //! command and returning a reply before closing. A previously queued event
 //! may arrive before the reply; command clients identify replies by their tag.
@@ -37,6 +39,7 @@ pub mod viewport;
 /// Maximum UTF-8 JSON payload size, excluding the trailing LF byte.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 const EVENT_BACKLOG: usize = 32;
+const COMPLETED_SNAPSHOT_LIMIT: usize = 64;
 const MAX_CLIENTS: usize = 32;
 const WRITE_DEADLINE: Duration = Duration::from_secs(1);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
@@ -57,7 +60,13 @@ pub struct IpcServer {
 #[derive(Clone)]
 pub struct EventPublisher {
     frames: broadcast::Sender<EventFrame>,
-    current: Arc<Mutex<BTreeMap<String, EventFrame>>>,
+    current: Arc<Mutex<Snapshots>>,
+}
+
+#[derive(Default)]
+struct Snapshots {
+    frames: BTreeMap<String, EventFrame>,
+    completed: VecDeque<String>,
 }
 
 impl IpcServer {
@@ -143,7 +152,10 @@ impl EventPublisher {
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        (self.frames.subscribe(), current.values().cloned().collect())
+        (
+            self.frames.subscribe(),
+            current.frames.values().cloned().collect(),
+        )
     }
 
     /// Store each ticket's latest state and broadcast it. The same lock
@@ -155,9 +167,28 @@ impl EventPublisher {
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        current.insert(id, frame.clone());
+        current.completed.retain(|old| old != &id);
+        current.frames.insert(id, frame.clone());
         let _ = self.frames.send(frame);
         Ok(())
+    }
+
+    /// Retain the last final snapshot until displaced by newer completions.
+    /// Active tickets are never selected for eviction.
+    pub fn complete_ticket(&self, id: &str) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !current.frames.contains_key(id) {
+            return;
+        }
+        current.completed.retain(|old| old != id);
+        current.completed.push_back(id.to_owned());
+        while current.completed.len() > COMPLETED_SNAPSHOT_LIMIT {
+            let oldest = current.completed.pop_front().unwrap();
+            current.frames.remove(&oldest);
+        }
     }
 
     /// Returns the number of clients subscribed at the point of publication.
@@ -435,6 +466,39 @@ mod tests {
             serde_json::from_str::<ControlMessage<ServerEvent>>(&line).unwrap(),
             ControlMessage::new(event)
         );
+    }
+
+    #[test]
+    fn completed_snapshots_are_bounded_without_evicting_active() {
+        let publisher = test_publisher();
+        let ticket = |id: &str| match event(id) {
+            ServerEvent::TicketUpdated { mut ticket } => {
+                ticket.id = id.into();
+                ticket
+            }
+            _ => unreachable!(),
+        };
+        publisher.publish_current_ticket(ticket("active")).unwrap();
+        for n in 0..(COMPLETED_SNAPSHOT_LIMIT * 3) {
+            let id = format!("done-{n}");
+            publisher.publish_current_ticket(ticket(&id)).unwrap();
+            publisher.complete_ticket(&id);
+        }
+        let (_, frames) = publisher.subscribe();
+        let ids: Vec<_> = frames
+            .iter()
+            .map(|frame| {
+                let message: ControlMessage<ServerEvent> = serde_json::from_slice(frame).unwrap();
+                match message.payload {
+                    ServerEvent::TicketUpdated { ticket } => ticket.id,
+                    _ => unreachable!(),
+                }
+            })
+            .collect();
+        assert_eq!(ids.len(), COMPLETED_SNAPSHOT_LIMIT + 1);
+        assert!(ids.contains(&"active".to_owned()));
+        assert!(!ids.contains(&"done-0".to_owned()));
+        assert!(ids.contains(&format!("done-{}", COMPLETED_SNAPSHOT_LIMIT * 3 - 1)));
     }
 
     #[tokio::test]

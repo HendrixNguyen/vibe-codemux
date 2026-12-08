@@ -727,6 +727,109 @@ fn idle_diff_worker_fixture() {
 }
 
 #[tokio::test]
+async fn admitted_session_publishes_live_final_and_reconnect_diff() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let repo_path = root.join("repo");
+    let worktrees = root.join("worktrees");
+    let state = root.join("state");
+    std::fs::create_dir_all(repo_path.join(".fleet")).unwrap();
+    let binary = serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(repo_path.join(".fleet/harnesses.toml"), format!("[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'idle_diff_worker_fixture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n")).unwrap();
+    let repo = git2::Repository::init(&repo_path).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+        .unwrap();
+    let output = daemon_command(&endpoint, &state)
+        .args(["--run-for", "30", "--trusted-repo"])
+        .arg(&repo_path)
+        .arg("--worktree-root")
+        .arg(&worktrees)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"create_ticket","title":"Chosen title","harness_id":"fixture","base_branch":"main","prompt":"hello"})).await;
+    let id = reply["ticket_id"].as_str().unwrap();
+    let wt = repo
+        .find_worktree(repo.worktrees().unwrap().get(0).unwrap().unwrap())
+        .unwrap()
+        .path()
+        .to_owned();
+    let mut events = connect(&endpoint.name).await;
+    let mut line = String::new();
+    timeout(DEADLINE, events.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let initial: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(initial["ticket"]["id"], id);
+    assert_eq!(initial["ticket"]["title"], "Chosen title");
+    std::fs::write(wt.join("new-file"), "one\ntwo\n").unwrap();
+    let live = serde_json::json!({"added":2,"removed":0,"files_changed":1});
+    timeout(DEADLINE, async {
+        loop {
+            line.clear();
+            assert_ne!(events.read_line(&mut line).await.unwrap(), 0);
+            let e: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if e["ticket"]["diff"] == live {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut late = connect(&endpoint.name).await;
+    line.clear();
+    timeout(DEADLINE, late.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["ticket"]["diff"],
+        live
+    );
+    std::fs::write(wt.parent().unwrap().join("diff-worker-exit-requested"), "").unwrap();
+    let final_diff = serde_json::json!({"added":3,"removed":0,"files_changed":2});
+    let mut seen = false;
+    timeout(DEADLINE, async {
+        loop {
+            line.clear();
+            assert_ne!(events.read_line(&mut line).await.unwrap(), 0);
+            let e: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if e["event"] == "pty_exited" {
+                assert!(seen);
+                break;
+            }
+            seen |= e["ticket"]["diff"] == final_diff;
+        }
+    })
+    .await
+    .unwrap();
+    let mut after = connect(&endpoint.name).await;
+    line.clear();
+    timeout(DEADLINE, after.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(snapshot["ticket"]["diff"], final_diff);
+    assert_eq!(snapshot["ticket"]["title"], "Chosen title");
+}
+
+#[tokio::test]
 async fn recovered_session_publishes_live_diff_without_verifier() {
     let endpoint = Endpoint::private();
     let root = endpoint._directory.path();

@@ -68,7 +68,19 @@ impl TicketSession {
                     ticket: ticket.to_owned(),
                     harness: harness.to_owned(),
                 };
+                // Attach and scan before launching: a registration failure is still
+                // inside the worktree rollback transaction and owns no child.
+                let mut watcher = Watcher::new();
+                let updates = watcher.register(Registration {
+                    ticket_id: ticket.to_owned(),
+                    primary_repo: project.checkout().to_owned(),
+                    worktree: worktree.path.clone(),
+                    branch: worktree.branch.clone(),
+                    base_branch: base.to_owned(),
+                })?;
                 let mut session = Self::start_with_prompt(&options, registry, Some(prompt))?;
+                session.watcher = Some(watcher);
+                session.updates = Some(updates);
                 if let Some(lanes) = &mut session.lanes {
                     lanes.set_title(title);
                 } else {

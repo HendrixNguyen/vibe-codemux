@@ -50,6 +50,10 @@ impl TrustedProject {
         Ok(Self { checkout })
     }
 
+    pub(crate) fn checkout(&self) -> &Path {
+        &self.checkout
+    }
+
     /// Load the operator-controlled configuration from the trusted checkout.
     pub fn config(&self) -> Result<ProjectConfig, Box<dyn Error + Send + Sync>> {
         Ok(ProjectConfig::load(&self.checkout)?)
