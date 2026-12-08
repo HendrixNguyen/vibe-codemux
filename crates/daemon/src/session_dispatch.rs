@@ -2,6 +2,7 @@
 use std::{collections::HashMap, future::Future, io, path::PathBuf};
 
 use core_protocol::{ClientRequest, ControlReply, RequestError};
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
@@ -18,9 +19,31 @@ pub async fn run(
     project: Option<TrustedProject>,
     root: PathBuf,
     registry: ViewportRegistry,
+    requests: mpsc::Receiver<RoutedRequest>,
+    events: EventPublisher,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
+    run_inner(
+        initial,
+        (project, root),
+        registry,
+        requests,
+        events,
+        shutdown,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn run_inner(
+    initial: Option<TicketSession>,
+    (project, root): (Option<TrustedProject>, PathBuf),
+    registry: ViewportRegistry,
     mut requests: mpsc::Receiver<RoutedRequest>,
     events: EventPublisher,
     shutdown: impl Future<Output = ()>,
+    #[cfg(test)] admission_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 ) -> io::Result<()> {
     // Snapshot trusted configuration at dispatcher startup; zero disables admission.
     let limit = project
@@ -35,8 +58,13 @@ pub async fn run(
         crate::admission::Admission<TicketSession>,
         Box<dyn std::error::Error + Send + Sync>,
     >;
-    let mut admissions: JoinSet<(tokio::sync::oneshot::Sender<ControlReply>, AdmissionResult)> =
-        JoinSet::new();
+    let mut admissions: JoinSet<(
+        tokio::sync::oneshot::Sender<ControlReply>,
+        Option<String>,
+        AdmissionResult,
+    )> = JoinSet::new();
+    // Never evict: otherwise an old key could silently launch a second worker.
+    let mut receipts: HashMap<String, ([u8; 32], Option<ControlReply>)> = HashMap::new();
     let mut routes = HashMap::new();
     if let Some(session) = initial {
         add(session, &events, &stop, &mut workers, &mut routes);
@@ -55,15 +83,19 @@ pub async fn run(
             }
             completed = admissions.join_next(), if !admissions.is_empty() => {
                 match completed {
-                    Some(Ok((reply, outcome))) => {
-                        match outcome {
+                    Some(Ok((reply, key, outcome))) => {
+                        let response = match outcome {
                             Ok(admission) => {
                                 let id = admission.ticket;
                                 add(admission.session, &events, &stop, &mut workers, &mut routes);
-                                let _ = reply.send(ControlReply::Ok { ticket_id: Some(id) });
+                                ControlReply::Ok { ticket_id: Some(id) }
                             }
-                            Err(error) => { let _ = reply.send(admission_failure(error.as_ref())); }
+                            Err(error) => admission_failure(error.as_ref()),
+                        };
+                        if let Some(key) = key {
+                            receipts.get_mut(&key).expect("admission receipt exists").1 = Some(response.clone());
                         }
+                        let _ = reply.send(response);
                     }
                     Some(Err(error)) => break Err(io::Error::other(error)),
                     None => {}
@@ -73,7 +105,26 @@ pub async fn run(
                 let Some(request) = request else { break Ok(()); };
                 if request.reply.is_closed() { continue; }
                 match &request.request {
-                    ClientRequest::CreateTicket { title, harness_id, base_branch, parent_id, prompt } => {
+                    ClientRequest::CreateTicket { title, harness_id, base_branch, parent_id, prompt, client_request_key } => {
+                        if let Some(key) = client_request_key {
+                            if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                                let _ = request.reply.send(ControlReply::Error { code: RequestError::InvalidRequest });
+                                continue;
+                            }
+                            if let Some((original, response)) = receipts.get(key) {
+                                let response = if *original != fingerprint(&request.request) {
+                                    ControlReply::Error { code: RequestError::InvalidRequest }
+                                } else {
+                                    response.clone().unwrap_or(ControlReply::Error { code: RequestError::Busy })
+                                };
+                                let _ = request.reply.send(response);
+                                continue;
+                            }
+                            if receipts.len() >= 256 {
+                                let _ = request.reply.send(ControlReply::Error { code: RequestError::Busy });
+                                continue;
+                            }
+                        }
                         let error = if title.trim().is_empty()
                             || title.len() > 256
                             || title.chars().any(char::is_control)
@@ -92,6 +143,10 @@ pub async fn run(
                         if let Some(code) = error {
                             let _ = request.reply.send(ControlReply::Error { code });
                         } else {
+                            let key = client_request_key.clone();
+                            if let Some(key) = &key {
+                                receipts.insert(key.clone(), (fingerprint(&request.request), None));
+                            }
                             let project = project.as_ref().unwrap().clone();
                             let base = base_branch.clone();
                             let harness = harness_id.clone();
@@ -99,13 +154,17 @@ pub async fn run(
                             let prompt = prompt.clone();
                             let root = root.clone();
                             let registry = registry.clone();
+                            #[cfg(test)]
+                            let admission_hook = admission_hook.clone();
                             admissions.spawn_blocking(move || {
-                                let outcome = if request.reply.is_closed() {
+                                #[cfg(test)]
+                                if let Some(hook) = admission_hook { hook(); }
+                                let outcome = if key.is_none() && request.reply.is_closed() {
                                     Err(io::Error::new(io::ErrorKind::Interrupted, "admission requester disconnected").into())
                                 } else {
                                     TicketSession::provision_and_start(&project, &base, &harness, &title, &prompt, Some(&root), registry)
                                 };
-                                (request.reply, outcome)
+                                (request.reply, key, outcome)
                             });
                         }
                     }
@@ -131,7 +190,7 @@ pub async fn run(
     let mut result = result;
     while let Some(joined) = admissions.join_next().await {
         match joined {
-            Ok((reply, Ok(admission))) => {
+            Ok((reply, _, Ok(admission))) => {
                 let _ = reply.send(ControlReply::Error {
                     code: RequestError::SessionIo,
                 });
@@ -141,7 +200,7 @@ pub async fn run(
                     result = Err(error);
                 }
             }
-            Ok((reply, Err(error))) => {
+            Ok((reply, _, Err(error))) => {
                 let _ = reply.send(admission_failure(error.as_ref()));
             }
             Err(error) => {
@@ -161,6 +220,11 @@ pub async fn run(
         }
     }
     result
+}
+
+// Serialization of the typed request has a fixed field order and no map-valued fields.
+fn fingerprint(request: &ClientRequest) -> [u8; 32] {
+    Sha256::digest(serde_json::to_vec(request).expect("typed request serializes")).into()
 }
 
 fn has_capacity(limit: u64, active: usize, pending: usize) -> bool {
@@ -205,6 +269,161 @@ fn add(
 #[cfg(test)]
 mod tests {
     use super::has_capacity;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_receipt_survives_disconnect_over_ipc() {
+        use crate::{
+            admission::TrustedProject,
+            local_ipc::{IpcServer, viewport::ViewportRegistry},
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixStream,
+            sync::{mpsc, oneshot},
+            time::timeout,
+        };
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let repo_path = dir.path().join("repo");
+        std::fs::create_dir_all(repo_path.join(".fleet")).unwrap();
+        std::fs::write(repo_path.join(".fleet/harnesses.toml"), "[harnesses.fixture]\nbinary = '/bin/sleep'\ninteractive_args = ['60']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n").unwrap();
+        let repo = git2::Repository::init(&repo_path).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+            .unwrap();
+        let endpoint = dir.path().join("ipc.sock");
+        let server = IpcServer::bind(&endpoint).unwrap();
+        let events = server.publisher();
+        let (tx, rx) = mpsc::channel(8);
+        let (server_stop, server_stopped) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(server.run_with_requests(
+            async {
+                let _ = server_stopped.await;
+            },
+            Some(tx),
+        ));
+        let (dispatcher_stop, dispatcher_stopped) = oneshot::channel::<()>();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let launches = Arc::new(AtomicUsize::new(0));
+        let count = launches.clone();
+        let hook = Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap();
+        });
+        let dispatcher = tokio::spawn(super::run_inner(
+            None,
+            (
+                Some(TrustedProject::new(&repo_path).unwrap()),
+                dir.path().join("worktrees"),
+            ),
+            ViewportRegistry::default(),
+            rx,
+            events.clone(),
+            async {
+                let _ = dispatcher_stopped.await;
+            },
+            Some(hook),
+        ));
+        let request = serde_json::json!({"protocol_version":1,"request":"create_ticket","title":"fixture","harness_id":"fixture","base_branch":"main","prompt":"secret","client_request_key":"key"});
+        let mut first = UnixStream::connect(&endpoint).await.unwrap();
+        first
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || entered_rx.recv().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(first);
+        timeout(Duration::from_secs(5), async {
+            while events.client_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        async fn send(
+            endpoint: &std::path::Path,
+            request: &serde_json::Value,
+        ) -> serde_json::Value {
+            timeout(Duration::from_secs(5), async {
+                let mut client = BufReader::new(UnixStream::connect(endpoint).await.unwrap());
+                client
+                    .get_mut()
+                    .write_all(format!("{request}\n").as_bytes())
+                    .await
+                    .unwrap();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(client.read_line(&mut line).await.unwrap(), 0);
+                    let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    if value.get("response").is_some() {
+                        return value;
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        }
+        assert_eq!(send(&endpoint, &request).await["code"], "busy");
+        let mut mismatch = request.clone();
+        mismatch["prompt"] = "different".into();
+        assert_eq!(send(&endpoint, &mismatch).await["code"], "invalid_request");
+        release_tx.send(()).unwrap();
+        // Wait for the worker's published ticket, not a guessed admission duration.
+        let mut subscriber = BufReader::new(UnixStream::connect(&endpoint).await.unwrap());
+        let mut line = String::new();
+        timeout(Duration::from_secs(5), subscriber.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let id = event["ticket"]["id"].as_str().unwrap();
+        let reply = send(&endpoint, &request).await;
+        assert_eq!(reply["response"], "ok");
+        assert_eq!(reply["ticket_id"], id);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_eq!(repo.worktrees().unwrap().len(), 1);
+        dispatcher_stop.send(()).unwrap();
+        timeout(Duration::from_secs(5), dispatcher)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        server_stop.send(()).unwrap();
+        timeout(Duration::from_secs(5), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn configured_limit_counts_reservations_and_zero_disables_admission() {

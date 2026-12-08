@@ -34,6 +34,9 @@ pub enum ClientRequest {
         prompt: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         parent_id: Option<String>,
+        /// Optional opaque process-local admission reconciliation key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_request_key: Option<String>,
     },
     PtyInputBytes {
         ticket_id: String,

@@ -41,6 +41,7 @@ fn create_ticket_preserves_parent_and_accepts_a_root_ticket() {
                 base_branch: "main".into(),
                 prompt: "Run the tests and report the result.".into(),
                 parent_id: parent_id.map(str::to_owned),
+                client_request_key: None,
             },
             wire.clone(),
         );

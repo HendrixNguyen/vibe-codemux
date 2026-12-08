@@ -153,6 +153,96 @@ async fn create_ticket_on_normal_daemon_returns_success() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn disconnected_create_reconciles_without_another_worker() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("state");
+    let workspace = root.join("project");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    let binary = serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!("[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'create_prompt_fixture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n")).unwrap();
+    std::fs::write(
+        workspace.join(".fleet/config.toml"),
+        "max_concurrent_workers = 2\n",
+    )
+    .unwrap();
+    let repo = git2::Repository::init(&workspace).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+        .unwrap();
+    let output = daemon_command(&endpoint, &state)
+        .args(["--run-for", "60", "--trusted-repo"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let request = serde_json::json!({"protocol_version":1,"request":"create_ticket","title":"fixture","harness_id":"fixture","base_branch":"main","prompt":"secret","client_request_key":"opaque-1"});
+    let mut client = connect(&endpoint.name).await;
+    client
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    timeout(DEADLINE, async {
+        while repo.worktrees().unwrap().is_empty() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(client);
+    let reply = timeout(DEADLINE, async {
+        loop {
+            let reply = session_request(&endpoint, request.clone()).await;
+            if reply["code"] != "busy" {
+                break reply;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply["response"], "ok", "{reply}");
+    let again = session_request(&endpoint, request.clone()).await;
+    assert_eq!(again, reply);
+    let mut mismatch = request;
+    mismatch["prompt"] = "different".into();
+    assert_eq!(
+        session_request(&endpoint, mismatch).await["code"],
+        "invalid_request"
+    );
+    let mut invalid = serde_json::json!({"protocol_version":1,"request":"create_ticket","title":"fixture","harness_id":"fixture","base_branch":"main","prompt":"secret","client_request_key":""});
+    assert_eq!(
+        session_request(&endpoint, invalid.clone()).await["code"],
+        "invalid_request"
+    );
+    invalid["client_request_key"] = "x".repeat(129).into();
+    assert_eq!(
+        session_request(&endpoint, invalid).await["code"],
+        "invalid_request"
+    );
+    assert_eq!(repo.worktrees().unwrap().len(), 1);
+    assert!(
+        !std::fs::read_to_string(state.join("daemon.log"))
+            .unwrap()
+            .contains("secret")
+    );
+}
+
 #[tokio::test]
 async fn failed_create_ticket_preserves_existing_worktree() {
     let endpoint = Endpoint::private();
@@ -198,11 +288,43 @@ async fn failed_create_ticket_preserves_existing_worktree() {
         &endpoint,
         serde_json::json!({
             "protocol_version": 1, "request": "create_ticket", "title": "fixture",
-            "harness_id": "fixture", "base_branch": "main", "prompt": "failed start"
+            "harness_id": "fixture", "base_branch": "main", "prompt": "failed start", "client_request_key": "failed-key"
         }),
     )
     .await;
     assert_eq!(reply["response"], "error", "{reply}");
+    let retry = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+        "harness_id": "fixture", "base_branch": "main", "prompt": "failed start", "client_request_key": "failed-key"
+    })).await;
+    assert_eq!(retry, reply);
+    // Admission failures occupy receipts too; no key is silently evicted at capacity.
+    for n in 0..255 {
+        let result = session_request(&endpoint, serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+            "harness_id": "unknown", "base_branch": "main", "prompt": "x", "client_request_key": format!("key-{n}")
+        })).await;
+        assert_eq!(result["code"], "invalid_request", "{n}: {result}");
+    }
+    let full = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+        "harness_id": "unknown", "base_branch": "main", "prompt": "x", "client_request_key": "overflow"
+    })).await;
+    assert_eq!(full["code"], "busy");
+    let retained = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+        "harness_id": "fixture", "base_branch": "main", "prompt": "failed start", "client_request_key": "failed-key"
+    })).await;
+    assert_eq!(retained, reply);
+    let unkeyed = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+            "harness_id": "unknown", "base_branch": "main", "prompt": "x"
+        }),
+    )
+    .await;
+    assert_eq!(unkeyed["code"], "invalid_request");
     assert_eq!(
         std::fs::read_to_string(existing.path.join("keep")).unwrap(),
         "untouched"
