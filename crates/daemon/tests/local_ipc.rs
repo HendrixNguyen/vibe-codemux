@@ -153,7 +153,6 @@ async fn create_ticket_on_normal_daemon_returns_success() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn disconnected_create_reconciles_without_another_worker() {
     let endpoint = Endpoint::private();
@@ -236,6 +235,17 @@ async fn disconnected_create_reconciles_without_another_worker() {
         "invalid_request"
     );
     assert_eq!(repo.worktrees().unwrap().len(), 1);
+    let id = reply["ticket_id"].as_str().unwrap();
+    let worktree = repo.find_worktree(id).unwrap();
+    let marker = worktree.path().join("received-prompt");
+    timeout(DEADLINE, async {
+        while !marker.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "secret");
     assert!(
         !std::fs::read_to_string(state.join("daemon.log"))
             .unwrap()
@@ -350,7 +360,6 @@ async fn failed_create_ticket_preserves_existing_worktree() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 #[ignore = "direct harness subprocess fixture"]
 fn create_prompt_fixture() {
