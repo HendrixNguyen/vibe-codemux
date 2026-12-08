@@ -123,6 +123,155 @@ fn interactive_worker_fixture() {
     assert_eq!(worker_dimensions(), (36, 109));
 }
 
+#[test]
+#[ignore = "AFM-23 compatible retry worker fixture"]
+fn retry_worker_fixture() {
+    use std::io::Write;
+    assert_eq!(std::env::var("FLEET_TICKET_ID").unwrap(), "T-25");
+    assert_eq!(
+        std::fs::read_to_string("workspace-marker").unwrap(),
+        "isolated"
+    );
+    if std::env::var_os("FLEET_RETRY").is_some() {
+        if std::path::Path::new("no-retry-ready").exists() {
+            return;
+        }
+        println!("\nFLEET_RETRY_READY_V1");
+        std::io::stdout().flush().unwrap();
+        let mut feedback = String::new();
+        std::io::stdin().read_line(&mut feedback).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&feedback).unwrap();
+        assert!(
+            parsed["feedback"]
+                .as_str()
+                .unwrap()
+                .contains("fixture verification failure")
+        );
+        std::fs::write("retry-received", feedback).unwrap();
+    } else {
+        while !std::path::Path::new("client-ready").exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+#[ignore = "AFM-23 verifier fixture"]
+fn retry_verifier_fixture() {
+    assert!(
+        std::path::Path::new("retry-received").exists()
+            && !std::path::Path::new("retry-always-fails").exists(),
+        "fixture verification failure"
+    );
+}
+
+#[tokio::test]
+async fn verifier_failure_relaunches_compatible_worker_on_same_ticket() {
+    exercise_retry(None, "ReadyToMerge", true).await;
+}
+
+#[tokio::test]
+async fn verifier_retry_exhaustion_marks_ticket_failed() {
+    exercise_retry(Some("retry-always-fails"), "Failed", true).await;
+}
+
+#[tokio::test]
+async fn worker_without_ready_handshake_does_not_resume() {
+    exercise_retry(Some("no-retry-ready"), "Failed", false).await;
+}
+
+async fn exercise_retry(mode: Option<&str>, terminal: &str, delivered: bool) {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("daemon-state");
+    let workspace = root.join("ticket-workspace");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    std::fs::write(workspace.join("workspace-marker"), "isolated").unwrap();
+    if let Some(mode) = mode {
+        std::fs::write(workspace.join(mode), "fixture").unwrap();
+    }
+    let binary = std::env::current_exe().unwrap();
+    let quoted = serde_json::to_string(binary.to_str().unwrap()).unwrap();
+    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
+        "[harnesses.fixture]\nbinary = {quoted}\ninteractive_args = ['--ignored', '--exact', 'retry_worker_fixture', '--nocapture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+    )).unwrap();
+    std::fs::write(workspace.join(".fleet/config.toml"), format!(
+        "verify_cmd = '''{quoted} --ignored --exact retry_verifier_fixture --nocapture'''\nretry_max = 1\nretry_protocol = 'fleet-pty-v1'\n"
+    )).unwrap();
+    std::fs::write(
+        workspace.join(".gitignore"),
+        "client-ready\nretry-received\nretry-always-fails\nno-retry-ready\n",
+    )
+    .unwrap();
+    let _repo = fixture_ticket_repo(&workspace);
+    let output = daemon_command(&endpoint, &state)
+        .args([
+            "--run-for",
+            "30",
+            "--ticket",
+            "T-25",
+            "--harness",
+            "fixture",
+            "--workspace",
+        ])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let mut events = connect(&endpoint.name).await;
+    expect_lane(&mut events, "Working").await;
+    std::fs::write(workspace.join("client-ready"), "ready").unwrap();
+    let mut lanes = Vec::new();
+    let mut attempts = Vec::new();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let mut line = String::new();
+            assert_ne!(events.read_line(&mut line).await.unwrap(), 0);
+            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if event["event"] == "ticket_updated" {
+                assert_eq!(event["ticket"]["id"], "T-25");
+                let lane = event["ticket"]["lane"]["type"].as_str().unwrap();
+                lanes.push(lane.to_owned());
+                assert_ne!(lane, "NeedsYou", "retry must not duplicate approval");
+                match lane {
+                    "InReview" => {
+                        attempts.push(event["ticket"]["lane"]["attempt"].as_u64().unwrap())
+                    }
+                    "ReadyToMerge" | "Failed" => {
+                        assert_eq!(lane, terminal, "unexpected terminal result: {event}");
+                        if mode == Some("retry-always-fails") {
+                            assert!(
+                                event["ticket"]["lane"]["error"]
+                                    .as_str()
+                                    .unwrap()
+                                    .contains("exhausted")
+                            );
+                        }
+                        break;
+                    }
+                    _ => (),
+                }
+            }
+        }
+    })
+    .await
+    .expect("retry should publish a terminal result");
+    assert_eq!(attempts, if delivered { vec![1, 2] } else { vec![1] });
+    assert_eq!(
+        lanes.iter().any(|lane| lane == "Working"),
+        delivered,
+        "{lanes:?}"
+    );
+    assert_eq!(workspace.join("retry-received").exists(), delivered);
+}
+
 #[cfg(unix)]
 fn worker_dimensions() -> (u16, u16) {
     let size = rustix::termios::tcgetwinsize(std::io::stdout()).unwrap();

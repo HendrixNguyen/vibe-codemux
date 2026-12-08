@@ -12,16 +12,57 @@ use core_protocol::{
 use daemon::local_ipc::EventPublisher;
 use git2::{BranchType, Oid, Repository, StatusOptions};
 use state_engine::{Event, Transition, transition};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const VERIFY_DEADLINE: Duration = Duration::from_secs(300);
+const OUTPUT_DRAIN_DEADLINE: Duration = Duration::from_millis(500);
+const OUTPUT_LIMIT: usize = 2048;
+
+// Always drain both pipes concurrently, including after the capture limit, so
+// a verbose verifier cannot block on a full pipe. Abort on cancellation as
+// descendants may retain the pipe indefinitely.
+struct OutputCapture(JoinHandle<io::Result<Vec<u8>>>);
+
+impl OutputCapture {
+    fn start(mut stream: impl AsyncRead + Unpin + Send + 'static) -> Self {
+        Self(tokio::spawn(async move {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok(captured);
+                }
+                let remaining = OUTPUT_LIMIT - captured.len();
+                captured.extend_from_slice(&buf[..n.min(remaining)]);
+            }
+        }))
+    }
+
+    async fn finish(&mut self) -> Vec<u8> {
+        match timeout(OUTPUT_DRAIN_DEADLINE, &mut self.0).await {
+            Ok(Ok(Ok(bytes))) => bytes,
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl Drop for OutputCapture {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 pub(super) struct Lanes {
     workspace: PathBuf,
     base: String,
     verifier: Vec<String>,
     ticket: TaskTicket,
+    verification_attempts: u8,
+    retry_max: u8,
     attempted_prompt: Option<String>,
     delivered_row: Option<usize>,
 }
@@ -34,6 +75,8 @@ impl Lanes {
             base: String::new(),
             verifier: vec![],
             ticket: new_ticket("T-23", "fixture", "ticket".into()),
+            verification_attempts: 0,
+            retry_max: 0,
             attempted_prompt: None,
             delivered_row: None,
         }
@@ -55,6 +98,8 @@ impl Lanes {
             base: config.base_branch,
             verifier,
             ticket: new_ticket(ticket, harness, branch_name),
+            verification_attempts: 0,
+            retry_max: config.retry_max,
             attempted_prompt: None,
             delivered_row: None,
         }))
@@ -164,12 +209,26 @@ impl Lanes {
         self.publish(events)
     }
 
+    pub(super) fn retries_enabled(&self) -> bool {
+        self.retry_max > 0
+    }
+
+    pub(super) fn retry_delivered(
+        &mut self,
+        decision: Transition,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        self.attempted_prompt = None;
+        self.delivered_row = None;
+        self.apply_transition(decision, events)
+    }
+
     pub(super) async fn complete(
-        mut self,
+        &mut self,
         exit: &PtyExitOutcome,
         events: &EventPublisher,
         shutdown: impl Future<Output = ()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Transition>> {
         if exit != &(PtyExitOutcome::Exited { code: 0 }) {
             return self.fail("worker did not exit successfully", events);
         }
@@ -186,13 +245,21 @@ impl Lanes {
             },
         };
         self.ticket.diff = before.diff;
-        let decision = transition(
+        let mut decision = transition(
             Some(&self.ticket.lane),
             &Event::AgentFinished {
                 verifier: "project verify_cmd".into(),
             },
         )
         .ok_or_else(|| io::Error::other("invalid lane before verification"))?;
+        let attempt = self
+            .verification_attempts
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("verification attempt counter exhausted"))?;
+        if let TicketLane::InReview { attempt: value, .. } = &mut decision.lane {
+            *value = attempt;
+        }
+        self.verification_attempts = attempt;
         self.apply_transition(decision, events)?;
         tokio::select! {
             biased;
@@ -204,14 +271,16 @@ impl Lanes {
             .current_dir(&self.workspace)
             .env("FLEET_TICKET_ID", &self.ticket.id)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
         {
             Ok(child) => child,
             Err(error) => return self.fail(&format!("cannot start verifier: {error}"), events),
         };
+        let mut stdout = OutputCapture::start(child.stdout.take().expect("piped stdout"));
+        let mut stderr = OutputCapture::start(child.stderr.take().expect("piped stderr"));
         let outcome = tokio::select! {
             biased;
             () = &mut shutdown => None,
@@ -230,7 +299,39 @@ impl Lanes {
                 return self.fail(&format!("cannot wait for verifier: {error}"), events);
             }
             Some(Ok(Ok(status))) if !status.success() => {
-                return self.fail(&format!("verification failed: {status}"), events);
+                let (out, err) = tokio::join!(stdout.finish(), stderr.finish());
+                if self.retry_max == 0 {
+                    return self.fail(&format!("verification failed: {status}"), events);
+                }
+                let feedback = format!(
+                    "Verifier {status}. stdout: {} stderr: {}",
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(&err),
+                );
+                let decision = transition(
+                    Some(&self.ticket.lane),
+                    &Event::VerificationFailed {
+                        feedback,
+                        max_retries: self.retry_max,
+                    },
+                )
+                .ok_or_else(|| io::Error::other("invalid lane after verifier failure"))?;
+                if !matches!(decision.effect, state_engine::Effect::ResumeWithFeedback(_)) {
+                    self.apply_transition(decision, events)?;
+                    return Ok(None);
+                }
+                let after = tokio::select! {
+                    biased;
+                    () = &mut shutdown => return self.fail("retry cancelled by daemon shutdown", events),
+                    inspection = self.inspect_async() => match inspection {
+                        Ok(diff) => diff,
+                        Err(error) => return self.fail(&error.to_string(), events),
+                    },
+                };
+                if before.head != after.head || before.base != after.base {
+                    return self.fail("branch or base changed during failed verification", events);
+                }
+                return Ok(Some(decision));
             }
             Some(Ok(Ok(_))) => (),
         }
@@ -255,7 +356,8 @@ impl Lanes {
             },
         )
         .ok_or_else(|| io::Error::other("invalid lane after verification"))?;
-        self.apply_transition(decision, events)
+        self.apply_transition(decision, events)?;
+        Ok(None)
     }
 
     async fn inspect_async(&self) -> io::Result<Candidate> {
@@ -269,11 +371,16 @@ impl Lanes {
             .map_err(io::Error::other)?
     }
 
-    fn fail(mut self, message: &str, events: &EventPublisher) -> io::Result<()> {
+    pub(super) fn fail(
+        &mut self,
+        message: &str,
+        events: &EventPublisher,
+    ) -> io::Result<Option<Transition>> {
         self.ticket.lane = TicketLane::Failed {
             error: message.chars().take(512).collect(),
         };
-        self.publish(events)
+        self.publish(events)?;
+        Ok(None)
     }
 }
 
@@ -367,4 +474,39 @@ fn inspect(workspace: &Path, base: &str, expected_branch: &str) -> io::Result<Ca
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn capture_drains_beyond_limit_and_bounds_retained_output() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut capture = OutputCapture::start(reader);
+        let write = tokio::spawn(async move {
+            writer
+                .write_all(&vec![b'x'; OUTPUT_LIMIT * 8])
+                .await
+                .unwrap();
+        });
+        timeout(Duration::from_secs(2), write)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(capture.finish().await, vec![b'x'; OUTPUT_LIMIT]);
+    }
+
+    #[tokio::test]
+    async fn capture_does_not_wait_forever_for_inherited_pipe() {
+        let (_writer, reader) = tokio::io::duplex(64);
+        let mut capture = OutputCapture::start(reader);
+        assert!(
+            timeout(Duration::from_secs(2), capture.finish())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

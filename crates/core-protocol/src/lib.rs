@@ -11,7 +11,7 @@ pub use control::{
     ClientRequest, ControlMessage, ControlReply, PROTOCOL_VERSION, PtyExitOutcome, RequestError,
     ServerEvent, TriageAction,
 };
-pub use project_config::{ProjectConfig, ProjectConfigError};
+pub use project_config::{ProjectConfig, ProjectConfigError, RetryProtocol};
 pub use ticket::{
     CostTier, DiffFile, HarnessProfile, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
 };

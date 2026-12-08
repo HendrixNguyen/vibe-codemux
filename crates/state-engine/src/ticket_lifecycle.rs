@@ -17,6 +17,8 @@ pub enum Event {
     },
     VerificationFailed {
         feedback: String,
+        /// Additional retries after the initial verification. The u8 wire
+        /// attempt counter caps this at 254 retries.
         max_retries: u8,
     },
     VerificationPassed {
@@ -32,6 +34,9 @@ pub enum Effect {
     StartSession,
     Alert,
     WritePty(Vec<u8>),
+    /// Deliver to an explicitly compatible resume adapter, never an arbitrary PTY prompt.
+    /// Planning this effect does not establish that such an adapter exists.
+    ResumeWithFeedback(Vec<u8>),
     StartVerification,
     ReadyToMerge,
     Merge,
@@ -123,7 +128,22 @@ pub fn transition(lane: Option<&TicketLane>, event: &Event) -> Option<Transition
                 feedback,
                 max_retries,
             },
-        ) if attempt < max_retries => (working(), Effect::WritePty(feedback.as_bytes().to_vec())),
+        ) if *attempt <= *max_retries && *attempt < u8::MAX => {
+            let mut end = feedback.len().min(4096);
+            while !feedback.is_char_boundary(end) {
+                end -= 1;
+            }
+            (
+                working(),
+                Effect::ResumeWithFeedback(feedback.as_bytes()[..end].to_vec()),
+            )
+        }
+        (Some(L::InReview { .. }), Event::VerificationFailed { .. }) => (
+            L::Failed {
+                error: "verification retries exhausted".into(),
+            },
+            Effect::None,
+        ),
         (
             Some(L::InReview { .. }),
             Event::VerificationPassed {

@@ -26,6 +26,25 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 const EXIT_DRAIN: Duration = Duration::from_millis(500);
 const REAP_DEADLINE: Duration = Duration::from_secs(4);
 const PROMPT_QUIET: Duration = Duration::from_millis(1500);
+const RETRY_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+const RETRY_HANDSHAKE_OUTPUT_LIMIT: usize = 64 * 1024;
+
+struct RetryWorker {
+    workspace: PathBuf,
+    harness: String,
+    binary: String,
+    arguments: Vec<String>,
+}
+
+impl RetryWorker {
+    fn command(&self) -> PtyCommand {
+        let mut command = PtyCommand::new(&self.binary);
+        command.args(&self.arguments);
+        command.env("FLEET_RETRY", "1");
+        set_workspace(&mut command, &self.workspace);
+        command
+    }
+}
 
 pub struct SessionOptions {
     pub(crate) workspace: PathBuf,
@@ -44,6 +63,7 @@ pub struct TicketSession {
     watched_ticket: Option<TaskTicket>,
     watcher: Option<Watcher>,
     updates: Option<watch::Receiver<Option<DiffStats>>>,
+    retry: Option<RetryWorker>,
     #[cfg(test)]
     fail_after_prefix: std::cell::Cell<bool>,
     #[cfg(test)]
@@ -71,31 +91,52 @@ impl TicketSession {
             ));
         }
         let lanes = Lanes::load(&workspace, &options.ticket, &options.harness)?;
+        let retry = lanes
+            .as_ref()
+            .filter(|lanes| lanes.retries_enabled())
+            .map(|_| RetryWorker {
+                workspace: workspace.clone(),
+                harness: options.harness.clone(),
+                binary: harness.binary.clone(),
+                arguments: harness.interactive_args.clone(),
+            });
         let mut command = PtyCommand::new(&harness.binary);
         command.args(&harness.interactive_args);
         set_workspace(&mut command, &workspace);
+        let mut session = Self::spawn_worker(&options.ticket, registry, command)?;
+        session.lanes = lanes;
+        session.retry = retry;
+        Ok(session)
+    }
+
+    fn spawn_worker(
+        ticket: &str,
+        registry: ViewportRegistry,
+        command: PtyCommand,
+    ) -> io::Result<Self> {
         let size = PtySize::default();
-        let viewport = registry.register(&options.ticket, size.rows, size.cols)?;
+        let viewport = registry.register(ticket, size.rows, size.cols)?;
         let (exit, exits) = mpsc::unbounded_channel();
-        match PtySession::spawn(&options.ticket, command, size, exit) {
+        match PtySession::spawn(ticket, command, size, exit) {
             Ok(pty) => Ok(Self {
-                ticket: options.ticket.clone(),
+                ticket: ticket.to_owned(),
                 pty,
                 registry,
                 viewport,
                 exits,
                 exit: None,
-                lanes,
+                lanes: None,
                 watched_ticket: None,
                 watcher: None,
                 updates: None,
+                retry: None,
                 #[cfg(test)]
                 fail_after_prefix: std::cell::Cell::new(false),
                 #[cfg(test)]
                 write_calls: std::cell::Cell::new(0),
             }),
             Err(error) => {
-                registry.retire(&options.ticket, &viewport)?;
+                registry.retire(ticket, &viewport)?;
                 Err(error)
             }
         }
@@ -151,73 +192,174 @@ impl TicketSession {
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
         tokio::pin!(shutdown);
-        let initial = self
-            .updates
-            .as_mut()
-            .and_then(|updates| *updates.borrow_and_update());
-        let published = if let Some(stats) = initial {
-            self.publish_diff(stats, &events)
-        } else {
-            self.lanes
-                .as_ref()
-                .map_or(Ok(()), |lanes| lanes.publish(&events))
-        };
-        let result = match published {
-            Ok(()) => tokio::select! {
-                biased;
-                () = &mut shutdown => Ok(false),
-                result = self.pump(&mut commands, &events) => result.map(|()| true),
-            },
-            Err(error) => Err(error),
-        };
-        commands.close();
-        let final_registration = if matches!(&result, Ok(true)) {
-            // A successful pump has already received the worker exit. The
-            // last edit can precede it by less than the watcher's debounce.
-            self.watcher
-                .as_ref()
-                .and_then(|watcher| watcher.registration(&self.ticket).cloned())
-        } else {
-            None
-        };
-        let watcher_stopped = self.stop_watcher().await;
-        let final_update = if let Some(registration) = final_registration {
-            match tokio::task::spawn_blocking(move || registration.scan()).await {
-                Ok(Ok(stats)) => self.publish_diff(stats, &events),
-                // Like the watcher, preserve the last valid diff on a scan error.
-                Ok(Err(_)) => Ok(()),
-                Err(error) => Err(io::Error::other(error)),
+        loop {
+            let initial = self
+                .updates
+                .as_mut()
+                .and_then(|updates| *updates.borrow_and_update());
+            let published = if let Some(stats) = initial {
+                self.publish_diff(stats, &events)
+            } else {
+                self.lanes
+                    .as_ref()
+                    .map_or(Ok(()), |lanes| lanes.publish(&events))
+            };
+            let result = match published {
+                Ok(()) => tokio::select! {
+                    biased;
+                    () = &mut shutdown => Ok(false),
+                    result = self.pump(&mut commands, &events) => result.map(|()| true),
+                },
+                Err(error) => Err(error),
+            };
+            if self.retry.is_none() {
+                commands.close();
             }
-        } else {
-            Ok(())
-        };
-        let lanes = self.lanes.take();
-        let reaped = self.finish().await;
-        watcher_stopped?;
-        final_update?;
-        match result {
-            Ok(true) => {
-                let event = reaped?;
-                events.publish(ServerEvent::PtyExited {
-                    ticket_id: event.ticket_id,
-                    outcome: event.outcome.clone(),
-                })?;
-                if let Some(lanes) = lanes {
-                    lanes
-                        .complete(&event.outcome, &events, &mut shutdown)
-                        .await?;
+            let final_registration = if matches!(&result, Ok(true)) {
+                // A successful pump has already received the worker exit. The
+                // last edit can precede it by less than the watcher's debounce.
+                self.watcher
+                    .as_ref()
+                    .and_then(|watcher| watcher.registration(&self.ticket).cloned())
+            } else {
+                None
+            };
+            let watcher_stopped = self.stop_watcher().await;
+            let final_update = if let Some(registration) = final_registration.clone() {
+                match tokio::task::spawn_blocking(move || registration.scan()).await {
+                    Ok(Ok(stats)) => self.publish_diff(stats, &events),
+                    // Like the watcher, preserve the last valid diff on a scan error.
+                    Ok(Err(_)) => Ok(()),
+                    Err(error) => Err(io::Error::other(error)),
                 }
+            } else {
                 Ok(())
+            };
+            let lanes = self.lanes.take();
+            let retry = self.retry.take();
+            let registry = self.registry.clone();
+            let reaped = self.finish().await;
+            watcher_stopped?;
+            final_update?;
+            match result {
+                Ok(true) => {
+                    let event = reaped?;
+                    events.publish(ServerEvent::PtyExited {
+                        ticket_id: event.ticket_id.clone(),
+                        outcome: event.outcome.clone(),
+                    })?;
+                    let Some(mut lanes) = lanes else {
+                        return Ok(());
+                    };
+                    let Some(decision) = lanes
+                        .complete(&event.outcome, &events, &mut shutdown)
+                        .await?
+                    else {
+                        return Ok(());
+                    };
+                    let (Some(retry), state_engine::Effect::ResumeWithFeedback(feedback)) =
+                        (retry, &decision.effect)
+                    else {
+                        return Err(io::Error::other("missing configured retry worker"));
+                    };
+                    let mut next =
+                        match Self::spawn_worker(&event.ticket_id, registry, retry.command()) {
+                            Ok(session) => session,
+                            Err(_) => {
+                                lanes.fail("cannot relaunch configured retry worker", &events)?;
+                                return Ok(());
+                            }
+                        };
+                    let delivery = tokio::select! {
+                        biased;
+                        () = &mut shutdown => Err(io::Error::new(io::ErrorKind::Interrupted, "retry cancelled by daemon shutdown")),
+                        result = next.deliver_retry_feedback(feedback) => result,
+                    };
+                    if let Err(error) = delivery {
+                        let cleanup = next.cancel().await;
+                        lanes.fail(
+                            &format!("worker retry did not receive feedback: {error}"),
+                            &events,
+                        )?;
+                        return cleanup;
+                    }
+                    next.lanes = Some(lanes);
+                    if let Some(registration) = final_registration
+                        && let Err(error) = next.watch(registration, &retry.harness).await
+                    {
+                        let lane = next.lanes.as_mut().expect("retained retry lane");
+                        let publication =
+                            lane.fail("cannot reattach worktree watcher for retry", &events);
+                        next.cancel().await?;
+                        publication?;
+                        return Err(error);
+                    }
+                    let published = next
+                        .lanes
+                        .as_mut()
+                        .expect("retained retry lane")
+                        .retry_delivered(decision, &events);
+                    if let Err(error) = published {
+                        next.cancel().await?;
+                        return Err(error);
+                    }
+                    next.retry = Some(retry);
+                    self = next;
+                }
+                Ok(false) => return check_shutdown(reaped?),
+                Err(error) => {
+                    return match reaped.and_then(check_shutdown) {
+                        Ok(()) => Err(error),
+                        Err(cleanup) => Err(io::Error::new(
+                            error.kind(),
+                            format!("{error}; session cleanup: {cleanup}"),
+                        )),
+                    };
+                }
             }
-            Ok(false) => check_shutdown(reaped?),
-            Err(error) => match reaped.and_then(check_shutdown) {
-                Ok(()) => Err(error),
-                Err(cleanup) => Err(io::Error::new(
-                    error.kind(),
-                    format!("{error}; session cleanup: {cleanup}"),
-                )),
-            },
         }
+    }
+
+    async fn deliver_retry_feedback(&self, feedback: &[u8]) -> io::Result<()> {
+        timeout(RETRY_HANDSHAKE_DEADLINE, async {
+            let mut output = [0; 4096];
+            let mut total = 0;
+            loop {
+                let count = self.pty.read(&mut output).await?;
+                if count == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "retry worker exited before READY",
+                    ));
+                }
+                total += count;
+                if total > RETRY_HANDSHAKE_OUTPUT_LIMIT {
+                    return Err(io::Error::other(
+                        "retry handshake output exceeded the limit",
+                    ));
+                }
+                self.viewport.feed(&output[..count])?;
+                if self.viewport.last_nonblank_row()?.as_deref().map(str::trim)
+                    == Some("FLEET_RETRY_READY_V1")
+                {
+                    break;
+                }
+            }
+            // JSON line framing prevents verifier output from injecting PTY
+            // control characters or multiple submissions. The opt-in adapter
+            // interprets the feedback field as data, not a command.
+            let feedback: String = String::from_utf8_lossy(feedback)
+                .chars()
+                .take(700)
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            let mut line = serde_json::to_vec(&serde_json::json!({"feedback": feedback}))
+                .map_err(io::Error::other)?;
+            line.push(b'\r');
+            self.pty.write_all(&line).await
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "retry handshake timed out"))?
     }
 
     /// Also used if daemon initialization fails after starting this session.
@@ -469,6 +611,7 @@ mod tests {
             watched_ticket: None,
             watcher: None,
             updates: None,
+            retry: None,
             fail_after_prefix: std::cell::Cell::new(true),
             write_calls: std::cell::Cell::new(0),
         };

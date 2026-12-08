@@ -21,6 +21,8 @@ fn missing_project_config_uses_safe_defaults() {
     assert_eq!(config.max_depth, 1);
     assert_eq!(config.max_concurrent_workers, 5);
     assert_eq!(config.verify_cmd, None);
+    assert_eq!(config.retry_max, 0);
+    assert_eq!(config.retry_protocol, None);
     assert!(config.junction_paths.is_empty());
 }
 
@@ -77,6 +79,33 @@ fn invalid_toml_and_misspelled_limits_fail_instead_of_defaulting() {
         assert!(error.to_string().contains(&path.display().to_string()));
         assert!(error.to_string().contains("line 2"));
     }
+}
+
+#[test]
+fn retry_settings_require_a_supported_protocol_and_verifier() {
+    for invalid in [
+        "retry_max = 1",
+        "verify_cmd = 'cargo test'\nretry_max = 1",
+        "verify_cmd = '  '\nretry_max = 1\nretry_protocol = 'fleet-pty-v1'",
+        "verify_cmd = 'cargo test'\nretry_max = 255\nretry_protocol = 'fleet-pty-v1'",
+        "verify_cmd = 'cargo test'\nretry_max = 1\nretry_protocol = 'other'",
+        "retry_max = -1",
+    ] {
+        let repo = tempfile::tempdir().unwrap();
+        write_config(repo.path(), invalid);
+        assert!(ProjectConfig::load(repo.path()).is_err(), "{invalid}");
+    }
+    let repo = tempfile::tempdir().unwrap();
+    write_config(
+        repo.path(),
+        "verify_cmd = 'cargo test'\nretry_max = 254\nretry_protocol = 'fleet-pty-v1'",
+    );
+    let config = ProjectConfig::load(repo.path()).unwrap();
+    assert_eq!(config.retry_max, 254);
+    assert_eq!(
+        config.retry_protocol,
+        Some(super::RetryProtocol::FleetPtyV1)
+    );
 }
 
 #[test]
