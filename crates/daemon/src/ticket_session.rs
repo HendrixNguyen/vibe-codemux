@@ -292,7 +292,7 @@ impl TicketSession {
                 }
                 command = commands.recv(), if !commands.is_closed() => {
                     if let Some(RoutedRequest { request, reply }) = command && !reply.is_closed() {
-                        let approving = matches!(request, ClientRequest::TriageAction { action: TriageAction::ApproveTool, .. });
+                        let approving = matches!(request, ClientRequest::TriageAction { action: TriageAction::ApprovePrompt(_), .. });
                         let result = if self.exit.is_some() || eof {
                             Err(RequestError::NotFound)
                         } else {
@@ -364,8 +364,12 @@ impl TicketSession {
                     .map_err(|_| RequestError::SessionIo)
             }
             ClientRequest::TriageAction {
-                ticket_id,
                 action: TriageAction::ApproveTool,
+                ..
+            } => Err(RequestError::InvalidRequest),
+            ClientRequest::TriageAction {
+                ticket_id,
+                action: TriageAction::ApprovePrompt(prompt_id),
             } => {
                 if ticket_id != &self.ticket {
                     return Err(RequestError::NotFound);
@@ -384,7 +388,9 @@ impl TicketSession {
                     )
                     .map_err(|_| RequestError::SessionIo)?;
                 let (row, _) = visible.ok_or(RequestError::InvalidRequest)?;
-                let decision = lanes.approval().ok_or(RequestError::InvalidRequest)?;
+                let decision = lanes
+                    .approval(&prompt_id)
+                    .ok_or(RequestError::InvalidRequest)?;
                 let state_engine::Effect::WritePty(bytes) = &decision.effect else {
                     return Err(RequestError::SessionIo);
                 };
@@ -458,6 +464,7 @@ mod tests {
             .observe_prompt(viewport.last_nonblank_row_with_index().unwrap(), &events)
             .unwrap();
         assert!(lanes.awaiting_approval());
+        let first_prompt = lanes.prompt_id().unwrap().to_owned();
         let mut session = TicketSession {
             ticket: "T-23".into(),
             pty,
@@ -474,7 +481,7 @@ mod tests {
         };
         let request = ClientRequest::TriageAction {
             ticket_id: "T-23".into(),
-            action: TriageAction::ApproveTool,
+            action: TriageAction::ApprovePrompt(first_prompt),
         };
         assert!(matches!(
             session.apply(request.clone(), &events).await,
@@ -493,8 +500,17 @@ mod tests {
             .invalidate_changed_prompt(line.as_ref().map(|(_, text)| text.as_str()), &events)
             .unwrap();
         lanes.observe_prompt(line, &events).unwrap();
+        let replacement = ClientRequest::TriageAction {
+            ticket_id: "T-23".into(),
+            action: TriageAction::ApprovePrompt(lanes.prompt_id().unwrap().to_owned()),
+        };
         session.fail_after_prefix.set(false);
-        assert!(session.apply(request.clone(), &events).await.is_ok());
+        assert!(matches!(
+            session.apply(request, &events).await,
+            Err(RequestError::InvalidRequest)
+        ));
+        assert_eq!(session.write_calls.get(), 1);
+        assert!(session.apply(replacement.clone(), &events).await.is_ok());
         // Re-observing the same visible prompt is not a new approval.
         let line = session.viewport.last_nonblank_row_with_index().unwrap();
         session
@@ -504,7 +520,7 @@ mod tests {
             .observe_prompt(line, &events)
             .unwrap();
         assert!(matches!(
-            session.apply(request, &events).await,
+            session.apply(replacement, &events).await,
             Err(RequestError::InvalidRequest)
         ));
         assert_eq!(

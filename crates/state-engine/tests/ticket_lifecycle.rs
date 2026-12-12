@@ -8,6 +8,7 @@ fn working() -> TicketLane {
 }
 fn needs() -> TicketLane {
     TicketLane::NeedsYou {
+        prompt_id: None,
         reason: "Allow?".into(),
         pending_command: None,
     }

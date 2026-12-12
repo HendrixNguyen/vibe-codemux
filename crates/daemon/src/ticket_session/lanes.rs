@@ -4,7 +4,8 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use core_protocol::{
     ProjectConfig, PtyExitOutcome, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
@@ -14,6 +15,8 @@ use git2::{BranchType, Oid, Repository, StatusOptions};
 use state_engine::{Event, Transition, transition};
 use tokio::process::Command;
 use tokio::time::timeout;
+
+static PROMPT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const VERIFY_DEADLINE: Duration = Duration::from_secs(300);
 
@@ -27,7 +30,7 @@ pub(super) struct Lanes {
 }
 
 impl Lanes {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn fixture() -> Self {
         Self {
             workspace: PathBuf::new(),
@@ -131,7 +134,17 @@ impl Lanes {
         Ok(())
     }
 
-    pub(super) fn approval(&mut self) -> Option<Transition> {
+    pub(super) fn prompt_id(&self) -> Option<&str> {
+        match &self.ticket.lane {
+            TicketLane::NeedsYou { prompt_id, .. } => prompt_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn approval(&mut self, prompt_id: &str) -> Option<Transition> {
+        if self.prompt_id() != Some(prompt_id) {
+            return None;
+        }
         let TicketLane::NeedsYou { reason, .. } = &self.ticket.lane else {
             return None;
         };
@@ -157,9 +170,17 @@ impl Lanes {
 
     pub(super) fn apply_transition(
         &mut self,
-        decision: Transition,
+        mut decision: Transition,
         events: &EventPublisher,
     ) -> io::Result<()> {
+        if let TicketLane::NeedsYou { prompt_id, .. } = &mut decision.lane {
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let sequence = PROMPT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            *prompt_id = Some(format!("{time}-{}-{sequence}", std::process::id()));
+        }
         self.ticket.lane = decision.lane;
         self.publish(events)
     }

@@ -99,6 +99,7 @@ pub fn transition(lane: Option<&TicketLane>, event: &Event) -> Option<Transition
         ) => (
             L::NeedsYou {
                 reason: reason.clone(),
+                prompt_id: None,
                 pending_command: pending_command.clone(),
             },
             Effect::Alert,
