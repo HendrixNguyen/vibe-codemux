@@ -12,7 +12,6 @@ use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket};
 use rustix::process::geteuid;
 
-pub const DEFAULT_ENDPOINT: &str = "/tmp/agent-fleet.sock";
 pub(super) type Stream = tokio::Stream;
 
 pub(super) struct Listener {

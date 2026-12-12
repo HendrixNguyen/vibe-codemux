@@ -305,16 +305,21 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
 
 #[tokio::test]
 async fn normal_daemon_routes_interactive_pty_session() {
-    exercise_ticket_session(true).await;
+    exercise_ticket_session(true, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn failing_verification_never_marks_ticket_ready_to_merge() {
-    exercise_ticket_session(false).await;
+    exercise_ticket_session(false, false).await;
 }
 
-async fn exercise_ticket_session(verify_ok: bool) {
+#[tokio::test]
+async fn hook_permission_takes_priority_without_bypassing_pty_approval() {
+    exercise_ticket_session(true, true).await;
+}
+
+async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
     let endpoint = Endpoint::private();
     let root = endpoint._directory.path();
     let state = root.join("daemon-state");
@@ -395,6 +400,31 @@ async fn exercise_ticket_session(verify_ok: bool) {
     let _stop = Stop(&endpoint, &state);
     let mut events = connect(&endpoint.name).await;
     expect_lane(&mut events, "Working").await;
+    if use_hook {
+        for hook in [
+            serde_json::json!({"type": "pre_tool_use"}),
+            serde_json::json!({"type": "notification"}),
+            serde_json::json!({"type": "stop"}),
+        ] {
+            let response = session_request(&endpoint, serde_json::json!({
+                "protocol_version": 1, "request": "hook_notify", "ticket_id": "T-25", "hook": hook
+            })).await;
+            assert_eq!(response["response"], "ok", "{response}");
+        }
+        assert!(repo.find_reference("refs/tags/afm25-verified").is_err());
+        let started = std::time::Instant::now();
+        let response = session_request(&endpoint, serde_json::json!({
+            "protocol_version": 1, "request": "hook_notify", "ticket_id": "T-25",
+            "hook": {"type": "notification", "permission_reason": "Permission requested for Bash"}
+        })).await;
+        assert_eq!(response["response"], "ok", "{response}");
+        let lane = expect_lane(&mut events, "NeedsYou").await;
+        assert_eq!(lane["reason"], "Permission requested for Bash");
+        eprintln!(
+            "Hook permission reached the event stream in {:?}",
+            started.elapsed()
+        );
+    }
     let premature = session_request(&endpoint, serde_json::json!({
         "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_tool"}
     })).await;
@@ -437,7 +467,9 @@ async fn exercise_ticket_session(verify_ok: bool) {
     .await;
 
     eprintln!("Observed prompt over the viewport");
-    expect_lane(&mut events, "NeedsYou").await;
+    if !use_hook {
+        expect_lane(&mut events, "NeedsYou").await;
+    }
     let raw_approval = session_request(&endpoint, serde_json::json!({
         "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
     })).await;
@@ -488,6 +520,18 @@ async fn exercise_ticket_session(verify_ok: bool) {
     .await;
 
     eprintln!("Observed resized viewport");
+    if use_hook {
+        // The actual visible prompt is eventually eligible for guarded human
+        // approval. Its passive text must never supersede the explicit reason.
+        let replaced = timeout(Duration::from_millis(1750), events.fill_buf()).await;
+        assert!(
+            replaced.is_err(),
+            "passive scan overwrote the hook: {replaced:?}"
+        );
+        let mut subscriber = connect(&endpoint.name).await;
+        let lane = expect_lane(&mut subscriber, "NeedsYou").await;
+        assert_eq!(lane["reason"], "Permission requested for Bash");
+    }
     approve_tool(&endpoint, &mut events).await;
     if !verify_ok {
         expect_lane(&mut events, "NeedsYou").await;
@@ -527,7 +571,7 @@ async fn exercise_ticket_session(verify_ok: bool) {
     wait_for_daemon_unlock(&state).await;
 
     #[cfg(unix)]
-    if verify_ok {
+    if verify_ok && !use_hook {
         // Restart and stop while the worker is still waiting for input. The
         // daemon must not release its lock before the direct child is gone.
         std::fs::remove_file(workspace.join("worker-pid")).unwrap();
@@ -604,7 +648,7 @@ async fn approve_tool(endpoint: &Endpoint, events: &mut BufReader<Client>) {
     expect_lane(events, "Working").await;
 }
 
-async fn expect_lane(client: &mut BufReader<Client>, expected: &str) {
+async fn expect_lane(client: &mut BufReader<Client>, expected: &str) -> serde_json::Value {
     let mut line = String::new();
     timeout(DEADLINE, client.read_line(&mut line))
         .await
@@ -615,6 +659,7 @@ async fn expect_lane(client: &mut BufReader<Client>, expected: &str) {
     assert_eq!(event["ticket"]["id"], "T-25");
     assert_eq!(event["ticket"]["lane"]["type"], expected, "{event}");
     eprintln!("Observed ticket lane: {expected}");
+    event["ticket"]["lane"].clone()
 }
 
 async fn wait_for_daemon_unlock(state: &std::path::Path) {

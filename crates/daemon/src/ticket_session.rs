@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use core_protocol::{
-    ClientRequest, ControlReply, RequestError, ServerEvent, TaskTicket, TicketDiff, TriageAction,
+    ClientRequest, ControlReply, HookEvent, MAX_HOOK_REASON_BYTES, RequestError, ServerEvent,
+    TaskTicket, TicketDiff, TriageAction,
 };
 use daemon::diff_watcher::{DiffStats, Registration, Watcher};
 use daemon::load_harnesses;
@@ -293,6 +294,8 @@ impl TicketSession {
                 command = commands.recv(), if !commands.is_closed() => {
                     if let Some(RoutedRequest { request, reply }) = command && !reply.is_closed() {
                         let approving = matches!(request, ClientRequest::TriageAction { action: TriageAction::ApproveTool, .. });
+                        let hook_permission = matches!(request, ClientRequest::HookNotify { hook: HookEvent::Notification { permission_reason: Some(_) }, .. });
+                        let resized = matches!(request, ClientRequest::PtyResize { .. });
                         let result = if self.exit.is_some() || eof {
                             Err(RequestError::NotFound)
                         } else {
@@ -301,6 +304,12 @@ impl TicketSession {
                         if approving && result.is_ok() {
                             // Only output arriving after approval can arm a new prompt.
                             pending_scan = false;
+                        }
+                        if result.is_ok() && (hook_permission || resized && self.lanes.as_ref().is_some_and(Lanes::awaiting_hook_approval)) {
+                            // A hook can arrive after the last terminal frame. Verify
+                            // the visible prompt before allowing a human PTY approval.
+                            pending_scan = true;
+                            prompt.as_mut().reset(Instant::now() + PROMPT_QUIET);
                         }
                         let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok));
                     }
@@ -328,6 +337,30 @@ impl TicketSession {
         events: &EventPublisher,
     ) -> Result<(), RequestError> {
         match &request {
+            ClientRequest::HookNotify { ticket_id, hook } => {
+                if ticket_id != &self.ticket {
+                    return Err(RequestError::NotFound);
+                }
+                if let HookEvent::Notification {
+                    permission_reason: Some(reason),
+                } = hook
+                {
+                    if reason.trim().is_empty()
+                        || reason.len() > MAX_HOOK_REASON_BYTES
+                        || reason.chars().any(char::is_control)
+                    {
+                        return Err(RequestError::InvalidRequest);
+                    }
+                    self.lanes
+                        .as_mut()
+                        .ok_or(RequestError::UnsupportedRequest)?
+                        .observe_hook_permission(reason, events)
+                        .map_err(|_| RequestError::SessionIo)?;
+                }
+                // PreToolUse, generic notifications and Stop are advisory.
+                // Claude Stop marks a turn, not successful worker termination.
+                Ok(())
+            }
             ClientRequest::PtyInputBytes {
                 ticket_id,
                 raw_bytes,
@@ -383,8 +416,10 @@ impl TicketSession {
                         events,
                     )
                     .map_err(|_| RequestError::SessionIo)?;
-                let (row, _) = visible.ok_or(RequestError::InvalidRequest)?;
-                let decision = lanes.approval().ok_or(RequestError::InvalidRequest)?;
+                let visible = visible.ok_or(RequestError::InvalidRequest)?;
+                let decision = lanes
+                    .approval(&visible)
+                    .ok_or(RequestError::InvalidRequest)?;
                 let state_engine::Effect::WritePty(bytes) = &decision.effect else {
                     return Err(RequestError::SessionIo);
                 };
@@ -392,7 +427,7 @@ impl TicketSession {
                 self.lanes
                     .as_mut()
                     .unwrap()
-                    .approval_delivered(decision, row, events)
+                    .approval_delivered(decision, visible.0, events)
                     .map_err(|_| RequestError::SessionIo)
             }
             _ => Err(RequestError::UnsupportedRequest),

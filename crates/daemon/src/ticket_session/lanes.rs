@@ -24,6 +24,8 @@ pub(super) struct Lanes {
     ticket: TaskTicket,
     attempted_prompt: Option<String>,
     delivered_row: Option<usize>,
+    hook_pending: bool,
+    hook_prompt: Option<(usize, String)>,
 }
 
 impl Lanes {
@@ -36,6 +38,8 @@ impl Lanes {
             ticket: new_ticket("T-23", "fixture", "ticket".into()),
             attempted_prompt: None,
             delivered_row: None,
+            hook_pending: false,
+            hook_prompt: None,
         }
     }
 
@@ -57,6 +61,8 @@ impl Lanes {
             ticket: new_ticket(ticket, harness, branch_name),
             attempted_prompt: None,
             delivered_row: None,
+            hook_pending: false,
+            hook_prompt: None,
         }))
     }
 
@@ -79,6 +85,12 @@ impl Lanes {
         events: &EventPublisher,
     ) -> io::Result<()> {
         let text = line.as_ref().map(|(_, text)| text.trim());
+        if self.hook_pending {
+            // Passive output can corroborate a PTY approval, but it cannot
+            // replace a hook's reason or put the ticket back into Working.
+            self.hook_prompt = line.filter(|(_, text)| text.trim().ends_with("[y/N]"));
+            return Ok(());
+        }
         // Re-observing the spent prompt is not a new approval. An identical
         // prompt on another settled row can be new only after a full delivery;
         // never use movement alone to clear an uncertain write.
@@ -111,8 +123,38 @@ impl Lanes {
         Ok(())
     }
 
+    pub(super) fn observe_hook_permission(
+        &mut self,
+        reason: &str,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        if self.hook_pending {
+            return Ok(());
+        }
+        let replaced = transition(Some(&self.ticket.lane), &Event::PromptInvalidated);
+        let current = replaced
+            .as_ref()
+            .map_or(&self.ticket.lane, |step| &step.lane);
+        if let Some(decision) = transition(
+            Some(current),
+            &Event::Permission {
+                reason: reason.into(),
+                pending_command: None,
+            },
+        ) {
+            self.hook_pending = true;
+            self.hook_prompt = None;
+            self.apply_transition(decision, events)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn awaiting_approval(&self) -> bool {
         matches!(self.ticket.lane, TicketLane::NeedsYou { .. })
+    }
+
+    pub(super) fn awaiting_hook_approval(&self) -> bool {
+        self.hook_pending
     }
 
     /// Clear an old approval as soon as its prompt is no longer visible.
@@ -121,6 +163,16 @@ impl Lanes {
         line: Option<&str>,
         events: &EventPublisher,
     ) -> io::Result<()> {
+        if self.hook_pending {
+            if self
+                .hook_prompt
+                .as_ref()
+                .is_some_and(|(_, prompt)| line != Some(prompt))
+            {
+                self.hook_prompt = None;
+            }
+            return Ok(());
+        }
         if let TicketLane::NeedsYou { reason, .. } = &self.ticket.lane
             && line.map(str::trim) != Some(reason.as_str())
         {
@@ -131,16 +183,21 @@ impl Lanes {
         Ok(())
     }
 
-    pub(super) fn approval(&mut self) -> Option<Transition> {
+    pub(super) fn approval(&mut self, visible: &(usize, String)) -> Option<Transition> {
         let TicketLane::NeedsYou { reason, .. } = &self.ticket.lane else {
             return None;
         };
-        if self.attempted_prompt.as_deref() == Some(reason) {
+        let prompt = if self.hook_pending {
+            (self.hook_prompt.as_ref() == Some(visible)).then_some(visible.1.trim())?
+        } else {
+            reason.as_str()
+        };
+        if self.attempted_prompt.as_deref() == Some(prompt) {
             return None;
         }
         let decision = transition(Some(&self.ticket.lane), &Event::Approve)?;
         // Reserve before writing: even an error or cancellation may have delivered bytes.
-        self.attempted_prompt = Some(reason.clone());
+        self.attempted_prompt = Some(prompt.into());
         self.delivered_row = None;
         Some(decision)
     }
@@ -152,6 +209,8 @@ impl Lanes {
         events: &EventPublisher,
     ) -> io::Result<()> {
         self.delivered_row = Some(row);
+        self.hook_pending = false;
+        self.hook_prompt = None;
         self.apply_transition(decision, events)
     }
 
