@@ -160,13 +160,27 @@ async fn send(endpoint: &OsStr, request: ClientRequest) -> io::Result<()> {
 
 #[cfg(windows)]
 async fn send(endpoint: &OsStr, request: ClientRequest) -> io::Result<()> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    const ERROR_PIPE_BUSY: i32 = 231;
+
     if !endpoint.to_str().is_some_and(|path| {
         path.strip_prefix(r"\\.\pipe\")
             .is_some_and(|name| !name.is_empty() && !name.contains(['\\', '/', '\0']))
     }) {
         return Err(invalid("expected a local named pipe path"));
     }
-    let pipe = tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint)?;
+    let options = ClientOptions::new();
+    let pipe = loop {
+        match options.open(endpoint) {
+            Ok(pipe) => break pipe,
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                // The listener is between instances. No request has been written.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     exchange(pipe, request).await
 }
 
@@ -215,4 +229,56 @@ async fn exchange(
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn notify_retries_while_the_only_named_pipe_instance_is_occupied() {
+    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let endpoint = format!(r"\\.\pipe\fleet-ctl-afm21-{}", std::process::id());
+        let mut server = ServerOptions::new()
+            .max_instances(1)
+            .create(&endpoint)
+            .unwrap();
+        let occupant = ClientOptions::new().open(&endpoint).unwrap();
+        server.connect().await.unwrap();
+
+        let request = ClientRequest::HookNotify {
+            ticket_id: "T-21".into(),
+            hook: HookEvent::PreToolUse,
+        };
+        let notify = tokio::spawn(async move {
+            tokio::time::timeout(IPC_DEADLINE, send(OsStr::new(&endpoint), request))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!notify.is_finished(), "notify abandoned the busy pipe");
+        server.disconnect().unwrap();
+        drop(occupant);
+        tokio::time::timeout(IPC_DEADLINE, server.connect())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut server)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let envelope: ControlMessage<ClientRequest> = serde_json::from_str(&line).unwrap();
+        assert_eq!(envelope.protocol_version, PROTOCOL_VERSION);
+        assert!(matches!(envelope.payload, ClientRequest::HookNotify { .. }));
+        server
+            .write_all(b"{\"protocol_version\":1,\"response\":\"ok\"}\n")
+            .await
+            .unwrap();
+        notify.await.unwrap().unwrap();
+    });
 }
