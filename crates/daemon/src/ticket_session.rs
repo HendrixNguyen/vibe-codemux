@@ -45,9 +45,9 @@ pub struct TicketSession {
     watcher: Option<Watcher>,
     updates: Option<watch::Receiver<Option<DiffStats>>>,
     #[cfg(test)]
-    fail_after_prefix: std::cell::Cell<bool>,
+    fail_after_prefix: std::sync::atomic::AtomicBool,
     #[cfg(test)]
-    write_calls: std::cell::Cell<usize>,
+    write_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl TicketSession {
@@ -90,9 +90,9 @@ impl TicketSession {
                 watcher: None,
                 updates: None,
                 #[cfg(test)]
-                fail_after_prefix: std::cell::Cell::new(false),
+                fail_after_prefix: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
-                write_calls: std::cell::Cell::new(0),
+                write_calls: std::sync::atomic::AtomicUsize::new(0),
             }),
             Err(error) => {
                 registry.retire(&options.ticket, &viewport)?;
@@ -389,7 +389,7 @@ impl TicketSession {
                     .map_err(|_| RequestError::SessionIo)?;
                 let (row, _) = visible.ok_or(RequestError::InvalidRequest)?;
                 let decision = lanes
-                    .approval(&prompt_id)
+                    .approval(prompt_id)
                     .ok_or(RequestError::InvalidRequest)?;
                 let state_engine::Effect::WritePty(bytes) = &decision.effect else {
                     return Err(RequestError::SessionIo);
@@ -408,8 +408,12 @@ impl TicketSession {
     async fn write(&self, bytes: &[u8]) -> Result<(), RequestError> {
         #[cfg(test)]
         {
-            self.write_calls.set(self.write_calls.get() + 1);
-            if self.fail_after_prefix.get() {
+            self.write_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self
+                .fail_after_prefix
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 self.pty
                     .write_all(&bytes[..1])
                     .await
@@ -476,8 +480,8 @@ mod tests {
             watched_ticket: None,
             watcher: None,
             updates: None,
-            fail_after_prefix: std::cell::Cell::new(true),
-            write_calls: std::cell::Cell::new(0),
+            fail_after_prefix: std::sync::atomic::AtomicBool::new(true),
+            write_calls: std::sync::atomic::AtomicUsize::new(0),
         };
         let request = ClientRequest::TriageAction {
             ticket_id: "T-23".into(),
@@ -504,12 +508,19 @@ mod tests {
             ticket_id: "T-23".into(),
             action: TriageAction::ApprovePrompt(lanes.prompt_id().unwrap().to_owned()),
         };
-        session.fail_after_prefix.set(false);
+        session
+            .fail_after_prefix
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(matches!(
             session.apply(request, &events).await,
             Err(RequestError::InvalidRequest)
         ));
-        assert_eq!(session.write_calls.get(), 1);
+        assert_eq!(
+            session
+                .write_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
         assert!(session.apply(replacement.clone(), &events).await.is_ok());
         // Re-observing the same visible prompt is not a new approval.
         let line = session.viewport.last_nonblank_row_with_index().unwrap();
@@ -524,7 +535,9 @@ mod tests {
             Err(RequestError::InvalidRequest)
         ));
         assert_eq!(
-            session.write_calls.get(),
+            session
+                .write_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
             2,
             "only the original and changed prompts may be written"
         );
