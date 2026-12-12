@@ -384,8 +384,9 @@ fn serve(options: &Options) -> io::Result<()> {
             if matches.len() > 1 {
                 return Err(io::Error::other("ambiguous recovered worktree identity"));
             }
-            let mut session =
-                runtime.block_on(async { TicketSession::start(config, viewport.registry()) })?;
+            let mut session = runtime.block_on(async {
+                TicketSession::start(config, viewport.registry(), &options.ipc_endpoint)
+            })?;
             if let Some(record) = matches.first() {
                 let registration = Registration {
                     ticket_id: record.ticket_id.clone(),

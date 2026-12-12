@@ -1,8 +1,10 @@
 //! Owns the lifetime of one explicitly configured interactive ticket.
 
+mod hooks;
 mod lanes;
 
 use std::env;
+use std::ffi::OsStr;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,7 +49,11 @@ pub struct TicketSession {
 }
 
 impl TicketSession {
-    pub fn start(options: &SessionOptions, registry: ViewportRegistry) -> io::Result<Self> {
+    pub fn start(
+        options: &SessionOptions,
+        registry: ViewportRegistry,
+        ipc_endpoint: &OsStr,
+    ) -> io::Result<Self> {
         let workspace = options.workspace.canonicalize()?;
         if !workspace.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
@@ -68,6 +74,12 @@ impl TicketSession {
         }
         let lanes = Lanes::load(&workspace, &options.ticket, &options.harness)?;
         let mut command = PtyCommand::new(&harness.binary);
+        hooks::configure(
+            &mut command,
+            &options.harness,
+            &harness.interactive_args,
+            ipc_endpoint,
+        );
         command.args(&harness.interactive_args);
         set_workspace(&mut command, &workspace);
         let size = PtySize::default();

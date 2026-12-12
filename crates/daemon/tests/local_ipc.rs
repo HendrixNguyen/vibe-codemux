@@ -91,6 +91,70 @@ async fn occupied_endpoint_prevents_readiness_and_releases_instance_lock() {
 
 #[cfg(unix)]
 #[test]
+fn normal_daemon_launches_claude_with_session_hooks_in_the_workspace() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let workspace = root.join("isolated checkout");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    let worker = root.join("claude fixture");
+    std::fs::write(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = '--settings' ]
+[ "$3" = '--verbose' ]
+printf '%s\n' "$2" > observed-settings.json
+printf '%s\n' "$FLEET_TICKET_ID" > observed-ticket
+printf '%s\n' "$FLEET_IPC_ENDPOINT" > observed-endpoint
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = serde_json::to_string(&worker).unwrap();
+    std::fs::write(
+        workspace.join(".fleet/harnesses.toml"),
+        format!(
+            "[harnesses.claude-code]\nbinary = {binary}\ninteractive_args = ['--verbose']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+        ),
+    )
+    .unwrap();
+
+    let output = daemon_command(&endpoint, &root.join("daemon-state"))
+        .args([
+            "--foreground",
+            "--run-for",
+            "2",
+            "--ticket",
+            "T-22",
+            "--harness",
+            "claude-code",
+            "--workspace",
+        ])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(workspace.join("observed-settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        settings["hooks"]["PermissionRequest"][0]["hooks"][0]["command"],
+        "fleet-ctl notify --event Notification --hook-stdin"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("observed-ticket")).unwrap(),
+        "T-22\n"
+    );
+    let expected_endpoint = format!("{}\n", endpoint.name.to_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("observed-endpoint")).unwrap(),
+        expected_endpoint
+    );
+    assert!(!workspace.join(".claude").exists());
+}
+
+#[cfg(unix)]
+#[test]
 #[ignore = "subprocess fixture launched by the normal daemon"]
 fn interactive_worker_fixture() {
     // Gate the fixture so the no-replay exit subscription is connected before
