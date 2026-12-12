@@ -301,6 +301,26 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
         .unwrap();
     let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(snapshot["ticket"]["diff"], final_diff);
+    assert_eq!(
+        snapshot["ticket"]["worktree_path"],
+        serde_json::json!(worktree.path.canonicalize().unwrap())
+    );
+    drop(events);
+    drop(late);
+    drop(after_exit);
+    drop(_stop);
+    wait_for_daemon_unlock(&state).await;
+
+    restart_without_session(&endpoint, &state);
+    let _stop = Stop(&endpoint, &state);
+    let mut restored = connect(&endpoint.name).await;
+    line.clear();
+    timeout(DEADLINE, restored.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let restored: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(restored, snapshot);
 }
 
 #[tokio::test]
@@ -514,7 +534,7 @@ async fn exercise_ticket_session(verify_ok: bool) {
     );
     // A subscriber attaching after exit receives the latest lane, not old events.
     let mut reconnected = connect(&endpoint.name).await;
-    expect_lane(&mut reconnected, terminal_lane).await;
+    let terminal = expect_lane(&mut reconnected, terminal_lane).await;
     drop(reconnected);
     let mut retired = connect(&viewport_name).await;
     retired.write_all(b"T-25\n").await.unwrap();
@@ -523,7 +543,22 @@ async fn exercise_ticket_session(verify_ok: bool) {
         "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
     })).await;
     assert_eq!(ended["code"], "not_found");
+    drop(events);
+    drop(display);
+    drop(retired);
     drop(_stop);
+    wait_for_daemon_unlock(&state).await;
+
+    restart_without_session(&endpoint, &state);
+    let replay_stop = Stop(&endpoint, &state);
+    let mut restored = connect(&endpoint.name).await;
+    assert_eq!(expect_lane(&mut restored, terminal_lane).await, terminal);
+    let mut viewport_without_worker = connect(&viewport_name).await;
+    viewport_without_worker.write_all(b"T-25\n").await.unwrap();
+    viewport::expect_closed(&mut viewport_without_worker).await;
+    drop(viewport_without_worker);
+    drop(restored);
+    drop(replay_stop);
     wait_for_daemon_unlock(&state).await;
 
     #[cfg(unix)]
@@ -604,7 +639,15 @@ async fn approve_tool(endpoint: &Endpoint, events: &mut BufReader<Client>) {
     expect_lane(events, "Working").await;
 }
 
-async fn expect_lane(client: &mut BufReader<Client>, expected: &str) {
+fn restart_without_session(endpoint: &Endpoint, state: &std::path::Path) {
+    let output = daemon_command(endpoint, state)
+        .args(["--run-for", "30"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+async fn expect_lane(client: &mut BufReader<Client>, expected: &str) -> serde_json::Value {
     let mut line = String::new();
     timeout(DEADLINE, client.read_line(&mut line))
         .await
@@ -615,6 +658,7 @@ async fn expect_lane(client: &mut BufReader<Client>, expected: &str) {
     assert_eq!(event["ticket"]["id"], "T-25");
     assert_eq!(event["ticket"]["lane"]["type"], expected, "{event}");
     eprintln!("Observed ticket lane: {expected}");
+    event
 }
 
 async fn wait_for_daemon_unlock(state: &std::path::Path) {
@@ -682,6 +726,7 @@ async fn session_raw_request(endpoint: &Endpoint, bytes: &[u8]) -> serde_json::V
 fn event(title: &str) -> ServerEvent {
     ServerEvent::TicketUpdated {
         ticket: TaskTicket {
+            worktree_path: None,
             id: "AFM-9".into(),
             parent_id: None,
             title: title.into(),

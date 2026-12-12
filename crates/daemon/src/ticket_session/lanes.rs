@@ -209,6 +209,7 @@ pub(super) fn new_ticket(ticket: &str, harness: &str, branch_name: String) -> Ta
         title: ticket.to_owned(),
         harness_id: harness.to_owned(),
         branch_name,
+        worktree_path: None,
         lane: working(),
         diff: TicketDiff {
             added: 0,

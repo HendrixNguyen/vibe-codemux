@@ -10,6 +10,8 @@ mod lifecycle;
 pub mod local_ipc;
 #[cfg(any(unix, windows))]
 pub mod pty;
+#[cfg(any(unix, windows))]
+mod ticket_state;
 pub mod worktree;
 pub mod worktree_recovery;
 

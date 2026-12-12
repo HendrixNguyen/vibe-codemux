@@ -1,13 +1,15 @@
 //! Local AFM-3 control stream. Subscribers keep their write side open and send
 //! no data. Events are compact LF-terminated JSON. Tracked sessions send the
-//! latest ticket state to new subscribers; other events are not replayed. If a request
+//! latest state for each tracked ticket to new subscribers; other events are not replayed. If a request
 //! handler is enabled, an inbound line switches that connection to handling one
 //! command and returning a reply before closing. A previously queued event
 //! may arrive before the reply; command clients identify replies by their tag.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +24,8 @@ use tokio::io::{
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
+
+use crate::ticket_state::TicketState;
 
 #[cfg(unix)]
 #[path = "local_ipc/unix.rs"]
@@ -56,7 +60,14 @@ pub struct IpcServer {
 #[derive(Clone)]
 pub struct EventPublisher {
     frames: broadcast::Sender<EventFrame>,
-    current: Arc<Mutex<Option<EventFrame>>>,
+    current: Arc<Mutex<TicketSnapshots>>,
+}
+
+#[derive(Default)]
+struct TicketSnapshots {
+    frames: BTreeMap<String, EventFrame>,
+    worktrees: BTreeMap<String, PathBuf>,
+    state: Option<TicketState>,
 }
 
 impl IpcServer {
@@ -66,10 +77,46 @@ impl IpcServer {
     /// An occupied endpoint is an error unless Unix recovery can prove it is
     /// a socket left by a previous instance of this service with no listener.
     pub fn bind(endpoint: impl AsRef<OsStr>) -> io::Result<Self> {
+        Self::bind_with_publisher(endpoint, EventPublisher::new())
+    }
+
+    /// Bind with previously published ticket metadata. The caller must hold
+    /// the daemon's state-directory lifetime lock.
+    pub fn bind_with_ticket_state(
+        endpoint: impl AsRef<OsStr>,
+        state_dir: &Path,
+    ) -> io::Result<Self> {
+        let state = TicketState::open(state_dir).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot load {}: {error}",
+                    state_dir.join("state.json").display()
+                ),
+            )
+        })?;
+        let publisher = EventPublisher::new();
+        {
+            let mut current = publisher.current.lock().unwrap();
+            for ticket in state.tickets() {
+                let event = ServerEvent::TicketUpdated {
+                    ticket: ticket.clone(),
+                };
+                current.frames.insert(ticket.id.clone(), encode(event)?);
+            }
+            current.state = Some(state);
+        }
+        Self::bind_with_publisher(endpoint, publisher)
+    }
+
+    fn bind_with_publisher(
+        endpoint: impl AsRef<OsStr>,
+        publisher: EventPublisher,
+    ) -> io::Result<Self> {
         let listener = transport::Listener::bind(endpoint.as_ref())?;
         Ok(Self {
             listener,
-            publisher: EventPublisher::new(),
+            publisher,
         })
     }
 
@@ -137,23 +184,53 @@ impl EventPublisher {
         }
     }
 
-    fn subscribe(&self) -> (broadcast::Receiver<EventFrame>, Option<EventFrame>) {
+    fn subscribe(&self) -> (broadcast::Receiver<EventFrame>, VecDeque<EventFrame>) {
         let current = self
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        (self.frames.subscribe(), current.clone())
+        (
+            self.frames.subscribe(),
+            current.frames.values().cloned().collect(),
+        )
     }
 
-    /// Store the active ticket's latest state and broadcast it. The same lock
-    /// during subscription prevents a gap or duplicate snapshot.
-    pub fn publish_current_ticket(&self, ticket: TaskTicket) -> io::Result<()> {
-        let frame = encode(ServerEvent::TicketUpdated { ticket })?;
+    /// Associate a workspace explicitly selected for a live session with its ticket.
+    pub fn register_ticket_workspace(&self, id: &str, workspace: PathBuf) {
         let mut current = self
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        *current = Some(frame.clone());
+        // This session will publish a fresh lane. Keep the saved record until
+        // then, but do not send a terminal lane from the previous session.
+        current.frames.remove(id);
+        current.worktrees.insert(id.to_owned(), workspace);
+    }
+
+    /// Store the ticket's latest state and broadcast it. The same lock
+    /// during subscription prevents a gap or duplicate snapshot.
+    pub fn publish_current_ticket(&self, mut ticket: TaskTicket) -> io::Result<()> {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let worktree = current
+            .worktrees
+            .get(&ticket.id)
+            .cloned()
+            .or_else(|| ticket.worktree_path.clone());
+        ticket.worktree_path = worktree
+            .as_ref()
+            .filter(|path| path.to_str().is_some())
+            .cloned();
+        let frame = encode(ServerEvent::TicketUpdated {
+            ticket: ticket.clone(),
+        })?;
+        let id = ticket.id.clone();
+        if let Some(state) = &mut current.state {
+            state.replace(ticket, worktree.map(PathBuf::into_os_string))?;
+        }
+        current.frames.insert(id, frame.clone());
         let _ = self.frames.send(frame);
         Ok(())
     }
@@ -205,7 +282,7 @@ impl Client {
     async fn serve(
         mut self,
         frames: broadcast::Receiver<EventFrame>,
-        initial: Option<EventFrame>,
+        initial: VecDeque<EventFrame>,
         requests: Option<mpsc::Sender<RoutedRequest>>,
     ) {
         serve_stream(&mut self.0, frames, initial, requests.as_ref()).await;
@@ -215,7 +292,7 @@ impl Client {
 async fn serve_stream(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     mut frames: broadcast::Receiver<EventFrame>,
-    mut initial: Option<EventFrame>,
+    mut initial: VecDeque<EventFrame>,
     requests: Option<&mpsc::Sender<RoutedRequest>>,
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
@@ -241,7 +318,7 @@ async fn serve_stream(
         () = async {
             // A lagged receiver disconnects rather than silently skipping events.
             loop {
-                let frame = match initial.take() {
+                let frame = match initial.pop_front() {
                     Some(frame) => frame,
                     None => match frames.recv().await {
                         Ok(frame) => frame,
@@ -380,7 +457,10 @@ mod tests {
     ) -> (BufReader<DuplexStream>, JoinHandle<()>) {
         let (mut server, client) = duplex(capacity);
         let frames = publisher.frames.subscribe();
-        let task = tokio::spawn(async move { serve_stream(&mut server, frames, None, None).await });
+        let task =
+            tokio::spawn(
+                async move { serve_stream(&mut server, frames, VecDeque::new(), None).await },
+            );
         (BufReader::new(client), task)
     }
 
