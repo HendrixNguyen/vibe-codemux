@@ -76,7 +76,14 @@ async fn run_inner(
             () = &mut shutdown => break Ok(()),
             finished = workers.join_next(), if !workers.is_empty() => {
                 match finished {
-                    Some(Ok((id, result))) => { routes.remove(&id); events.complete_ticket(&id); if let Err(error) = result { break Err(error); } }
+                    Some(Ok((id, result))) => {
+                        routes.remove(&id);
+                        if let Err(error) = result {
+                            eprintln!("event=ticket_session_failed ticket={id:?} message={:?}", error.to_string());
+                            events.fail_ticket(&id);
+                        }
+                        events.complete_ticket(&id);
+                    }
                     Some(Err(error)) => break Err(io::Error::other(error)),
                     None => {}
                 }

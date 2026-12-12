@@ -173,6 +173,30 @@ impl EventPublisher {
         Ok(())
     }
 
+    pub(crate) fn fail_ticket(&self, id: &str) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(frame) = current.frames.get_mut(id) else {
+            return;
+        };
+        let Ok(ControlMessage {
+            payload: ServerEvent::TicketUpdated { mut ticket },
+            ..
+        }) = serde_json::from_slice(frame)
+        else {
+            return;
+        };
+        ticket.lane = core_protocol::TicketLane::Failed {
+            error: "Ticket session I/O failed".into(),
+        };
+        if let Ok(failed) = encode(ServerEvent::TicketUpdated { ticket }) {
+            *frame = failed.clone();
+            let _ = self.frames.send(failed);
+        }
+    }
+
     /// Retain the last final snapshot until displaced by newer completions.
     /// Active tickets are never selected for eviction.
     pub fn complete_ticket(&self, id: &str) {
@@ -466,6 +490,42 @@ mod tests {
             serde_json::from_str::<ControlMessage<ServerEvent>>(&line).unwrap(),
             ControlMessage::new(event)
         );
+    }
+
+    #[test]
+    fn failed_ticket_updates_only_its_own_snapshot() {
+        let publisher = test_publisher();
+        for id in ["failed", "surviving"] {
+            let ServerEvent::TicketUpdated { mut ticket } = event(id) else {
+                unreachable!();
+            };
+            ticket.id = id.into();
+            ticket.lane = core_protocol::TicketLane::Working {
+                activity_summary: None,
+            };
+            publisher.publish_current_ticket(ticket).unwrap();
+        }
+        publisher.fail_ticket("failed");
+        publisher.complete_ticket("failed");
+        let (_, frames) = publisher.subscribe();
+        let tickets: std::collections::HashMap<_, _> = frames
+            .iter()
+            .map(|frame| {
+                let message: ControlMessage<ServerEvent> = serde_json::from_slice(frame).unwrap();
+                let ServerEvent::TicketUpdated { ticket } = message.payload else {
+                    unreachable!();
+                };
+                (ticket.id, ticket.lane)
+            })
+            .collect();
+        assert!(matches!(
+            tickets["failed"],
+            core_protocol::TicketLane::Failed { .. }
+        ));
+        assert!(matches!(
+            tickets["surviving"],
+            core_protocol::TicketLane::Working { .. }
+        ));
     }
 
     #[test]
