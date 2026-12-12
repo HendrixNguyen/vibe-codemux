@@ -115,7 +115,11 @@ fn interactive_worker_fixture() {
         1
     };
     for _ in 0..prompts {
-        println!("worker {id}: continue? [y/N]");
+        if prompts == 2 {
+            println!("worker {id}: confirm cleanup!");
+        } else {
+            println!("worker {id}: continue? [y/N]");
+        }
         let mut input = String::new();
         std::io::stdin().read_line(&mut input).unwrap();
         assert_eq!(input.trim(), "y");
@@ -336,8 +340,16 @@ async fn exercise_ticket_session(verify_ok: bool) {
             format!("['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', {script}]"),
         )
     };
+    let (prompt, prompt_config) = if verify_ok {
+        ("worker T-25: continue? [y/N]", "")
+    } else {
+        (
+            "worker T-25: confirm cleanup!",
+            "prompt_patterns = ['confirm cleanup!$']\n",
+        )
+    };
     std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
-        "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = {args}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+        "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = {args}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n{prompt_config}"
     )).unwrap();
 
     let verifier = if verify_ok {
@@ -432,12 +444,13 @@ async fn exercise_ticket_session(verify_ok: bool) {
     let mut display = connect(&viewport_name).await;
     display.write_all(b"T-25\n").await.unwrap();
     await_frame(&mut display, "initial prompt", |frame| {
-        viewport::contains(frame, "worker T-25: continue? [y/N]")
+        viewport::contains(frame, prompt)
     })
     .await;
 
     eprintln!("Observed prompt over the viewport");
-    expect_lane(&mut events, "NeedsYou").await;
+    let event = expect_lane(&mut events, "NeedsYou").await;
+    assert_eq!(event["ticket"]["lane"]["reason"], prompt);
     let raw_approval = session_request(&endpoint, serde_json::json!({
         "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
     })).await;
@@ -604,7 +617,7 @@ async fn approve_tool(endpoint: &Endpoint, events: &mut BufReader<Client>) {
     expect_lane(events, "Working").await;
 }
 
-async fn expect_lane(client: &mut BufReader<Client>, expected: &str) {
+async fn expect_lane(client: &mut BufReader<Client>, expected: &str) -> serde_json::Value {
     let mut line = String::new();
     timeout(DEADLINE, client.read_line(&mut line))
         .await
@@ -615,6 +628,7 @@ async fn expect_lane(client: &mut BufReader<Client>, expected: &str) {
     assert_eq!(event["ticket"]["id"], "T-25");
     assert_eq!(event["ticket"]["lane"]["type"], expected, "{event}");
     eprintln!("Observed ticket lane: {expected}");
+    event
 }
 
 async fn wait_for_daemon_unlock(state: &std::path::Path) {

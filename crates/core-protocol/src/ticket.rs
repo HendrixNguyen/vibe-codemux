@@ -72,6 +72,9 @@ pub struct HarnessProfile {
     pub cost_tier: CostTier,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_parser: Option<String>,
+    /// Regular expressions for passive PTY prompts. An empty array disables matching.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_patterns: Option<Vec<String>>,
 }
 
 /// The relative cost of running a harness.

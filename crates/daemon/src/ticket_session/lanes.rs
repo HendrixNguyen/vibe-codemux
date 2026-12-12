@@ -11,7 +11,7 @@ use core_protocol::{
 };
 use daemon::local_ipc::EventPublisher;
 use git2::{BranchType, Oid, Repository, StatusOptions};
-use state_engine::{Event, Transition, transition};
+use state_engine::{Event, PtyPromptDetector, Transition, transition};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -22,6 +22,7 @@ pub(super) struct Lanes {
     base: String,
     verifier: Vec<String>,
     ticket: TaskTicket,
+    pub(super) prompt_detector: PtyPromptDetector,
     attempted_prompt: Option<String>,
     delivered_row: Option<usize>,
 }
@@ -34,12 +35,18 @@ impl Lanes {
             base: String::new(),
             verifier: vec![],
             ticket: new_ticket("T-23", "fixture", "ticket".into()),
+            prompt_detector: PtyPromptDetector::new(None).unwrap(),
             attempted_prompt: None,
             delivered_row: None,
         }
     }
 
-    pub(super) fn load(workspace: &Path, ticket: &str, harness: &str) -> io::Result<Option<Self>> {
+    pub(super) fn load(
+        workspace: &Path,
+        ticket: &str,
+        harness: &str,
+        prompt_patterns: Option<&[String]>,
+    ) -> io::Result<Option<Self>> {
         let config = ProjectConfig::load(workspace).map_err(io::Error::other)?;
         let Some(verify_cmd) = config.verify_cmd else {
             return Ok(None);
@@ -50,11 +57,18 @@ impl Lanes {
         }
         let repo = Repository::open(workspace).map_err(io::Error::other)?;
         let branch_name = local_head(&repo)?.0;
+        let prompt_detector = PtyPromptDetector::new(prompt_patterns).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid prompt_patterns for {harness}: {error}"),
+            )
+        })?;
         Ok(Some(Self {
             workspace: workspace.to_owned(),
             base: config.base_branch,
             verifier,
             ticket: new_ticket(ticket, harness, branch_name),
+            prompt_detector,
             attempted_prompt: None,
             delivered_row: None,
         }))
@@ -94,7 +108,7 @@ impl Lanes {
         if !matches!(self.ticket.lane, TicketLane::Working { .. }) {
             return Ok(());
         }
-        let prompt = text.filter(|line| line.ends_with("[y/N]"));
+        let prompt = text.filter(|line| self.prompt_detector.matches(line));
         if let Some(prompt) = prompt
             && self.attempted_prompt.as_deref() != Some(prompt)
         {
