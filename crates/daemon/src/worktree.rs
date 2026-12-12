@@ -62,6 +62,28 @@ pub fn provision(
     provision_with(repo_path, ticket_id, slug, root, |_, _| Ok(()))
 }
 
+/// Run admission while this request still owns the newly created Git resources.
+/// An error rolls back only resources acquired by this invocation. The callback
+/// must clean up any side effects it creates before returning an error.
+pub fn provision_and_then<T>(
+    repo_path: &Path,
+    ticket_id: &str,
+    slug: &str,
+    root: Option<&Path>,
+    expected_base: &str,
+    admit: impl FnOnce(&ProvisionedWorktree) -> Result<T, Box<dyn Error + Send + Sync>>,
+) -> Result<(ProvisionedWorktree, T), ProvisionError> {
+    provision_guarded(
+        repo_path,
+        ticket_id,
+        slug,
+        root,
+        Some(expected_base),
+        |_, _| Ok(()),
+        admit,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stage {
     Branch,
@@ -75,16 +97,39 @@ pub(crate) fn provision_with(
     root: Option<&Path>,
     checkpoint: impl Fn(Stage, &Path) -> io::Result<()>,
 ) -> Result<ProvisionedWorktree, ProvisionError> {
+    provision_guarded(repo_path, ticket_id, slug, root, None, checkpoint, |_| {
+        Ok(())
+    })
+    .map(|(worktree, ())| worktree)
+}
+
+fn provision_guarded<T>(
+    repo_path: &Path,
+    ticket_id: &str,
+    slug: &str,
+    root: Option<&Path>,
+    expected_base: Option<&str>,
+    checkpoint: impl Fn(Stage, &Path) -> io::Result<()>,
+    admit: impl FnOnce(&ProvisionedWorktree) -> Result<T, Cause>,
+) -> Result<(ProvisionedWorktree, T), ProvisionError> {
     let repo = Repository::open(repo_path).map_err(|cause| ProvisionError {
         cause: cause.into(),
         cleanup: Vec::new(),
     })?;
     let mut owned = Acquired::default();
-    provision_inner(&repo, ticket_id, slug, root, checkpoint, &mut owned).map_err(|cause| {
-        ProvisionError {
-            cause,
-            cleanup: owned.rollback(&repo),
-        }
+    let result = provision_inner(
+        &repo,
+        ticket_id,
+        slug,
+        root,
+        expected_base,
+        checkpoint,
+        &mut owned,
+    )
+    .and_then(|worktree| admit(&worktree).map(|session| (worktree, session)));
+    result.map_err(|cause| ProvisionError {
+        cause,
+        cleanup: owned.rollback(&repo),
     })
 }
 
@@ -93,6 +138,7 @@ fn provision_inner<'repo>(
     ticket_id: &str,
     slug: &str,
     root: Option<&Path>,
+    expected_base: Option<&str>,
     checkpoint: impl Fn(Stage, &Path) -> io::Result<()>,
     owned: &mut Acquired<'repo>,
 ) -> Result<ProvisionedWorktree, Cause> {
@@ -119,6 +165,9 @@ fn provision_inner<'repo>(
     let head = format!("refs/heads/{branch}");
     ensure_unselected(repo, &head)?;
     let config = ProjectConfig::load(&checkout)?;
+    if expected_base.is_some_and(|base| base != config.base_branch) {
+        return Err(invalid("requested base does not match configured base branch").into());
+    }
     let base_ref = format!("refs/heads/{}", config.base_branch);
     if !Reference::is_valid_name(&base_ref) {
         return Err(invalid("invalid configured base branch").into());

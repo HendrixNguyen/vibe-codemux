@@ -7,10 +7,10 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::local_ipc::EventPublisher;
 use core_protocol::{
     ProjectConfig, PtyExitOutcome, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
 };
-use daemon::local_ipc::EventPublisher;
 use git2::{BranchType, Oid, Repository, StatusOptions};
 use state_engine::{Event, Transition, transition};
 use tokio::process::Command;
@@ -36,7 +36,7 @@ impl Lanes {
             workspace: PathBuf::new(),
             base: String::new(),
             verifier: vec![],
-            ticket: new_ticket("T-23", "fixture", "ticket".into()),
+            ticket: initial_ticket("T-23", "fixture", "ticket".into(), "T-23"),
             attempted_prompt: None,
             delivered_row: None,
         }
@@ -57,10 +57,14 @@ impl Lanes {
             workspace: workspace.to_owned(),
             base: config.base_branch,
             verifier,
-            ticket: new_ticket(ticket, harness, branch_name),
+            ticket: initial_ticket(ticket, harness, branch_name, ticket),
             attempted_prompt: None,
             delivered_row: None,
         }))
+    }
+
+    pub(super) fn set_title(&mut self, title: &str) {
+        self.ticket.title = title.to_owned();
     }
 
     pub(super) fn publish(&self, events: &EventPublisher) -> io::Result<()> {
@@ -298,11 +302,16 @@ impl Lanes {
     }
 }
 
-pub(super) fn new_ticket(ticket: &str, harness: &str, branch_name: String) -> TaskTicket {
+pub(super) fn initial_ticket(
+    ticket: &str,
+    harness: &str,
+    branch_name: String,
+    title: &str,
+) -> TaskTicket {
     TaskTicket {
         id: ticket.to_owned(),
         parent_id: None,
-        title: ticket.to_owned(),
+        title: title.to_owned(),
         harness_id: harness.to_owned(),
         branch_name,
         lane: transition(None, &Event::Create)

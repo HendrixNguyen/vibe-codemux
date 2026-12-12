@@ -62,6 +62,508 @@ fn daemon_command(endpoint: &Endpoint, state: &std::path::Path) -> std::process:
 }
 
 #[tokio::test]
+async fn create_ticket_on_normal_daemon_returns_success() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("state");
+    let workspace = root.join("project");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    #[cfg(unix)]
+    let (binary, args) = (
+        serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap(),
+        "['--ignored', '--exact', 'create_prompt_fixture']",
+    );
+    #[cfg(windows)]
+    let (binary, args) = ("'cmd.exe'".to_owned(), "[]");
+    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
+        "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = {args}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+    )).unwrap();
+    let repo = git2::Repository::init(&workspace).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+        .unwrap();
+    let started = daemon_command(&endpoint, &state)
+        .args(["--run-for", "60", "--trusted-repo"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let reply = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+            "harness_id": "fixture", "base_branch": "main", "prompt": "literal $(touch SHOULD_NOT_EXIST)\n'quoted'"
+        }),
+    )
+    .await;
+    assert_eq!(reply["response"], "ok", "{reply}");
+    let id = reply["ticket_id"].as_str().unwrap();
+    let mut subscriber = connect(&endpoint.name).await;
+    let mut line = String::new();
+    timeout(DEADLINE, subscriber.read_line(&mut line))
+        .await
+        .expect("unverified admitted ticket must publish Working")
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(event["protocol_version"], 1);
+    assert_eq!(event["event"], "ticket_updated");
+    assert_eq!(event["ticket"]["id"], id);
+    assert_eq!(event["ticket"]["title"], "fixture");
+    assert_eq!(event["ticket"]["harness_id"], "fixture");
+    assert_eq!(event["ticket"]["lane"]["type"], "Working");
+    #[cfg(unix)]
+    {
+        let parent = std::fs::read_dir(state.join("worktrees"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let worktree = parent.join(id);
+        timeout(DEADLINE, async {
+            while !worktree.join("received-prompt").exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("received-prompt")).unwrap(),
+            "literal $(touch SHOULD_NOT_EXIST)\n'quoted'"
+        );
+        assert!(!worktree.join("SHOULD_NOT_EXIST").exists());
+        assert!(
+            !std::fs::read_to_string(state.join("daemon.log"))
+                .unwrap()
+                .contains("touch SHOULD_NOT_EXIST")
+        );
+    }
+}
+
+#[tokio::test]
+async fn disconnected_create_reconciles_without_another_worker() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("state");
+    let workspace = root.join("project");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    let binary = serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!("[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'create_prompt_fixture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n")).unwrap();
+    std::fs::write(
+        workspace.join(".fleet/config.toml"),
+        "max_concurrent_workers = 2\n",
+    )
+    .unwrap();
+    let repo = git2::Repository::init(&workspace).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+        .unwrap();
+    let output = daemon_command(&endpoint, &state)
+        .args(["--run-for", "60", "--trusted-repo"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let request = serde_json::json!({"protocol_version":1,"request":"create_ticket","title":"fixture","harness_id":"fixture","base_branch":"main","prompt":"secret","client_request_key":"opaque-1"});
+    let mut client = connect(&endpoint.name).await;
+    client
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    timeout(DEADLINE, async {
+        while repo.worktrees().unwrap().is_empty() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(client);
+    let reply = timeout(DEADLINE, async {
+        loop {
+            let reply = session_request(&endpoint, request.clone()).await;
+            if reply["code"] != "busy" {
+                break reply;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply["response"], "ok", "{reply}");
+    let again = session_request(&endpoint, request.clone()).await;
+    assert_eq!(again, reply);
+    let mut mismatch = request;
+    mismatch["prompt"] = "different".into();
+    assert_eq!(
+        session_request(&endpoint, mismatch).await["code"],
+        "invalid_request"
+    );
+    let mut invalid = serde_json::json!({"protocol_version":1,"request":"create_ticket","title":"fixture","harness_id":"fixture","base_branch":"main","prompt":"secret","client_request_key":""});
+    assert_eq!(
+        session_request(&endpoint, invalid.clone()).await["code"],
+        "invalid_request"
+    );
+    invalid["client_request_key"] = "x".repeat(129).into();
+    assert_eq!(
+        session_request(&endpoint, invalid).await["code"],
+        "invalid_request"
+    );
+    assert_eq!(repo.worktrees().unwrap().len(), 1);
+    let id = reply["ticket_id"].as_str().unwrap();
+    let worktree = repo.find_worktree(id).unwrap();
+    let marker = worktree.path().join("received-prompt");
+    timeout(DEADLINE, async {
+        while !marker.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "secret");
+    assert!(
+        !std::fs::read_to_string(state.join("daemon.log"))
+            .unwrap()
+            .contains("secret")
+    );
+}
+
+#[tokio::test]
+async fn failed_create_ticket_preserves_existing_worktree() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("state");
+    let workspace = root.join("project");
+    let managed = root.join("worktrees");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    let missing_worker = root.join("does-not-exist.exe");
+    let binary = serde_json::to_string(missing_worker.to_str().unwrap()).unwrap();
+    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
+        "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = []\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+    )).unwrap();
+    let repo = git2::Repository::init(&workspace).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    let base = repo
+        .commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+        .unwrap();
+    let existing = daemon::worktree::provision(&workspace, "T-11", "keep", Some(&managed)).unwrap();
+    std::fs::write(existing.path.join("keep"), "untouched").unwrap();
+    let started = daemon_command(&endpoint, &state)
+        .args(["--run-for", "60", "--trusted-repo"])
+        .arg(&workspace)
+        .arg("--worktree-root")
+        .arg(&managed)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let reply = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+            "harness_id": "fixture", "base_branch": "main", "prompt": "failed start", "client_request_key": "failed-key"
+        }),
+    )
+    .await;
+    assert_eq!(reply["response"], "error", "{reply}");
+    let retry = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+        "harness_id": "fixture", "base_branch": "main", "prompt": "failed start", "client_request_key": "failed-key"
+    })).await;
+    assert_eq!(retry, reply);
+    // Admission failures occupy receipts too; no key is silently evicted at capacity.
+    for n in 0..255 {
+        let result = session_request(&endpoint, serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+            "harness_id": "unknown", "base_branch": "main", "prompt": "x", "client_request_key": format!("key-{n}")
+        })).await;
+        assert_eq!(result["code"], "invalid_request", "{n}: {result}");
+    }
+    let full = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+        "harness_id": "unknown", "base_branch": "main", "prompt": "x", "client_request_key": "overflow"
+    })).await;
+    assert_eq!(full["code"], "busy");
+    let retained = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+        "harness_id": "fixture", "base_branch": "main", "prompt": "failed start", "client_request_key": "failed-key"
+    })).await;
+    assert_eq!(retained, reply);
+    let unkeyed = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "fixture",
+            "harness_id": "unknown", "base_branch": "main", "prompt": "x"
+        }),
+    )
+    .await;
+    assert_eq!(unkeyed["code"], "invalid_request");
+    assert_eq!(
+        std::fs::read_to_string(existing.path.join("keep")).unwrap(),
+        "untouched"
+    );
+    assert_eq!(
+        std::fs::read_dir(existing.path.parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+    let names = repo.worktrees().unwrap();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names.get(0).unwrap().unwrap(), "T-11");
+    assert_eq!(
+        repo.find_reference("refs/heads/main").unwrap().target(),
+        Some(base)
+    );
+    assert_eq!(
+        repo.branches(Some(git2::BranchType::Local))
+            .unwrap()
+            .count(),
+        2
+    );
+}
+
+#[test]
+#[ignore = "direct harness subprocess fixture"]
+fn create_prompt_fixture() {
+    std::fs::write(
+        "received-prompt",
+        std::env::var("FLEET_CREATE_PROMPT").unwrap(),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+#[ignore = "direct harness subprocess fixture"]
+fn routing_worker_fixture() {
+    use std::io::Write;
+    for line in std::io::stdin().lines() {
+        let line = line.unwrap();
+        if line.trim() == "quit" {
+            break;
+        }
+        if line.trim() == "dimensions" {
+            let (rows, cols) = routing_dimensions();
+            println!("DIMENSIONS-{rows}-{cols}");
+        } else {
+            println!("OUTPUT-{}", line.trim());
+        }
+        std::io::stdout().flush().unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn routing_dimensions() -> (u16, u16) {
+    worker_dimensions()
+}
+
+#[cfg(windows)]
+fn routing_dimensions() -> (u16, u16) {
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    let mut info = unsafe { std::mem::zeroed::<CONSOLE_SCREEN_BUFFER_INFO>() };
+    assert_ne!(
+        unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) },
+        0
+    );
+    (
+        (info.srWindow.Bottom - info.srWindow.Top + 1) as u16,
+        (info.srWindow.Right - info.srWindow.Left + 1) as u16,
+    )
+}
+
+#[tokio::test]
+async fn admitted_workers_route_independently() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("state");
+    let workspace = root.join("project");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    let binary = serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!("[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'routing_worker_fixture', '--nocapture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n")).unwrap();
+    std::fs::write(
+        workspace.join(".fleet/config.toml"),
+        "max_concurrent_workers = 2\n",
+    )
+    .unwrap();
+    let repo = git2::Repository::init(&workspace).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+        .unwrap();
+    let output = daemon_command(&endpoint, &state)
+        .args(["--run-for", "60", "--trusted-repo"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let create = || serde_json::json!({"protocol_version": 1, "request":"create_ticket", "title":"fixture", "harness_id":"fixture", "base_branch":"main", "prompt":"hello"});
+    let first = session_request(&endpoint, create()).await;
+    let second = session_request(&endpoint, create()).await;
+    let a = first["ticket_id"].as_str().unwrap();
+    let b = second["ticket_id"].as_str().unwrap();
+    assert_ne!(a, b);
+    let full = session_request(&endpoint, create()).await;
+    assert_eq!(full["code"], "busy");
+    let wrong = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_resize","ticket_id":"T-999","rows":24,"cols":80})).await;
+    assert_eq!(wrong["code"], "not_found");
+    let viewport_name = viewport_endpoint(&endpoint.name);
+    let mut display_a = connect(&viewport_name).await;
+    display_a
+        .write_all(format!("{a}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut display_b = connect(&viewport_name).await;
+    display_b
+        .write_all(format!("{b}\n").as_bytes())
+        .await
+        .unwrap();
+    for (id, text) in [(a, "only-first"), (b, "only-second")] {
+        let input = format!("{text}\r");
+        let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_input_bytes","ticket_id":id,"raw_bytes":input.as_bytes()})).await;
+        assert_eq!(reply["response"], "ok", "{reply}");
+    }
+    await_frame(&mut display_a, "first worker", |frame| {
+        viewport::contains(frame, "OUTPUT-only-first")
+            && !viewport::contains(frame, "OUTPUT-only-second")
+    })
+    .await;
+    await_frame(&mut display_b, "second worker", |frame| {
+        viewport::contains(frame, "OUTPUT-only-second")
+            && !viewport::contains(frame, "OUTPUT-only-first")
+    })
+    .await;
+    let resized = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_resize","ticket_id":b,"rows":36,"cols":109})).await;
+    assert_eq!(resized["response"], "ok", "{resized}");
+    await_frame(&mut display_b, "resized second worker", |frame| {
+        frame.rows.len() == 36
+            && frame.rows[35]
+                .iter()
+                .map(|run| run.text.len())
+                .sum::<usize>()
+                == 109
+    })
+    .await;
+    let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_input_bytes","ticket_id":b,"raw_bytes":b"dimensions\r"})).await;
+    assert_eq!(reply["response"], "ok", "{reply}");
+    await_frame(&mut display_b, "child PTY dimensions", |frame| {
+        viewport::contains(frame, "DIMENSIONS-36-109")
+    })
+    .await;
+    let quit = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_input_bytes","ticket_id":a,"raw_bytes":b"quit\r"})).await;
+    assert_eq!(quit["response"], "ok", "{quit}");
+    timeout(DEADLINE, async {
+        loop {
+            let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_resize","ticket_id":a,"rows":24,"cols":80})).await;
+            if reply["code"] == "not_found" { break; }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"pty_input_bytes","ticket_id":b,"raw_bytes":b"after-exit\r"})).await;
+    assert_eq!(reply["response"], "ok", "{reply}");
+    await_frame(&mut display_b, "surviving worker", |frame| {
+        viewport::contains(frame, "OUTPUT-after-exit")
+    })
+    .await;
+    // Closing the PTY route precedes watcher and session cleanup. The worker
+    // slot remains reserved until cleanup finishes, so admission can be busy.
+    timeout(DEADLINE, async {
+        loop {
+            let replacement = session_request(&endpoint, create()).await;
+            if replacement["code"] != "busy" {
+                assert_eq!(replacement["response"], "ok", "{replacement}");
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("replacement worker admitted after cleanup");
+}
+
+#[tokio::test]
+async fn zero_worker_limit_disables_admission() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("state");
+    let workspace = root.join("project");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    std::fs::write(
+        workspace.join(".fleet/config.toml"),
+        "max_concurrent_workers = 0\n",
+    )
+    .unwrap();
+    let _repo = git2::Repository::init(&workspace).unwrap();
+    let output = daemon_command(&endpoint, &state)
+        .args(["--run-for", "60", "--trusted-repo"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"create_ticket","title":"fixture","harness_id":"fixture","base_branch":"main","prompt":"hello"})).await;
+    assert_eq!(reply["code"], "busy", "{reply}");
+    assert!(!state.join("worktrees").exists());
+}
+
+#[tokio::test]
 async fn occupied_endpoint_prevents_readiness_and_releases_instance_lock() {
     let endpoint = Endpoint::private();
     let state = endpoint._directory.path().join("daemon-state");
@@ -155,6 +657,67 @@ try {
 exit 0
 "#;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn abort_reaps_explicit_session_and_emits_exit() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let workspace = root.join("workspace");
+    let state = root.join("state");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    std::fs::write(workspace.join(".fleet/harnesses.toml"),
+        "[harnesses.fixture]\nbinary = '/bin/sleep'\ninteractive_args = ['60']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n").unwrap();
+    let output = daemon_command(&endpoint, &state)
+        .args([
+            "--run-for",
+            "60",
+            "--ticket",
+            "T-25",
+            "--harness",
+            "fixture",
+            "--workspace",
+        ])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let mut events = connect(&endpoint.name).await;
+    let wrong = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "triage_action", "ticket_id": "T-26",
+            "action": {"type": "abort_ticket"}
+        }),
+    )
+    .await;
+    assert_eq!(wrong["response"], "error");
+    let reply = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25",
+            "action": {"type": "abort_ticket"}
+        }),
+    )
+    .await;
+    assert_eq!(reply["response"], "ok");
+    let mut line = String::new();
+    timeout(DEADLINE, events.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let event: ControlMessage<ServerEvent> = serde_json::from_str(&line).unwrap();
+    assert!(
+        matches!(event.payload, ServerEvent::PtyExited { ticket_id, .. } if ticket_id == "T-25")
+    );
+}
+
 #[test]
 #[ignore = "subprocess fixture launched by the diff integration test"]
 fn idle_diff_worker_fixture() {
@@ -173,6 +736,109 @@ fn idle_diff_worker_fixture() {
     }
     // Exit immediately: polling/debounce alone cannot publish this change.
     std::fs::write(workspace.join("final-edit"), "last change\n").unwrap();
+}
+
+#[tokio::test]
+async fn admitted_session_publishes_live_final_and_reconnect_diff() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let repo_path = root.join("repo");
+    let worktrees = root.join("worktrees");
+    let state = root.join("state");
+    std::fs::create_dir_all(repo_path.join(".fleet")).unwrap();
+    let binary = serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(repo_path.join(".fleet/harnesses.toml"), format!("[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'idle_diff_worker_fixture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n")).unwrap();
+    let repo = git2::Repository::init(&repo_path).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+        .unwrap();
+    let output = daemon_command(&endpoint, &state)
+        .args(["--run-for", "30", "--trusted-repo"])
+        .arg(&repo_path)
+        .arg("--worktree-root")
+        .arg(&worktrees)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"create_ticket","title":"Chosen title","harness_id":"fixture","base_branch":"main","prompt":"hello"})).await;
+    let id = reply["ticket_id"].as_str().unwrap();
+    let wt = repo
+        .find_worktree(repo.worktrees().unwrap().get(0).unwrap().unwrap())
+        .unwrap()
+        .path()
+        .to_owned();
+    let mut events = connect(&endpoint.name).await;
+    let mut line = String::new();
+    timeout(DEADLINE, events.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let initial: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(initial["ticket"]["id"], id);
+    assert_eq!(initial["ticket"]["title"], "Chosen title");
+    std::fs::write(wt.join("new-file"), "one\ntwo\n").unwrap();
+    let live = serde_json::json!({"added":2,"removed":0,"files_changed":1});
+    timeout(DEADLINE, async {
+        loop {
+            line.clear();
+            assert_ne!(events.read_line(&mut line).await.unwrap(), 0);
+            let e: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if e["ticket"]["diff"] == live {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut late = connect(&endpoint.name).await;
+    line.clear();
+    timeout(DEADLINE, late.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["ticket"]["diff"],
+        live
+    );
+    std::fs::write(wt.parent().unwrap().join("diff-worker-exit-requested"), "").unwrap();
+    let final_diff = serde_json::json!({"added":3,"removed":0,"files_changed":2});
+    let mut seen = false;
+    timeout(DEADLINE, async {
+        loop {
+            line.clear();
+            assert_ne!(events.read_line(&mut line).await.unwrap(), 0);
+            let e: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if e["event"] == "pty_exited" {
+                assert!(seen);
+                break;
+            }
+            seen |= e["ticket"]["diff"] == final_diff;
+        }
+    })
+    .await
+    .unwrap();
+    let mut after = connect(&endpoint.name).await;
+    line.clear();
+    timeout(DEADLINE, after.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(snapshot["ticket"]["diff"], final_diff);
+    assert_eq!(snapshot["ticket"]["title"], "Chosen title");
 }
 
 #[tokio::test]
@@ -762,6 +1428,32 @@ fn start(server: IpcServer) -> (oneshot::Sender<()>, JoinHandle<io::Result<()>>)
 async fn stop_server(stop: oneshot::Sender<()>, task: JoinHandle<io::Result<()>>) {
     stop.send(()).unwrap();
     timeout(DEADLINE, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_replays_latest_state_for_each_ticket() {
+    let endpoint = Endpoint::private();
+    let server = IpcServer::bind(&endpoint.name).unwrap();
+    let publisher = server.publisher();
+    let ServerEvent::TicketUpdated { mut ticket } = event("first") else {
+        unreachable!()
+    };
+    ticket.id = "T-1".into();
+    publisher.publish_current_ticket(ticket.clone()).unwrap();
+    let first = ServerEvent::TicketUpdated {
+        ticket: ticket.clone(),
+    };
+    ticket.id = "T-2".into();
+    ticket.title = "second".into();
+    publisher.publish_current_ticket(ticket.clone()).unwrap();
+    ticket.title = "second updated".into();
+    publisher.publish_current_ticket(ticket.clone()).unwrap();
+    let second = ServerEvent::TicketUpdated { ticket };
+    let (stop, task) = start(server);
+    let mut client = connect(&endpoint.name).await;
+    receive(&mut client, &first).await;
+    receive(&mut client, &second).await;
+    stop_server(stop, task).await;
 }
 
 #[tokio::test]

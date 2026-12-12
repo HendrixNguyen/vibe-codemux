@@ -8,14 +8,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::diff_watcher::{DiffStats, Registration, Watcher};
+use crate::load_harnesses;
+use crate::local_ipc::viewport::{ViewportInput, ViewportRegistry};
+use crate::local_ipc::{EventPublisher, RoutedRequest};
+use crate::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
 use core_protocol::{
     ClientRequest, ControlReply, RequestError, ServerEvent, TaskTicket, TicketDiff, TriageAction,
 };
-use daemon::diff_watcher::{DiffStats, Registration, Watcher};
-use daemon::load_harnesses;
-use daemon::local_ipc::viewport::{ViewportInput, ViewportRegistry};
-use daemon::local_ipc::{EventPublisher, RoutedRequest};
-use daemon::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
 use lanes::Lanes;
 use state_engine::TerminalViewport;
 use tokio::sync::{mpsc, watch};
@@ -28,9 +28,9 @@ const REAP_DEADLINE: Duration = Duration::from_secs(4);
 const PROMPT_QUIET: Duration = Duration::from_millis(1500);
 
 pub struct SessionOptions {
-    pub(crate) workspace: PathBuf,
-    pub(crate) ticket: String,
-    pub(crate) harness: String,
+    pub workspace: PathBuf,
+    pub ticket: String,
+    pub harness: String,
 }
 
 pub struct TicketSession {
@@ -51,7 +51,68 @@ pub struct TicketSession {
 }
 
 impl TicketSession {
+    /// Construct a real session under the trusted provisioning rollback guard.
+    pub fn provision_and_start(
+        project: &crate::admission::TrustedProject,
+        base: &str,
+        harness: &str,
+        title: &str,
+        prompt: &str,
+        root: Option<&Path>,
+        registry: ViewportRegistry,
+    ) -> Result<crate::admission::Admission<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        project.provision_and_start(
+            base,
+            harness,
+            "ticket",
+            root,
+            |ticket, harness, worktree| {
+                let options = SessionOptions {
+                    workspace: worktree.path.clone(),
+                    ticket: ticket.to_owned(),
+                    harness: harness.to_owned(),
+                };
+                // Attach and scan before launching: a registration failure is still
+                // inside the worktree rollback transaction and owns no child.
+                let mut watcher = Watcher::new();
+                let updates = watcher.register(Registration {
+                    ticket_id: ticket.to_owned(),
+                    primary_repo: project.checkout().to_owned(),
+                    worktree: worktree.path.clone(),
+                    branch: worktree.branch.clone(),
+                    base_branch: base.to_owned(),
+                })?;
+                let mut session = Self::start_with_prompt(&options, registry, Some(prompt))?;
+                session.watcher = Some(watcher);
+                session.updates = Some(updates);
+                if let Some(lanes) = &mut session.lanes {
+                    lanes.set_title(title);
+                } else {
+                    session.watched_ticket = Some(lanes::initial_ticket(
+                        ticket,
+                        harness,
+                        worktree.branch.clone(),
+                        title,
+                    ));
+                }
+                Ok(session)
+            },
+        )
+    }
+
+    pub fn ticket_id(&self) -> &str {
+        &self.ticket
+    }
+
     pub fn start(options: &SessionOptions, registry: ViewportRegistry) -> io::Result<Self> {
+        Self::start_with_prompt(options, registry, None)
+    }
+
+    fn start_with_prompt(
+        options: &SessionOptions,
+        registry: ViewportRegistry,
+        prompt: Option<&str>,
+    ) -> io::Result<Self> {
         let workspace = options.workspace.canonicalize()?;
         if !workspace.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
@@ -73,6 +134,9 @@ impl TicketSession {
         let lanes = Lanes::load(&workspace, &options.ticket, &options.harness)?;
         let mut command = PtyCommand::new(&harness.binary);
         command.args(&harness.interactive_args);
+        if let Some(prompt) = prompt {
+            command.env("FLEET_CREATE_PROMPT", prompt);
+        }
         set_workspace(&mut command, &workspace);
         let size = PtySize::default();
         let viewport = registry.register(&options.ticket, size.rows, size.cols)?;
@@ -111,7 +175,12 @@ impl TicketSession {
         .await
         .map_err(io::Error::other)??;
         if self.lanes.is_none() {
-            self.watched_ticket = Some(lanes::new_ticket(&self.ticket, harness, branch));
+            self.watched_ticket = Some(lanes::initial_ticket(
+                &self.ticket,
+                harness,
+                branch,
+                &self.ticket,
+            ));
         }
         self.watcher = Some(watcher);
         self.updates = Some(updates);
@@ -157,10 +226,12 @@ impl TicketSession {
             .and_then(|updates| *updates.borrow_and_update());
         let published = if let Some(stats) = initial {
             self.publish_diff(stats, &events)
+        } else if let Some(lanes) = &self.lanes {
+            lanes.publish(&events)
+        } else if let Some(ticket) = &self.watched_ticket {
+            events.publish_current_ticket(ticket.clone())
         } else {
-            self.lanes
-                .as_ref()
-                .map_or(Ok(()), |lanes| lanes.publish(&events))
+            Ok(())
         };
         let result = match published {
             Ok(()) => tokio::select! {
@@ -293,8 +364,13 @@ impl TicketSession {
                 command = commands.recv(), if !commands.is_closed() => {
                     if let Some(RoutedRequest { request, reply }) = command && !reply.is_closed() {
                         let approving = matches!(request, ClientRequest::TriageAction { action: TriageAction::ApprovePrompt(_), .. });
+                        let aborting = matches!(&request, ClientRequest::TriageAction {
+                            ticket_id, action: TriageAction::AbortTicket
+                        } if ticket_id == &self.ticket);
                         let result = if self.exit.is_some() || eof {
                             Err(RequestError::NotFound)
+                        } else if aborting {
+                            Ok(())
                         } else {
                             self.apply(request, events).await
                         };
@@ -302,7 +378,11 @@ impl TicketSession {
                             // Only output arriving after approval can arm a new prompt.
                             pending_scan = false;
                         }
-                        let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok));
+                        let stop = aborting && result.is_ok();
+                        let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok { ticket_id: None }));
+                        if stop {
+                            return Ok(());
+                        }
                     }
                 }
                 read = self.pty.read(&mut buffer), if !eof => {
@@ -445,7 +525,7 @@ fn set_workspace(command: &mut PtyCommand, workspace: &Path) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use daemon::local_ipc::IpcServer;
+    use crate::local_ipc::IpcServer;
     use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
