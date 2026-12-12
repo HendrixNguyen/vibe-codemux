@@ -1103,7 +1103,7 @@ async fn exercise_ticket_session(verify_ok: bool) {
     .await;
 
     eprintln!("Observed prompt over the viewport");
-    expect_lane(&mut events, "NeedsYou").await;
+    let prompt = expect_lane(&mut events, "NeedsYou").await;
     let raw_approval = session_request(&endpoint, serde_json::json!({
         "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
     })).await;
@@ -1154,10 +1154,10 @@ async fn exercise_ticket_session(verify_ok: bool) {
     .await;
 
     eprintln!("Observed resized viewport");
-    approve_tool(&endpoint, &mut events).await;
+    approve_tool(&endpoint, &mut events, &prompt["prompt_id"]).await;
     if !verify_ok {
-        expect_lane(&mut events, "NeedsYou").await;
-        approve_tool(&endpoint, &mut events).await;
+        let prompt = expect_lane(&mut events, "NeedsYou").await;
+        approve_tool(&endpoint, &mut events, &prompt["prompt_id"]).await;
     }
     let mut line = String::new();
     timeout(DEADLINE, events.read_line(&mut line))
@@ -1262,15 +1262,19 @@ fn fixture_ticket_repo(workspace: &std::path::Path) -> git2::Repository {
     repo
 }
 
-async fn approve_tool(endpoint: &Endpoint, events: &mut BufReader<Client>) {
+async fn approve_tool(
+    endpoint: &Endpoint,
+    events: &mut BufReader<Client>,
+    prompt_id: &serde_json::Value,
+) {
     let approved = session_request(endpoint, serde_json::json!({
-        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_tool"}
+        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_prompt", "text":prompt_id.as_str().unwrap()}
     })).await;
     assert_eq!(approved["response"], "ok", "{approved}");
     expect_lane(events, "Working").await;
 }
 
-async fn expect_lane(client: &mut BufReader<Client>, expected: &str) {
+async fn expect_lane(client: &mut BufReader<Client>, expected: &str) -> serde_json::Value {
     let mut line = String::new();
     timeout(DEADLINE, client.read_line(&mut line))
         .await
@@ -1281,6 +1285,7 @@ async fn expect_lane(client: &mut BufReader<Client>, expected: &str) {
     assert_eq!(event["ticket"]["id"], "T-25");
     assert_eq!(event["ticket"]["lane"]["type"], expected, "{event}");
     eprintln!("Observed ticket lane: {expected}");
+    event["ticket"]["lane"].clone()
 }
 
 async fn wait_for_daemon_unlock(state: &std::path::Path) {

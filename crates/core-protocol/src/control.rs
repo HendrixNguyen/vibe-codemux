@@ -58,6 +58,7 @@ pub enum ClientRequest {
 #[serde(tag = "type", content = "text", rename_all = "snake_case")]
 pub enum TriageAction {
     ApproveTool,
+    ApprovePrompt(String),
     RejectTool,
     SendReply(String),
     TriggerMerge,

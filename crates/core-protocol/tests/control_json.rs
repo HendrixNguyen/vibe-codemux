@@ -86,6 +86,10 @@ fn pty_resize_preserves_rows_and_columns() {
 fn triage_request_round_trips_every_action() {
     let actions = [
         (TriageAction::ApproveTool, json!({"type": "approve_tool"})),
+        (
+            TriageAction::ApprovePrompt("prompt-1".into()),
+            json!({"type": "approve_prompt", "text": "prompt-1"}),
+        ),
         (TriageAction::RejectTool, json!({"type": "reject_tool"})),
         (
             TriageAction::SendReply("Tiếp tục\r\n".into()),
