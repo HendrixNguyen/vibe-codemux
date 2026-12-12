@@ -62,10 +62,16 @@ impl TerminalViewport {
 
     /// Plain text from the last nonblank visible row, independent of ANSI styling.
     pub fn last_nonblank_row(&self) -> Option<String> {
+        self.last_nonblank_row_with_index().map(|(_, text)| text)
+    }
+
+    /// Physical row index and text, for distinguishing new output from an unchanged prompt.
+    pub fn last_nonblank_row_with_index(&self) -> Option<(usize, String)> {
         let screen = self.parser.screen();
         screen
             .rows(0, screen.size().1.get())
-            .filter(|text| !text.trim().is_empty())
+            .enumerate()
+            .filter(|(_, text)| !text.trim().is_empty())
             .last()
     }
 

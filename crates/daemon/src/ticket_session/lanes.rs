@@ -4,15 +4,19 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use core_protocol::{
     ProjectConfig, PtyExitOutcome, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
 };
 use daemon::local_ipc::EventPublisher;
 use git2::{BranchType, Oid, Repository, StatusOptions};
+use state_engine::{Event, Transition, transition};
 use tokio::process::Command;
 use tokio::time::timeout;
+
+static PROMPT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const VERIFY_DEADLINE: Duration = Duration::from_secs(300);
 
@@ -21,9 +25,23 @@ pub(super) struct Lanes {
     base: String,
     verifier: Vec<String>,
     ticket: TaskTicket,
+    attempted_prompt: Option<String>,
+    delivered_row: Option<usize>,
 }
 
 impl Lanes {
+    #[cfg(all(test, unix))]
+    pub(super) fn fixture() -> Self {
+        Self {
+            workspace: PathBuf::new(),
+            base: String::new(),
+            verifier: vec![],
+            ticket: new_ticket("T-23", "fixture", "ticket".into()),
+            attempted_prompt: None,
+            delivered_row: None,
+        }
+    }
+
     pub(super) fn load(workspace: &Path, ticket: &str, harness: &str) -> io::Result<Option<Self>> {
         let config = ProjectConfig::load(workspace).map_err(io::Error::other)?;
         let Some(verify_cmd) = config.verify_cmd else {
@@ -40,6 +58,8 @@ impl Lanes {
             base: config.base_branch,
             verifier,
             ticket: new_ticket(ticket, harness, branch_name),
+            attempted_prompt: None,
+            delivered_row: None,
         }))
     }
 
@@ -58,22 +78,38 @@ impl Lanes {
 
     pub(super) fn observe_prompt(
         &mut self,
-        line: Option<String>,
+        line: Option<(usize, String)>,
         events: &EventPublisher,
     ) -> io::Result<()> {
+        let text = line.as_ref().map(|(_, text)| text.trim());
+        // Re-observing the spent prompt is not a new approval. An identical
+        // prompt on another settled row can be new only after a full delivery;
+        // never use movement alone to clear an uncertain write.
+        if self.attempted_prompt.as_deref().is_some_and(|prompt| {
+            text != Some(prompt)
+                || self
+                    .delivered_row
+                    .is_some_and(|previous| line.as_ref().is_some_and(|(row, _)| *row != previous))
+        }) {
+            self.attempted_prompt = None;
+            self.delivered_row = None;
+        }
         if !matches!(self.ticket.lane, TicketLane::Working { .. }) {
             return Ok(());
         }
-        let prompt = line
-            .as_deref()
-            .map(str::trim)
-            .filter(|line| line.ends_with("[y/N]"));
-        if let Some(prompt) = prompt {
-            self.ticket.lane = TicketLane::NeedsYou {
-                reason: prompt.to_owned(),
-                pending_command: None,
-            };
-            self.publish(events)?;
+        let prompt = text.filter(|line| line.ends_with("[y/N]"));
+        if let Some(prompt) = prompt
+            && self.attempted_prompt.as_deref() != Some(prompt)
+        {
+            let decision = transition(
+                Some(&self.ticket.lane),
+                &Event::Permission {
+                    reason: prompt.to_owned(),
+                    pending_command: None,
+                },
+            )
+            .expect("prompt is only observed while working");
+            self.apply_transition(decision, events)?;
         }
         Ok(())
     }
@@ -91,13 +127,61 @@ impl Lanes {
         if let TicketLane::NeedsYou { reason, .. } = &self.ticket.lane
             && line.map(str::trim) != Some(reason.as_str())
         {
-            self.resume(events)?;
+            let decision = transition(Some(&self.ticket.lane), &Event::PromptInvalidated)
+                .expect("only an approval can be invalidated");
+            self.apply_transition(decision, events)?;
         }
         Ok(())
     }
 
-    pub(super) fn resume(&mut self, events: &EventPublisher) -> io::Result<()> {
-        self.ticket.lane = working();
+    pub(super) fn prompt_id(&self) -> Option<&str> {
+        match &self.ticket.lane {
+            TicketLane::NeedsYou { prompt_id, .. } => prompt_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn approval(&mut self, prompt_id: &str) -> Option<Transition> {
+        if self.prompt_id() != Some(prompt_id) {
+            return None;
+        }
+        let TicketLane::NeedsYou { reason, .. } = &self.ticket.lane else {
+            return None;
+        };
+        if self.attempted_prompt.as_deref() == Some(reason) {
+            return None;
+        }
+        let decision = transition(Some(&self.ticket.lane), &Event::Approve)?;
+        // Reserve before writing: even an error or cancellation may have delivered bytes.
+        self.attempted_prompt = Some(reason.clone());
+        self.delivered_row = None;
+        Some(decision)
+    }
+
+    pub(super) fn approval_delivered(
+        &mut self,
+        decision: Transition,
+        row: usize,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        self.delivered_row = Some(row);
+        self.apply_transition(decision, events)
+    }
+
+    pub(super) fn apply_transition(
+        &mut self,
+        mut decision: Transition,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        if let TicketLane::NeedsYou { prompt_id, .. } = &mut decision.lane {
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let sequence = PROMPT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            *prompt_id = Some(format!("{time}-{}-{sequence}", std::process::id()));
+        }
+        self.ticket.lane = decision.lane;
         self.publish(events)
     }
 
@@ -123,11 +207,14 @@ impl Lanes {
             },
         };
         self.ticket.diff = before.diff;
-        self.ticket.lane = TicketLane::InReview {
-            verifier: "project verify_cmd".into(),
-            attempt: 1,
-        };
-        self.publish(events)?;
+        let decision = transition(
+            Some(&self.ticket.lane),
+            &Event::AgentFinished {
+                verifier: "project verify_cmd".into(),
+            },
+        )
+        .ok_or_else(|| io::Error::other("invalid lane before verification"))?;
+        self.apply_transition(decision, events)?;
         tokio::select! {
             biased;
             () = &mut shutdown => return self.fail("verification cancelled by daemon shutdown", events),
@@ -179,8 +266,17 @@ impl Lanes {
         if before.head != after.head || before.base != after.base {
             return self.fail("branch or base changed during verification", events);
         }
-        self.ticket.lane = TicketLane::ReadyToMerge;
-        self.publish(events)
+        // Both inspections establish a clean, non-empty candidate; the head
+        // and base equality check above ensures verification covered that candidate.
+        let decision = transition(
+            Some(&self.ticket.lane),
+            &Event::VerificationPassed {
+                clean: true,
+                non_empty: true,
+            },
+        )
+        .ok_or_else(|| io::Error::other("invalid lane after verification"))?;
+        self.apply_transition(decision, events)
     }
 
     async fn inspect_async(&self) -> io::Result<Candidate> {
@@ -209,7 +305,9 @@ pub(super) fn new_ticket(ticket: &str, harness: &str, branch_name: String) -> Ta
         title: ticket.to_owned(),
         harness_id: harness.to_owned(),
         branch_name,
-        lane: working(),
+        lane: transition(None, &Event::Create)
+            .expect("creation has no preconditions")
+            .lane,
         diff: TicketDiff {
             added: 0,
             removed: 0,
@@ -219,12 +317,6 @@ pub(super) fn new_ticket(ticket: &str, harness: &str, branch_name: String) -> Ta
             cost_usd: 0.0,
             cache_hit_ratio: 0.0,
         },
-    }
-}
-
-fn working() -> TicketLane {
-    TicketLane::Working {
-        activity_summary: None,
     }
 }
 
