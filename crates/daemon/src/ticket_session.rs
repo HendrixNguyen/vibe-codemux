@@ -10,14 +10,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::diff_watcher::{DiffStats, Registration, Watcher};
+use crate::load_harnesses;
+use crate::local_ipc::viewport::{ViewportInput, ViewportRegistry};
+use crate::local_ipc::{EventPublisher, RoutedRequest};
+use crate::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
 use core_protocol::{
     ClientRequest, ControlReply, RequestError, ServerEvent, TaskTicket, TicketDiff, TriageAction,
 };
-use daemon::diff_watcher::{DiffStats, Registration, Watcher};
-use daemon::load_harnesses;
-use daemon::local_ipc::viewport::{ViewportInput, ViewportRegistry};
-use daemon::local_ipc::{EventPublisher, RoutedRequest};
-use daemon::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
 use lanes::Lanes;
 use state_engine::TerminalViewport;
 use tokio::sync::{mpsc, watch};
@@ -30,9 +30,9 @@ const REAP_DEADLINE: Duration = Duration::from_secs(4);
 const PROMPT_QUIET: Duration = Duration::from_millis(1500);
 
 pub struct SessionOptions {
-    pub(crate) workspace: PathBuf,
-    pub(crate) ticket: String,
-    pub(crate) harness: String,
+    pub workspace: PathBuf,
+    pub ticket: String,
+    pub harness: String,
 }
 
 pub struct TicketSession {
@@ -46,13 +46,81 @@ pub struct TicketSession {
     watched_ticket: Option<TaskTicket>,
     watcher: Option<Watcher>,
     updates: Option<watch::Receiver<Option<DiffStats>>>,
+    #[cfg(test)]
+    fail_after_prefix: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    write_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl TicketSession {
+    /// Construct a real session under the trusted provisioning rollback guard.
+    pub fn provision_and_start(
+        project: &crate::admission::TrustedProject,
+        base: &str,
+        harness: &str,
+        title: &str,
+        prompt: &str,
+        root: Option<&Path>,
+        launch: (ViewportRegistry, &OsStr),
+    ) -> Result<crate::admission::Admission<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        project.provision_and_start(
+            base,
+            harness,
+            "ticket",
+            root,
+            |ticket, harness, worktree| {
+                let options = SessionOptions {
+                    workspace: worktree.path.clone(),
+                    ticket: ticket.to_owned(),
+                    harness: harness.to_owned(),
+                };
+                // Attach and scan before launching: a registration failure is still
+                // inside the worktree rollback transaction and owns no child.
+                let mut watcher = Watcher::new();
+                let updates = watcher.register(Registration {
+                    ticket_id: ticket.to_owned(),
+                    primary_repo: project.checkout().to_owned(),
+                    worktree: worktree.path.clone(),
+                    branch: worktree.branch.clone(),
+                    base_branch: base.to_owned(),
+                })?;
+                let (registry, ipc_endpoint) = launch;
+                let mut session =
+                    Self::start_with_prompt(&options, registry, ipc_endpoint, Some(prompt))?;
+                session.watcher = Some(watcher);
+                session.updates = Some(updates);
+                if let Some(lanes) = &mut session.lanes {
+                    lanes.set_title(title);
+                } else {
+                    session.watched_ticket = Some(lanes::initial_ticket(
+                        ticket,
+                        harness,
+                        worktree.branch.clone(),
+                        title,
+                    ));
+                }
+                Ok(session)
+            },
+        )
+    }
+
+    pub fn ticket_id(&self) -> &str {
+        &self.ticket
+    }
+
     pub fn start(
         options: &SessionOptions,
         registry: ViewportRegistry,
         ipc_endpoint: &OsStr,
+    ) -> io::Result<Self> {
+        Self::start_with_prompt(options, registry, ipc_endpoint, None)
+    }
+
+    fn start_with_prompt(
+        options: &SessionOptions,
+        registry: ViewportRegistry,
+        ipc_endpoint: &OsStr,
+        prompt: Option<&str>,
     ) -> io::Result<Self> {
         let workspace = options.workspace.canonicalize()?;
         if !workspace.is_dir() {
@@ -81,6 +149,9 @@ impl TicketSession {
             ipc_endpoint,
         );
         command.args(&harness.interactive_args);
+        if let Some(prompt) = prompt {
+            command.env("FLEET_CREATE_PROMPT", prompt);
+        }
         set_workspace(&mut command, &workspace);
         let size = PtySize::default();
         let viewport = registry.register(&options.ticket, size.rows, size.cols)?;
@@ -97,6 +168,10 @@ impl TicketSession {
                 watched_ticket: None,
                 watcher: None,
                 updates: None,
+                #[cfg(test)]
+                fail_after_prefix: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                write_calls: std::sync::atomic::AtomicUsize::new(0),
             }),
             Err(error) => {
                 registry.retire(&options.ticket, &viewport)?;
@@ -115,7 +190,12 @@ impl TicketSession {
         .await
         .map_err(io::Error::other)??;
         if self.lanes.is_none() {
-            self.watched_ticket = Some(lanes::new_ticket(&self.ticket, harness, branch));
+            self.watched_ticket = Some(lanes::initial_ticket(
+                &self.ticket,
+                harness,
+                branch,
+                &self.ticket,
+            ));
         }
         self.watcher = Some(watcher);
         self.updates = Some(updates);
@@ -161,10 +241,12 @@ impl TicketSession {
             .and_then(|updates| *updates.borrow_and_update());
         let published = if let Some(stats) = initial {
             self.publish_diff(stats, &events)
+        } else if let Some(lanes) = &self.lanes {
+            lanes.publish(&events)
+        } else if let Some(ticket) = &self.watched_ticket {
+            events.publish_current_ticket(ticket.clone())
         } else {
-            self.lanes
-                .as_ref()
-                .map_or(Ok(()), |lanes| lanes.publish(&events))
+            Ok(())
         };
         let result = match published {
             Ok(()) => tokio::select! {
@@ -281,7 +363,7 @@ impl TicketSession {
                 () = &mut prompt, if pending_scan && !eof && self.exit.is_none() => {
                     pending_scan = false;
                     if let Some(lanes) = &mut self.lanes {
-                        lanes.observe_prompt(self.viewport.last_nonblank_row()?, events)?;
+                        lanes.observe_prompt(self.viewport.last_nonblank_row_with_index()?, events)?;
                     }
                 }
                 changed = async { self.updates.as_mut().unwrap().changed().await }, if self.updates.is_some() && self.exit.is_none() && !eof => {
@@ -296,9 +378,14 @@ impl TicketSession {
                 }
                 command = commands.recv(), if !commands.is_closed() => {
                     if let Some(RoutedRequest { request, reply }) = command && !reply.is_closed() {
-                        let approving = matches!(request, ClientRequest::TriageAction { action: TriageAction::ApproveTool, .. });
+                        let approving = matches!(request, ClientRequest::TriageAction { action: TriageAction::ApprovePrompt(_), .. });
+                        let aborting = matches!(&request, ClientRequest::TriageAction {
+                            ticket_id, action: TriageAction::AbortTicket
+                        } if ticket_id == &self.ticket);
                         let result = if self.exit.is_some() || eof {
                             Err(RequestError::NotFound)
+                        } else if aborting {
+                            Ok(())
                         } else {
                             self.apply(request, events).await
                         };
@@ -306,7 +393,11 @@ impl TicketSession {
                             // Only output arriving after approval can arm a new prompt.
                             pending_scan = false;
                         }
-                        let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok));
+                        let stop = aborting && result.is_ok();
+                        let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok { ticket_id: None }));
+                        if stop {
+                            return Ok(());
+                        }
                     }
                 }
                 read = self.pty.read(&mut buffer), if !eof => {
@@ -315,10 +406,8 @@ impl TicketSession {
                     if !eof {
                         self.viewport.feed(&buffer[..count])?;
                         if let Some(lanes) = &mut self.lanes {
-                            if lanes.awaiting_approval() {
-                                let line = self.viewport.last_nonblank_row()?;
-                                lanes.invalidate_changed_prompt(line.as_deref(), events)?;
-                            }
+                            let line = self.viewport.last_nonblank_row()?;
+                            lanes.invalidate_changed_prompt(line.as_deref(), events)?;
                             pending_scan = true;
                             prompt.as_mut().reset(Instant::now() + PROMPT_QUIET);
                         }
@@ -370,8 +459,12 @@ impl TicketSession {
                     .map_err(|_| RequestError::SessionIo)
             }
             ClientRequest::TriageAction {
-                ticket_id,
                 action: TriageAction::ApproveTool,
+                ..
+            } => Err(RequestError::InvalidRequest),
+            ClientRequest::TriageAction {
+                ticket_id,
+                action: TriageAction::ApprovePrompt(prompt_id),
             } => {
                 if ticket_id != &self.ticket {
                     return Err(RequestError::NotFound);
@@ -381,19 +474,26 @@ impl TicketSession {
                 };
                 let visible = self
                     .viewport
-                    .last_nonblank_row()
+                    .last_nonblank_row_with_index()
                     .map_err(|_| RequestError::SessionIo)?;
                 lanes
-                    .invalidate_changed_prompt(visible.as_deref(), events)
+                    .invalidate_changed_prompt(
+                        visible.as_ref().map(|(_, text)| text.as_str()),
+                        events,
+                    )
                     .map_err(|_| RequestError::SessionIo)?;
-                if !lanes.awaiting_approval() {
-                    return Err(RequestError::InvalidRequest);
-                }
-                self.write(b"y\r").await?;
+                let (row, _) = visible.ok_or(RequestError::InvalidRequest)?;
+                let decision = lanes
+                    .approval(prompt_id)
+                    .ok_or(RequestError::InvalidRequest)?;
+                let state_engine::Effect::WritePty(bytes) = &decision.effect else {
+                    return Err(RequestError::SessionIo);
+                };
+                self.write(bytes).await?;
                 self.lanes
                     .as_mut()
                     .unwrap()
-                    .resume(events)
+                    .approval_delivered(decision, row, events)
                     .map_err(|_| RequestError::SessionIo)
             }
             _ => Err(RequestError::UnsupportedRequest),
@@ -401,6 +501,21 @@ impl TicketSession {
     }
 
     async fn write(&self, bytes: &[u8]) -> Result<(), RequestError> {
+        #[cfg(test)]
+        {
+            self.write_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self
+                .fail_after_prefix
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                self.pty
+                    .write_all(&bytes[..1])
+                    .await
+                    .map_err(|_| RequestError::SessionIo)?;
+                return Err(RequestError::SessionIo);
+            }
+        }
         timeout(COMMAND_TIMEOUT, self.pty.write_all(bytes))
             .await
             .map_err(|_| RequestError::SessionIo)?
@@ -420,4 +535,107 @@ fn set_workspace(command: &mut PtyCommand, workspace: &Path) {
     command.current_dir(workspace);
     #[cfg(windows)]
     command.cwd(workspace);
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::local_ipc::IpcServer;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn partial_approval_delivery_does_not_resume_or_retry() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let server = IpcServer::bind(dir.path().join("ipc.sock")).unwrap();
+        let events = server.publisher();
+        let registry = ViewportRegistry::default();
+        let viewport = registry.register("T-23", 24, 80).unwrap();
+        let (exit_tx, exits) = mpsc::unbounded_channel();
+        let mut command = PtyCommand::new("/bin/sh");
+        command.args(["-c", "sleep 30"]);
+        let pty = PtySession::spawn("T-23", command, PtySize::default(), exit_tx).unwrap();
+        let mut lanes = Lanes::fixture();
+        viewport.feed(b"Allow? [y/N]").unwrap();
+        lanes
+            .observe_prompt(viewport.last_nonblank_row_with_index().unwrap(), &events)
+            .unwrap();
+        assert!(lanes.awaiting_approval());
+        let first_prompt = lanes.prompt_id().unwrap().to_owned();
+        let mut session = TicketSession {
+            ticket: "T-23".into(),
+            pty,
+            registry,
+            viewport,
+            exits,
+            exit: None,
+            lanes: Some(lanes),
+            watched_ticket: None,
+            watcher: None,
+            updates: None,
+            fail_after_prefix: std::sync::atomic::AtomicBool::new(true),
+            write_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let request = ClientRequest::TriageAction {
+            ticket_id: "T-23".into(),
+            action: TriageAction::ApprovePrompt(first_prompt),
+        };
+        assert!(matches!(
+            session.apply(request.clone(), &events).await,
+            Err(RequestError::SessionIo)
+        ));
+        assert!(session.lanes.as_ref().unwrap().awaiting_approval());
+        assert!(matches!(
+            session.apply(request.clone(), &events).await,
+            Err(RequestError::InvalidRequest)
+        ));
+        // A genuinely changed visible prompt may be approved independently.
+        session.viewport.feed(b"\r\x1b[2KAnother? [y/N]").unwrap();
+        let line = session.viewport.last_nonblank_row_with_index().unwrap();
+        let lanes = session.lanes.as_mut().unwrap();
+        lanes
+            .invalidate_changed_prompt(line.as_ref().map(|(_, text)| text.as_str()), &events)
+            .unwrap();
+        lanes.observe_prompt(line, &events).unwrap();
+        let replacement = ClientRequest::TriageAction {
+            ticket_id: "T-23".into(),
+            action: TriageAction::ApprovePrompt(lanes.prompt_id().unwrap().to_owned()),
+        };
+        session
+            .fail_after_prefix
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            session.apply(request, &events).await,
+            Err(RequestError::InvalidRequest)
+        ));
+        assert_eq!(
+            session
+                .write_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(session.apply(replacement.clone(), &events).await.is_ok());
+        // Re-observing the same visible prompt is not a new approval.
+        let line = session.viewport.last_nonblank_row_with_index().unwrap();
+        session
+            .lanes
+            .as_mut()
+            .unwrap()
+            .observe_prompt(line, &events)
+            .unwrap();
+        assert!(matches!(
+            session.apply(replacement, &events).await,
+            Err(RequestError::InvalidRequest)
+        ));
+        assert_eq!(
+            session
+                .write_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "only the original and changed prompts may be written"
+        );
+        session.finish().await.unwrap();
+    }
 }

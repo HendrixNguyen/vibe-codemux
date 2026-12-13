@@ -1,7 +1,8 @@
 use std::ffi::OsStr;
 
-use daemon::pty::PtyCommand;
 use serde_json::{Value, json};
+
+use crate::pty::PtyCommand;
 
 pub(super) fn configure(
     command: &mut PtyCommand,

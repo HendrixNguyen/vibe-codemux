@@ -1,10 +1,13 @@
 //! Local AFM-3 control stream. Subscribers keep their write side open and send
 //! no data. Events are compact LF-terminated JSON. Tracked sessions send the
-//! latest ticket state to new subscribers; other events are not replayed. If a request
+//! latest state for active tickets and the 64 most recently completed tickets
+//! to new subscribers; older completed metadata is evicted from memory. Replay
+//! lasts only for this daemon process. Other events are not replayed. If a request
 //! handler is enabled, an inbound line switches that connection to handling one
 //! command and returning a reply before closing. A previously queued event
 //! may arrive before the reply; command clients identify replies by their tag.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io::{self, Write};
@@ -36,6 +39,7 @@ pub mod viewport;
 /// Maximum UTF-8 JSON payload size, excluding the trailing LF byte.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 const EVENT_BACKLOG: usize = 32;
+const COMPLETED_SNAPSHOT_LIMIT: usize = 64;
 const MAX_CLIENTS: usize = 32;
 const WRITE_DEADLINE: Duration = Duration::from_secs(1);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
@@ -56,7 +60,13 @@ pub struct IpcServer {
 #[derive(Clone)]
 pub struct EventPublisher {
     frames: broadcast::Sender<EventFrame>,
-    current: Arc<Mutex<Option<EventFrame>>>,
+    current: Arc<Mutex<Snapshots>>,
+}
+
+#[derive(Default)]
+struct Snapshots {
+    frames: BTreeMap<String, EventFrame>,
+    completed: VecDeque<String>,
 }
 
 impl IpcServer {
@@ -137,25 +147,72 @@ impl EventPublisher {
         }
     }
 
-    fn subscribe(&self) -> (broadcast::Receiver<EventFrame>, Option<EventFrame>) {
+    fn subscribe(&self) -> (broadcast::Receiver<EventFrame>, VecDeque<EventFrame>) {
         let current = self
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        (self.frames.subscribe(), current.clone())
+        (
+            self.frames.subscribe(),
+            current.frames.values().cloned().collect(),
+        )
     }
 
-    /// Store the active ticket's latest state and broadcast it. The same lock
+    /// Store each ticket's latest state and broadcast it. The same lock
     /// during subscription prevents a gap or duplicate snapshot.
     pub fn publish_current_ticket(&self, ticket: TaskTicket) -> io::Result<()> {
+        let id = ticket.id.clone();
         let frame = encode(ServerEvent::TicketUpdated { ticket })?;
         let mut current = self
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        *current = Some(frame.clone());
+        current.completed.retain(|old| old != &id);
+        current.frames.insert(id, frame.clone());
         let _ = self.frames.send(frame);
         Ok(())
+    }
+
+    pub(crate) fn fail_ticket(&self, id: &str) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(frame) = current.frames.get_mut(id) else {
+            return;
+        };
+        let Ok(ControlMessage {
+            payload: ServerEvent::TicketUpdated { mut ticket },
+            ..
+        }) = serde_json::from_slice(frame)
+        else {
+            return;
+        };
+        ticket.lane = core_protocol::TicketLane::Failed {
+            error: "Ticket session I/O failed".into(),
+        };
+        if let Ok(failed) = encode(ServerEvent::TicketUpdated { ticket }) {
+            *frame = failed.clone();
+            let _ = self.frames.send(failed);
+        }
+    }
+
+    /// Retain the last final snapshot until displaced by newer completions.
+    /// Active tickets are never selected for eviction.
+    pub fn complete_ticket(&self, id: &str) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !current.frames.contains_key(id) {
+            return;
+        }
+        current.completed.retain(|old| old != id);
+        current.completed.push_back(id.to_owned());
+        while current.completed.len() > COMPLETED_SNAPSHOT_LIMIT {
+            let oldest = current.completed.pop_front().unwrap();
+            current.frames.remove(&oldest);
+        }
     }
 
     /// Returns the number of clients subscribed at the point of publication.
@@ -205,7 +262,7 @@ impl Client {
     async fn serve(
         mut self,
         frames: broadcast::Receiver<EventFrame>,
-        initial: Option<EventFrame>,
+        initial: VecDeque<EventFrame>,
         requests: Option<mpsc::Sender<RoutedRequest>>,
     ) {
         serve_stream(&mut self.0, frames, initial, requests.as_ref()).await;
@@ -215,7 +272,7 @@ impl Client {
 async fn serve_stream(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     mut frames: broadcast::Receiver<EventFrame>,
-    mut initial: Option<EventFrame>,
+    mut initial: VecDeque<EventFrame>,
     requests: Option<&mpsc::Sender<RoutedRequest>>,
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
@@ -241,7 +298,7 @@ async fn serve_stream(
         () = async {
             // A lagged receiver disconnects rather than silently skipping events.
             loop {
-                let frame = match initial.take() {
+                let frame = match initial.pop_front() {
                     Some(frame) => frame,
                     None => match frames.recv().await {
                         Ok(frame) => frame,
@@ -288,6 +345,9 @@ async fn command_reply(
         }
         let envelope: ControlMessage<ClientRequest> =
             serde_json::from_slice(&line).map_err(|_| RequestError::InvalidRequest)?;
+        // An admission may require arbitrarily slow Git/process setup. Once
+        // dispatched, do not manufacture a timeout while it is still running.
+        let admission = matches!(envelope.payload, ClientRequest::CreateTicket { .. });
         let (reply, receive) = oneshot::channel();
         requests
             .try_send(RoutedRequest {
@@ -300,12 +360,17 @@ async fn command_reply(
             })?;
         tokio::select! {
             biased;
-            // EOF before dispatch drops the oneshot receiver. Extra input is
-            // not a second request; command clients send exactly one line.
+            // EOF drops the receiver; already-started admissions must still be joined.
             _ = reader.read_u8() => Err(RequestError::InvalidRequest),
-            reply = tokio::time::timeout(REQUEST_DEADLINE, receive) => reply
-                .map_err(|_| RequestError::SessionIo)?
-                .map_err(|_| RequestError::NotFound),
+            reply = async {
+                if admission {
+                    receive.await.map_err(|_| RequestError::NotFound)
+                } else {
+                    tokio::time::timeout(REQUEST_DEADLINE, receive).await
+                        .map_err(|_| RequestError::SessionIo)?
+                        .map_err(|_| RequestError::NotFound)
+                }
+            } => reply,
         }
     }
     .await;
@@ -357,6 +422,33 @@ mod tests {
         assert!(waiting.reply.is_closed());
     }
 
+    #[tokio::test]
+    async fn admission_reply_does_not_expire_during_setup() {
+        let (mut client, server) = tokio::io::duplex(512);
+        let (queue, mut requests) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server);
+            let first = reader.read_u8().await.unwrap();
+            command_reply(first, &mut reader, &queue).await
+        });
+        client.write_all(b"{\"protocol_version\":1,\"request\":\"create_ticket\",\"title\":\"x\",\"harness_id\":\"x\",\"base_branch\":\"main\",\"prompt\":\"x\"}\n").await.unwrap();
+        let waiting = requests.recv().await.unwrap();
+        tokio::time::sleep(REQUEST_DEADLINE + Duration::from_millis(100)).await;
+        assert!(!waiting.reply.is_closed());
+        waiting
+            .reply
+            .send(ControlReply::Ok {
+                ticket_id: Some("T-1".into()),
+            })
+            .unwrap();
+        assert_eq!(
+            task.await.unwrap(),
+            ControlReply::Ok {
+                ticket_id: Some("T-1".into())
+            }
+        );
+    }
+
     fn test_publisher() -> EventPublisher {
         EventPublisher::new()
     }
@@ -380,7 +472,10 @@ mod tests {
     ) -> (BufReader<DuplexStream>, JoinHandle<()>) {
         let (mut server, client) = duplex(capacity);
         let frames = publisher.frames.subscribe();
-        let task = tokio::spawn(async move { serve_stream(&mut server, frames, None, None).await });
+        let task =
+            tokio::spawn(
+                async move { serve_stream(&mut server, frames, VecDeque::new(), None).await },
+            );
         (BufReader::new(client), task)
     }
 
@@ -395,6 +490,75 @@ mod tests {
             serde_json::from_str::<ControlMessage<ServerEvent>>(&line).unwrap(),
             ControlMessage::new(event)
         );
+    }
+
+    #[test]
+    fn failed_ticket_updates_only_its_own_snapshot() {
+        let publisher = test_publisher();
+        for id in ["failed", "surviving"] {
+            let ServerEvent::TicketUpdated { mut ticket } = event(id) else {
+                unreachable!();
+            };
+            ticket.id = id.into();
+            ticket.lane = core_protocol::TicketLane::Working {
+                activity_summary: None,
+            };
+            publisher.publish_current_ticket(ticket).unwrap();
+        }
+        publisher.fail_ticket("failed");
+        publisher.complete_ticket("failed");
+        let (_, frames) = publisher.subscribe();
+        let tickets: std::collections::HashMap<_, _> = frames
+            .iter()
+            .map(|frame| {
+                let message: ControlMessage<ServerEvent> = serde_json::from_slice(frame).unwrap();
+                let ServerEvent::TicketUpdated { ticket } = message.payload else {
+                    unreachable!();
+                };
+                (ticket.id, ticket.lane)
+            })
+            .collect();
+        assert!(matches!(
+            tickets["failed"],
+            core_protocol::TicketLane::Failed { .. }
+        ));
+        assert!(matches!(
+            tickets["surviving"],
+            core_protocol::TicketLane::Working { .. }
+        ));
+    }
+
+    #[test]
+    fn completed_snapshots_are_bounded_without_evicting_active() {
+        let publisher = test_publisher();
+        let ticket = |id: &str| match event(id) {
+            ServerEvent::TicketUpdated { mut ticket } => {
+                ticket.id = id.into();
+                ticket
+            }
+            _ => unreachable!(),
+        };
+        publisher.publish_current_ticket(ticket("active")).unwrap();
+        for n in 0..(COMPLETED_SNAPSHOT_LIMIT * 3) {
+            let id = format!("done-{n}");
+            publisher.publish_current_ticket(ticket(&id)).unwrap();
+            publisher.complete_ticket(&id);
+        }
+        let (_, frames) = publisher.subscribe();
+        let ids: Vec<_> = frames
+            .iter()
+            .map(|frame| {
+                let message: ControlMessage<ServerEvent> = serde_json::from_slice(frame).unwrap();
+                match message.payload {
+                    ServerEvent::TicketUpdated { ticket } => ticket.id,
+                    _ => unreachable!(),
+                }
+            })
+            .collect();
+        assert_eq!(ids.len(), COMPLETED_SNAPSHOT_LIMIT + 1);
+        assert!(ids.contains(&"active".to_owned()));
+        assert!(!ids.contains(&"done-0".to_owned()));
+        assert!(ids.contains(&format!("done-{}", COMPLETED_SNAPSHOT_LIMIT * 3 - 1)));
     }
 
     #[tokio::test]
