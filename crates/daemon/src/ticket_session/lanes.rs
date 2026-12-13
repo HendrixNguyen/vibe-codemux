@@ -4,16 +4,19 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::local_ipc::EventPublisher;
 use core_protocol::{
     ProjectConfig, PtyExitOutcome, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
 };
-use daemon::local_ipc::EventPublisher;
 use git2::{BranchType, Oid, Repository, StatusOptions};
 use state_engine::{Event, PtyPromptDetector, Transition, transition};
 use tokio::process::Command;
 use tokio::time::timeout;
+
+static PROMPT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const VERIFY_DEADLINE: Duration = Duration::from_secs(300);
 
@@ -28,13 +31,13 @@ pub(super) struct Lanes {
 }
 
 impl Lanes {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn fixture() -> Self {
         Self {
             workspace: PathBuf::new(),
             base: String::new(),
             verifier: vec![],
-            ticket: new_ticket("T-23", "fixture", "ticket".into()),
+            ticket: initial_ticket("T-23", "fixture", "ticket".into(), "T-23"),
             prompt_detector: PtyPromptDetector::new(None).unwrap(),
             attempted_prompt: None,
             delivered_row: None,
@@ -67,11 +70,15 @@ impl Lanes {
             workspace: workspace.to_owned(),
             base: config.base_branch,
             verifier,
-            ticket: new_ticket(ticket, harness, branch_name),
+            ticket: initial_ticket(ticket, harness, branch_name, ticket),
             prompt_detector,
             attempted_prompt: None,
             delivered_row: None,
         }))
+    }
+
+    pub(super) fn set_title(&mut self, title: &str) {
+        self.ticket.title = title.to_owned();
     }
 
     pub(super) fn publish(&self, events: &EventPublisher) -> io::Result<()> {
@@ -145,7 +152,17 @@ impl Lanes {
         Ok(())
     }
 
-    pub(super) fn approval(&mut self) -> Option<Transition> {
+    pub(super) fn prompt_id(&self) -> Option<&str> {
+        match &self.ticket.lane {
+            TicketLane::NeedsYou { prompt_id, .. } => prompt_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn approval(&mut self, prompt_id: &str) -> Option<Transition> {
+        if self.prompt_id() != Some(prompt_id) {
+            return None;
+        }
         let TicketLane::NeedsYou { reason, .. } = &self.ticket.lane else {
             return None;
         };
@@ -171,9 +188,17 @@ impl Lanes {
 
     pub(super) fn apply_transition(
         &mut self,
-        decision: Transition,
+        mut decision: Transition,
         events: &EventPublisher,
     ) -> io::Result<()> {
+        if let TicketLane::NeedsYou { prompt_id, .. } = &mut decision.lane {
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let sequence = PROMPT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            *prompt_id = Some(format!("{time}-{}-{sequence}", std::process::id()));
+        }
         self.ticket.lane = decision.lane;
         self.publish(events)
     }
@@ -291,11 +316,16 @@ impl Lanes {
     }
 }
 
-pub(super) fn new_ticket(ticket: &str, harness: &str, branch_name: String) -> TaskTicket {
+pub(super) fn initial_ticket(
+    ticket: &str,
+    harness: &str,
+    branch_name: String,
+    title: &str,
+) -> TaskTicket {
     TaskTicket {
         id: ticket.to_owned(),
         parent_id: None,
-        title: ticket.to_owned(),
+        title: title.to_owned(),
         harness_id: harness.to_owned(),
         branch_name,
         lane: transition(None, &Event::Create)

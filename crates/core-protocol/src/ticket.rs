@@ -21,6 +21,8 @@ pub struct TaskTicket {
 pub enum TicketLane {
     NeedsYou {
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pending_command: Option<String>,
     },
