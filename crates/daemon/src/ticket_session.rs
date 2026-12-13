@@ -3,6 +3,7 @@
 mod lanes;
 
 use std::env;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,28 @@ const INPUT_LIMIT: usize = 4096;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 const EXIT_DRAIN: Duration = Duration::from_millis(500);
 const REAP_DEADLINE: Duration = Duration::from_secs(4);
+
+#[derive(Debug)]
+pub(crate) struct AdmissionSnapshotError {
+    save: io::Error,
+    pub(crate) cleanup: Option<io::Error>,
+}
+
+impl fmt::Display for AdmissionSnapshotError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "cannot persist admitted ticket: {}", self.save)?;
+        if let Some(error) = &self.cleanup {
+            write!(formatter, "; session cleanup failed: {error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for AdmissionSnapshotError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.save)
+    }
+}
 
 pub struct SessionOptions {
     pub workspace: PathBuf,
@@ -58,9 +81,10 @@ impl TicketSession {
         title: &str,
         prompt: &str,
         root: Option<&Path>,
-        registry: ViewportRegistry,
+        launch: (ViewportRegistry, &EventPublisher),
     ) -> Result<crate::admission::Admission<Self>, Box<dyn std::error::Error + Send + Sync>> {
-        project.provision_and_start(
+        let (registry, events) = launch;
+        let admission = project.provision_and_start(
             base,
             harness,
             "ticket",
@@ -84,19 +108,39 @@ impl TicketSession {
                 let mut session = Self::start_with_prompt(&options, registry, Some(prompt))?;
                 session.watcher = Some(watcher);
                 session.updates = Some(updates);
+                let initial =
+                    lanes::initial_ticket(ticket, harness, worktree.branch.clone(), title);
                 if let Some(lanes) = &mut session.lanes {
                     lanes.set_title(title);
                 } else {
-                    session.watched_ticket = Some(lanes::initial_ticket(
-                        ticket,
-                        harness,
-                        worktree.branch.clone(),
-                        title,
-                    ));
+                    session.watched_ticket = Some(initial.clone());
                 }
-                Ok(session)
+                if let Err(save) = events.persist_admission(initial, &worktree.path) {
+                    // This callback runs on the admission blocking thread. Release
+                    // the worktree to rollback only after the worker has been reaped.
+                    let cleanup = tokio::runtime::Handle::current().block_on(session.cancel());
+                    return match cleanup {
+                        Ok(()) => Err(AdmissionSnapshotError {
+                            save,
+                            cleanup: None,
+                        }
+                        .into()),
+                        // Completing the callback preserves the worktree when the
+                        // worker may still own it. The outer admission still fails.
+                        Err(error) => Ok(Err(AdmissionSnapshotError {
+                            save,
+                            cleanup: Some(error),
+                        })),
+                    };
+                }
+                Ok(Ok(session))
             },
-        )
+        )?;
+        Ok(crate::admission::Admission {
+            ticket: admission.ticket,
+            worktree: admission.worktree,
+            session: admission.session?,
+        })
     }
 
     pub fn ticket_id(&self) -> &str {

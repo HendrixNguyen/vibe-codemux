@@ -217,6 +217,24 @@ impl EventPublisher {
         current.worktrees.insert(id.to_owned(), workspace);
     }
 
+    /// Save admission metadata before the dispatcher exposes the route or receipt.
+    /// The routed session publishes the first live event when it starts pumping.
+    pub(crate) fn persist_admission(
+        &self,
+        mut ticket: TaskTicket,
+        worktree: &Path,
+    ) -> io::Result<()> {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(state) = &mut current.state {
+            ticket.worktree_path = worktree.to_str().map(|_| worktree.to_owned());
+            state.replace(ticket, Some(worktree.as_os_str().to_owned()))?;
+        }
+        Ok(())
+    }
+
     /// Store the ticket's latest state and broadcast it. The same lock
     /// during subscription prevents a gap or duplicate snapshot.
     pub fn publish_current_ticket(&self, ticket: TaskTicket) -> io::Result<()> {

@@ -101,6 +101,27 @@ async fn create_ticket_on_normal_daemon_returns_success() {
         }
     }
     let _stop = Stop(&endpoint, &state);
+    let state_file = state.join("state.json");
+    std::fs::create_dir(&state_file).unwrap();
+    let blocked_request = serde_json::json!({
+        "protocol_version": 1, "request": "create_ticket", "title": "blocked snapshot",
+        "harness_id": "fixture", "base_branch": "main", "prompt": "discard",
+        "client_request_key": "blocked-snapshot"
+    });
+    let failure = session_request(&endpoint, blocked_request.clone()).await;
+    assert_eq!(failure["code"], "session_io", "{failure}");
+    assert!(failure.get("ticket_id").is_none(), "{failure}");
+    assert!(repo.worktrees().unwrap().is_empty());
+    assert_eq!(
+        repo.branches(Some(git2::BranchType::Local))
+            .unwrap()
+            .count(),
+        1
+    );
+    std::fs::remove_dir(&state_file).unwrap();
+    assert_eq!(session_request(&endpoint, blocked_request).await, failure);
+    assert!(repo.worktrees().unwrap().is_empty());
+
     let reply = session_request(
         &endpoint,
         serde_json::json!({
@@ -111,6 +132,13 @@ async fn create_ticket_on_normal_daemon_returns_success() {
     .await;
     assert_eq!(reply["response"], "ok", "{reply}");
     let id = reply["ticket_id"].as_str().unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state_file).unwrap()).unwrap();
+    let saved = &saved["tickets"][id]["ticket"];
+    assert_eq!(saved["id"], id);
+    let worktree_path = std::path::Path::new(saved["worktree_path"].as_str().unwrap());
+    assert_eq!(worktree_path.file_name().unwrap(), id);
+    assert!(worktree_path.is_dir());
     let mut subscriber = connect(&endpoint.name).await;
     let mut line = String::new();
     timeout(DEADLINE, subscriber.read_line(&mut line))
@@ -151,6 +179,46 @@ async fn create_ticket_on_normal_daemon_returns_success() {
                 .contains("touch SHOULD_NOT_EXIST")
         );
     }
+
+    let second = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "restart after receipt",
+            "harness_id": "fixture", "base_branch": "main", "prompt": "restart"
+        }),
+    )
+    .await;
+    assert_eq!(second["response"], "ok", "{second}");
+    let restarted_id = second["ticket_id"].as_str().unwrap();
+    drop(subscriber);
+    drop(_stop);
+    wait_for_daemon_unlock(&state).await;
+    restart_without_session(&endpoint, &state);
+    let _restart_stop = Stop(&endpoint, &state);
+    let mut restored = connect(&endpoint.name).await;
+    let tickets = timeout(DEADLINE, async {
+        let mut tickets = Vec::new();
+        for _ in 0..2 {
+            line.clear();
+            assert_ne!(restored.read_line(&mut line).await.unwrap(), 0);
+            tickets.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+        }
+        tickets
+    })
+    .await
+    .unwrap();
+    let replayed = tickets
+        .iter()
+        .find(|event| event["ticket"]["id"] == restarted_id)
+        .expect("ticket accepted just before restart must be restored");
+    let restored_worktree =
+        std::path::Path::new(replayed["ticket"]["worktree_path"].as_str().unwrap());
+    assert_eq!(restored_worktree.file_name().unwrap(), restarted_id);
+    assert!(restored_worktree.is_dir());
+    let no_worker = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": restarted_id, "raw_bytes": [65]
+    })).await;
+    assert_eq!(no_worker["code"], "not_found");
 }
 
 #[cfg(unix)]
@@ -1249,7 +1317,7 @@ async fn exercise_ticket_session(verify_ok: bool) {
 
     eprintln!("Observed prompt over the viewport");
     let pending = expect_lane(&mut events, "NeedsYou").await;
-    assert_eq!(pending["reason"], prompt);
+    assert_eq!(pending["ticket"]["lane"]["reason"], prompt);
     let prompt = pending;
     let raw_approval = session_request(&endpoint, serde_json::json!({
         "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]

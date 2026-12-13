@@ -11,7 +11,7 @@ use tokio::{
 use crate::{
     admission::TrustedProject,
     local_ipc::{EventPublisher, RoutedRequest, viewport::ViewportRegistry},
-    ticket_session::TicketSession,
+    ticket_session::{AdmissionSnapshotError, TicketSession},
 };
 
 pub async fn run(
@@ -166,6 +166,7 @@ async fn run_inner(
                             let prompt = prompt.clone();
                             let root = root.clone();
                             let registry = registry.clone();
+                            let events = events.clone();
                             #[cfg(test)]
                             let admission_hook = admission_hook.clone();
                             admissions.spawn_blocking(move || {
@@ -174,7 +175,7 @@ async fn run_inner(
                                 let outcome = if key.is_none() && request.reply.is_closed() {
                                     Err(io::Error::new(io::ErrorKind::Interrupted, "admission requester disconnected").into())
                                 } else {
-                                    TicketSession::provision_and_start(&project, &base, &harness, &title, &prompt, Some(&root), registry)
+                                    TicketSession::provision_and_start(&project, &base, &harness, &title, &prompt, Some(&root), (registry, &events))
                                 };
                                 (request.reply, key, outcome)
                             });
@@ -244,11 +245,16 @@ fn has_capacity(limit: u64, active: usize, pending: usize) -> bool {
 }
 
 pub(crate) fn admission_failure(error: &(dyn std::error::Error + 'static)) -> ControlReply {
-    let code = if error
-        .downcast_ref::<crate::worktree::ProvisionError>()
-        .is_some_and(|error| !error.cleanup_failures().is_empty())
+    let provisioning = error.downcast_ref::<crate::worktree::ProvisionError>();
+    let snapshot = error
+        .downcast_ref::<AdmissionSnapshotError>()
+        .or_else(|| error.source()?.downcast_ref::<AdmissionSnapshotError>());
+    let code = if provisioning.is_some_and(|error| !error.cleanup_failures().is_empty())
+        || snapshot.is_some_and(|error| error.cleanup.is_some())
     {
         RequestError::AdmissionCleanupFailed
+    } else if snapshot.is_some() {
+        RequestError::SessionIo
     } else {
         RequestError::InvalidRequest
     };
