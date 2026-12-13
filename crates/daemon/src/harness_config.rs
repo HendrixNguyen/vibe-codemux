@@ -143,6 +143,7 @@ fn default_profiles() -> BTreeMap<String, HarnessProfile> {
                     strengths: strengths.iter().copied().map(str::to_owned).collect(),
                     cost_tier,
                     log_parser: log_parser.map(str::to_owned),
+                    prompt_patterns: None,
                 },
             )
         },

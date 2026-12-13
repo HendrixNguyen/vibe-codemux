@@ -8,9 +8,11 @@ The daemon registers a viewport before readiness. A client subscribes by writing
 
 Set `verify_cmd` in the trusted workspace’s `.fleet/config.toml`, for example `verify_cmd = "cargo test --locked"`. The daemon parses it as a quoted executable and arguments, without shell expansion, and runs it directly in the workspace. Use an executable script for multi-command verification. A missing `verify_cmd` leaves the terminal-only behavior unchanged.
 
-The tracked session publishes `Working` at startup. Once the last visible line ends in `[y/N]` and output is quiet for 1.5 seconds, it publishes `NeedsYou`. An `approve_prompt` request carrying the current `NeedsYou.prompt_id` writes `y\r` and publishes `Working` again after the write succeeds. Raw input is rejected while approval is pending. A visibly changed prompt invalidates the pending approval, and new output can arm a new prompt even when its text is identical. New control subscribers receive the latest tracked ticket state before subsequent events; the daemon does not replay previous transitions or exits.
+The tracked session publishes `Working` at startup. After 1.5 seconds without PTY output, the daemon checks the last nonblank terminal row for a prompt. The default regular expressions match rows ending in `[y/N]` or `Allow?`. A harness profile can set `prompt_patterns = ['^Proceed\?$']` in `harnesses.toml` to replace the defaults or set `prompt_patterns = []` to disable passive prompt detection. A match publishes `NeedsYou` with the trimmed prompt row in `reason`. An `approve_prompt` request carrying the current `NeedsYou.prompt_id` writes `y\r` and publishes `Working` again after the write succeeds. Raw input is rejected while approval is pending. A visibly changed prompt invalidates the pending approval, and new output can arm a new prompt even when its text is identical. New control subscribers receive the latest tracked ticket state before subsequent events; the daemon does not replay previous transitions or exits.
 
 After exit code zero, the daemon requires the ticket to be on its original local branch, with a clean worktree and a nonempty committed change on top of the configured local base. It publishes `InReview`, runs `verify_cmd` (five-minute limit), and rechecks that the base and ticket commits did not change and the worktree stayed clean. Only then does it publish `ReadyToMerge`. Failures publish `Failed`; the daemon does not merge the branch, generate commits, or retry verification automatically. This is a point-in-time gate around a trusted local verifier, not a read-only sandbox: a verifier deliberately changing and restoring tracked files during its own run is outside this guarantee. Revalidate the tree when implementing the merge action. This is the single configured session path, not the general hook/triage state machine.
+
+A permission hook on a tracked ticket publishes `NeedsYou` immediately. Approval still requires a visible, settled match against that harness's configured prompt patterns. To clear an unmatched alert, send `dismiss_hook_prompt` with the current `NeedsYou.prompt_id`. This returns the ticket to `Working` without writing to the PTY. The daemon rejects stale IDs and dismissals while a matching prompt is visible. A hook `Stop` event acknowledges the end of a model turn. Verification still starts on worker exit.
 
 ## Send a command
 
@@ -19,6 +21,7 @@ Use an owner-local control connection, separate from a passive event subscriptio
 ```json
 {"protocol_version":1,"request":"pty_resize","ticket_id":"T-25","rows":36,"cols":109}
 {"protocol_version":1,"request":"triage_action","ticket_id":"T-25","action":{"type":"approve_prompt","text":"<prompt_id from NeedsYou>"}}
+{"protocol_version":1,"request":"triage_action","ticket_id":"T-25","action":{"type":"dismiss_hook_prompt","text":"<prompt_id from NeedsYou>"}}
 ```
 
 ## Run the regression

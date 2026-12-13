@@ -9,10 +9,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::local_ipc::EventPublisher;
 use core_protocol::{
-    ProjectConfig, PtyExitOutcome, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
+    ProjectConfig, PtyExitOutcome, RequestError, TaskTicket, TicketDiff, TicketLane,
+    TicketTelemetry,
 };
 use git2::{BranchType, Oid, Repository, StatusOptions};
-use state_engine::{Event, Transition, transition};
+use state_engine::{Event, PtyPromptDetector, Transition, transition};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -25,6 +26,7 @@ pub(super) struct Lanes {
     base: String,
     verifier: Vec<String>,
     ticket: TaskTicket,
+    pub(super) prompt_detector: PtyPromptDetector,
     attempted_prompt: Option<String>,
     delivered_row: Option<usize>,
     hook_pending: bool,
@@ -39,6 +41,7 @@ impl Lanes {
             base: String::new(),
             verifier: vec![],
             ticket: initial_ticket("T-23", "fixture", "ticket".into(), "T-23"),
+            prompt_detector: PtyPromptDetector::new(None).unwrap(),
             attempted_prompt: None,
             delivered_row: None,
             hook_pending: false,
@@ -46,7 +49,12 @@ impl Lanes {
         }
     }
 
-    pub(super) fn load(workspace: &Path, ticket: &str, harness: &str) -> io::Result<Option<Self>> {
+    pub(super) fn load(
+        workspace: &Path,
+        ticket: &str,
+        harness: &str,
+        prompt_patterns: Option<&[String]>,
+    ) -> io::Result<Option<Self>> {
         let config = ProjectConfig::load(workspace).map_err(io::Error::other)?;
         let Some(verify_cmd) = config.verify_cmd else {
             return Ok(None);
@@ -57,11 +65,18 @@ impl Lanes {
         }
         let repo = Repository::open(workspace).map_err(io::Error::other)?;
         let branch_name = local_head(&repo)?.0;
+        let prompt_detector = PtyPromptDetector::new(prompt_patterns).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid prompt_patterns for {harness}: {error}"),
+            )
+        })?;
         Ok(Some(Self {
             workspace: workspace.to_owned(),
             base: config.base_branch,
             verifier,
             ticket: initial_ticket(ticket, harness, branch_name, ticket),
+            prompt_detector,
             attempted_prompt: None,
             delivered_row: None,
             hook_pending: false,
@@ -95,7 +110,7 @@ impl Lanes {
         if self.hook_pending {
             // Passive output can corroborate a PTY approval, but it cannot
             // replace a hook's reason or put the ticket back into Working.
-            self.hook_prompt = line.filter(|(_, text)| text.trim().ends_with("[y/N]"));
+            self.hook_prompt = line.filter(|(_, text)| self.prompt_detector.matches(text.trim()));
             return Ok(());
         }
         // Re-observing the spent prompt is not a new approval. An identical
@@ -113,7 +128,7 @@ impl Lanes {
         if !matches!(self.ticket.lane, TicketLane::Working { .. }) {
             return Ok(());
         }
-        let prompt = text.filter(|line| line.ends_with("[y/N]"));
+        let prompt = text.filter(|line| self.prompt_detector.matches(line));
         if let Some(prompt) = prompt
             && self.attempted_prompt.as_deref() != Some(prompt)
         {
@@ -161,6 +176,26 @@ impl Lanes {
         self.hook_pending
     }
 
+    /// Release an unmatched hook alert by its current ID without writing to the PTY.
+    pub(super) fn dismiss_hook_prompt(
+        &mut self,
+        prompt_id: &str,
+        visible: Option<&str>,
+        events: &EventPublisher,
+    ) -> Result<(), RequestError> {
+        // Check the current viewport even if its quiet-period scan is still pending.
+        if !self.hook_pending
+            || self.prompt_id() != Some(prompt_id)
+            || self.hook_prompt.is_some()
+            || visible.is_some_and(|line| self.prompt_detector.matches(line.trim()))
+        {
+            return Err(RequestError::InvalidRequest);
+        }
+        self.prompt_detector.clear_scan();
+        self.clear_prompt(events)
+            .map_err(|_| RequestError::SessionIo)
+    }
+
     /// Clear an old approval as soon as its prompt is no longer visible.
     pub(super) fn invalidate_changed_prompt(
         &mut self,
@@ -177,13 +212,17 @@ impl Lanes {
         };
         if changed {
             // A corroborated hook must never authorize a different prompt.
-            self.hook_pending = false;
-            self.hook_prompt = None;
-            let decision = transition(Some(&self.ticket.lane), &Event::PromptInvalidated)
-                .expect("only an approval can be invalidated");
-            self.apply_transition(decision, events)?;
+            self.clear_prompt(events)?;
         }
         Ok(())
+    }
+
+    fn clear_prompt(&mut self, events: &EventPublisher) -> io::Result<()> {
+        self.hook_pending = false;
+        self.hook_prompt = None;
+        let decision = transition(Some(&self.ticket.lane), &Event::PromptInvalidated)
+            .expect("only an approval can be invalidated");
+        self.apply_transition(decision, events)
     }
 
     pub(super) fn prompt_id(&self) -> Option<&str> {

@@ -153,6 +153,90 @@ async fn create_ticket_on_normal_daemon_returns_success() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn admitted_ticket_uses_the_harness_prompt_pattern() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("state");
+    let workspace = root.join("project");
+    let fleet = workspace.join(".fleet");
+    std::fs::create_dir_all(&fleet).unwrap();
+    std::fs::write(
+        fleet.join("harnesses.toml"),
+        r#"[harnesses.fixture]
+binary = '/bin/sh'
+interactive_args = ['-c', 'echo "Confirm admitted change!"; read -r reply; [ "$reply" = y ]']
+headless_args = []
+strengths = []
+cost_tier = 'low'
+prompt_patterns = ['^Confirm admitted change!$']
+"#,
+    )
+    .unwrap();
+    std::fs::write(fleet.join("config.toml"), "verify_cmd = 'git status'\n").unwrap();
+    let repo = git2::Repository::init(&workspace).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &signature, &signature, "base", &tree, &[])
+        .unwrap();
+
+    let started = daemon_command(&endpoint, &state)
+        .args(["--run-for", "45", "--trusted-repo"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let reply = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "Prompt pattern fixture",
+            "harness_id": "fixture", "base_branch": "main", "prompt": "Fixture"
+        }),
+    )
+    .await;
+    assert_eq!(reply["response"], "ok", "{reply}");
+    let ticket_id = reply["ticket_id"].as_str().unwrap();
+    let mut events = connect(&endpoint.name).await;
+    let mut line = String::new();
+    let lane = timeout(DEADLINE, async {
+        loop {
+            line.clear();
+            assert_ne!(events.read_line(&mut line).await.unwrap(), 0);
+            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let ticket = &event["ticket"];
+            if ticket["id"] == ticket_id && ticket["lane"]["type"] == "NeedsYou" {
+                break ticket["lane"].clone();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(lane["reason"], "Confirm admitted change!");
+    let prompt_id = lane["prompt_id"].as_str().unwrap();
+    let approved = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "triage_action", "ticket_id": ticket_id,
+            "action": {"type": "approve_prompt", "text": prompt_id}
+        }),
+    )
+    .await;
+    assert_eq!(approved["response"], "ok", "{approved}");
+}
+
 #[tokio::test]
 async fn disconnected_create_reconciles_without_another_worker() {
     let endpoint = Endpoint::private();
@@ -656,7 +740,11 @@ fn interactive_worker_fixture() {
         1
     };
     for _ in 0..prompts {
-        println!("worker {id}: continue? [y/N]");
+        if prompts == 2 || std::path::Path::new("custom-prompt").exists() {
+            println!("worker {id}: confirm cleanup!");
+        } else {
+            println!("worker {id}: continue? [y/N]");
+        }
         let mut input = String::new();
         std::io::stdin().read_line(&mut input).unwrap();
         assert_eq!(input.trim(), "y");
@@ -683,7 +771,11 @@ if ($env:FLEET_TICKET_ID -ne 'T-25') { throw 'wrong ticket' }
 if ([IO.File]::ReadAllText((Join-Path $PWD 'workspace-marker')) -ne 'isolated') { throw 'wrong workspace' }
 Set-Content -LiteralPath 'worker-pid' -Value $PID
 try {
-    [Console]::WriteLine('worker T-25: continue? [y/N]')
+    if (Test-Path -LiteralPath 'custom-prompt') {
+        [Console]::WriteLine('worker T-25: confirm cleanup!')
+    } else {
+        [Console]::WriteLine('worker T-25: continue? [y/N]')
+    }
     $inputLine = [Console]::ReadLine()
     if ($inputLine -ne 'y') { throw "wrong input: [$inputLine]" }
     if ([Console]::WindowWidth -ne 109 -or [Console]::WindowHeight -ne 36) {
@@ -1046,8 +1138,16 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
             format!("['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', {script}]"),
         )
     };
+    let (prompt, prompt_config) = if verify_ok && !use_hook {
+        ("worker T-25: continue? [y/N]", "")
+    } else {
+        (
+            "worker T-25: confirm cleanup!",
+            "prompt_patterns = ['confirm cleanup!$']\n",
+        )
+    };
     std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
-        "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = {args}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+        "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = {args}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n{prompt_config}"
     )).unwrap();
 
     let verifier = if verify_ok {
@@ -1062,12 +1162,15 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
     .unwrap();
     std::fs::write(
         workspace.join(".gitignore"),
-        "client-ready\nworker-pid\nworker-cwd\nworker-error\nrepeat-prompt\n",
+        "client-ready\ncustom-prompt\nworker-pid\nworker-cwd\nworker-error\nrepeat-prompt\n",
     )
     .unwrap();
     let repo = fixture_ticket_repo(&workspace);
     if !verify_ok {
         std::fs::write(workspace.join("repeat-prompt"), "repeat").unwrap();
+    }
+    if use_hook {
+        std::fs::write(workspace.join("custom-prompt"), "custom").unwrap();
     }
 
     let start_session = || {
@@ -1105,6 +1208,15 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
     let _stop = Stop(&endpoint, &state);
     let mut events = connect(&endpoint.name).await;
     expect_lane(&mut events, "Working").await;
+    let dismiss = |prompt: &str| {
+        session_request(
+            &endpoint,
+            serde_json::json!({
+                "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25",
+                "action": {"type": "dismiss_hook_prompt", "text": prompt}
+            }),
+        )
+    };
     let hook_prompt = if use_hook {
         for hook in [
             serde_json::json!({"type": "pre_tool_use"}),
@@ -1117,18 +1229,36 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
             assert_eq!(response["response"], "ok", "{response}");
         }
         assert!(repo.find_reference("refs/tags/afm25-verified").is_err());
+        let notify = || {
+            session_request(
+                &endpoint,
+                serde_json::json!({
+                    "protocol_version": 1, "request": "hook_notify", "ticket_id": "T-25",
+                    "hook": {"type": "notification", "permission_reason": "Permission requested for Bash"}
+                }),
+            )
+        };
         let started = std::time::Instant::now();
-        let response = session_request(&endpoint, serde_json::json!({
-            "protocol_version": 1, "request": "hook_notify", "ticket_id": "T-25",
-            "hook": {"type": "notification", "permission_reason": "Permission requested for Bash"}
-        })).await;
-        assert_eq!(response["response"], "ok", "{response}");
-        let lane = expect_lane(&mut events, "NeedsYou").await;
-        assert_eq!(lane["reason"], "Permission requested for Bash");
+        assert_eq!(notify().await["response"], "ok");
+        let unmatched = expect_lane(&mut events, "NeedsYou").await;
+        assert_eq!(unmatched["reason"], "Permission requested for Bash");
         eprintln!(
             "Hook permission reached the event stream in {:?}",
             started.elapsed()
         );
+        let prompt_id = unmatched["prompt_id"].as_str().unwrap();
+        assert_eq!(dismiss("stale").await["code"], "invalid_request");
+        let raw = session_request(&endpoint, serde_json::json!({
+            "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
+        })).await;
+        assert_eq!(raw["code"], "invalid_request");
+        assert_eq!(dismiss(prompt_id).await["response"], "ok");
+        expect_lane(&mut events, "Working").await;
+        assert_eq!(dismiss(prompt_id).await["code"], "invalid_request");
+        assert_eq!(notify().await["response"], "ok");
+        let lane = expect_lane(&mut events, "NeedsYou").await;
+        assert_ne!(lane["prompt_id"], unmatched["prompt_id"]);
+        assert_eq!(dismiss(prompt_id).await["code"], "invalid_request");
         Some(lane)
     } else {
         None
@@ -1170,14 +1300,18 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
     let mut display = connect(&viewport_name).await;
     display.write_all(b"T-25\n").await.unwrap();
     await_frame(&mut display, "initial prompt", |frame| {
-        viewport::contains(frame, "worker T-25: continue? [y/N]")
+        viewport::contains(frame, prompt)
     })
     .await;
 
     eprintln!("Observed prompt over the viewport");
     let prompt = match hook_prompt {
         Some(prompt) => prompt,
-        None => expect_lane(&mut events, "NeedsYou").await,
+        None => {
+            let pending = expect_lane(&mut events, "NeedsYou").await;
+            assert_eq!(pending["reason"], prompt);
+            pending
+        }
     };
     let raw_approval = session_request(&endpoint, serde_json::json!({
         "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
@@ -1230,6 +1364,10 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
 
     eprintln!("Observed resized viewport");
     if use_hook {
+        assert_eq!(
+            dismiss(prompt["prompt_id"].as_str().unwrap()).await["code"],
+            "invalid_request"
+        );
         // The settled visible prompt corroborates the hook without changing
         // the displayed hook reason or its guarded approval identity.
         let replaced = timeout(Duration::from_millis(1750), events.fill_buf()).await;

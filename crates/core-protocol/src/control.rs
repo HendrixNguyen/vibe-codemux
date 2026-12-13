@@ -85,6 +85,7 @@ pub enum HookEvent {
 pub enum TriageAction {
     ApproveTool,
     ApprovePrompt(String),
+    DismissHookPrompt(String),
     RejectTool,
     SendReply(String),
     TriggerMerge,
