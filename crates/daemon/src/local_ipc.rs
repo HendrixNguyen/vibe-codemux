@@ -1,9 +1,10 @@
 //! Local AFM-3 control stream. Subscribers keep their write side open and send
 //! no data. Events are compact LF-terminated JSON. Tracked sessions send the
-//! latest state for each tracked ticket to new subscribers; other events are not replayed. If a request
-//! handler is enabled, an inbound line switches that connection to handling one
-//! command and returning a reply before closing. A previously queued event
-//! may arrive before the reply; command clients identify replies by their tag.
+//! latest state for active tickets and the 64 most recently completed tickets
+//! to new subscribers, including recovered snapshots. Other events are not
+//! replayed. With a request handler enabled, an inbound line switches that
+//! connection to handling one command and returning a reply before closing.
+//! A queued event may arrive first, so command clients match the reply tag.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
@@ -40,6 +41,7 @@ pub mod viewport;
 /// Maximum UTF-8 JSON payload size, excluding the trailing LF byte.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 const EVENT_BACKLOG: usize = 32;
+const COMPLETED_SNAPSHOT_LIMIT: usize = 64;
 const MAX_CLIENTS: usize = 32;
 const WRITE_DEADLINE: Duration = Duration::from_secs(1);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
@@ -60,13 +62,14 @@ pub struct IpcServer {
 #[derive(Clone)]
 pub struct EventPublisher {
     frames: broadcast::Sender<EventFrame>,
-    current: Arc<Mutex<TicketSnapshots>>,
+    current: Arc<Mutex<Snapshots>>,
 }
 
 #[derive(Default)]
-struct TicketSnapshots {
+struct Snapshots {
     frames: BTreeMap<String, EventFrame>,
     worktrees: BTreeMap<String, PathBuf>,
+    completed: VecDeque<String>,
     state: Option<TicketState>,
 }
 
@@ -86,15 +89,20 @@ impl IpcServer {
         endpoint: impl AsRef<OsStr>,
         state_dir: &Path,
     ) -> io::Result<Self> {
-        let state = TicketState::open(state_dir).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "cannot load {}: {error}",
-                    state_dir.join("state.json").display()
-                ),
-            )
-        })?;
+        let state = TicketState::open(state_dir)
+            .and_then(|mut state| {
+                state.archive_previous_sessions(COMPLETED_SNAPSHOT_LIMIT)?;
+                Ok(state)
+            })
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot load {}: {error}",
+                        state_dir.join("state.json").display()
+                    ),
+                )
+            })?;
         let publisher = EventPublisher::new();
         {
             let mut current = publisher.current.lock().unwrap();
@@ -104,6 +112,7 @@ impl IpcServer {
                 };
                 current.frames.insert(ticket.id.clone(), encode(event)?);
             }
+            current.completed = state.completed().clone();
             current.state = Some(state);
         }
         Self::bind_with_publisher(endpoint, publisher)
@@ -195,43 +204,77 @@ impl EventPublisher {
         )
     }
 
-    /// Associate a workspace explicitly selected for a live session with its ticket.
+    /// Associate an operator-selected or provisioned workspace with a live session.
     pub fn register_ticket_workspace(&self, id: &str, workspace: PathBuf) {
         let mut current = self
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        // This session will publish a fresh lane. Keep the saved record until
-        // then, but do not send a terminal lane from the previous session.
+        // The session will publish its own lane. Until then keep its saved
+        // record on disk, but do not replay stale metadata to new subscribers.
         current.frames.remove(id);
+        current.completed.retain(|old| old != id);
         current.worktrees.insert(id.to_owned(), workspace);
     }
 
     /// Store the ticket's latest state and broadcast it. The same lock
     /// during subscription prevents a gap or duplicate snapshot.
-    pub fn publish_current_ticket(&self, mut ticket: TaskTicket) -> io::Result<()> {
+    pub fn publish_current_ticket(&self, ticket: TaskTicket) -> io::Result<()> {
         let mut current = self
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let worktree = current
-            .worktrees
-            .get(&ticket.id)
-            .cloned()
-            .or_else(|| ticket.worktree_path.clone());
-        ticket.worktree_path = worktree
-            .as_ref()
-            .filter(|path| path.to_str().is_some())
-            .cloned();
-        let frame = encode(ServerEvent::TicketUpdated {
-            ticket: ticket.clone(),
-        })?;
-        let id = ticket.id.clone();
-        if let Some(state) = &mut current.state {
-            state.replace(ticket, worktree.map(PathBuf::into_os_string))?;
-        }
-        current.frames.insert(id, frame.clone());
+        let frame = current.update(ticket)?;
         let _ = self.frames.send(frame);
+        Ok(())
+    }
+
+    pub(crate) fn fail_ticket(&self, id: &str) -> io::Result<()> {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(frame) = current.frames.get(id) else {
+            return Ok(());
+        };
+        let ControlMessage {
+            payload: ServerEvent::TicketUpdated { mut ticket },
+            ..
+        } = serde_json::from_slice(frame)?
+        else {
+            return Err(io::Error::other("invalid ticket snapshot"));
+        };
+        ticket.lane = core_protocol::TicketLane::Failed {
+            error: "Ticket session I/O failed".into(),
+        };
+        let frame = current.update(ticket)?;
+        let _ = self.frames.send(frame);
+        Ok(())
+    }
+
+    /// Retain the last final snapshot until displaced by newer completions.
+    /// Active tickets are never selected for eviction.
+    pub fn complete_ticket(&self, id: &str) -> io::Result<()> {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        current.worktrees.remove(id);
+        if !current.frames.contains_key(id) {
+            return Ok(());
+        }
+        let mut completed = current.completed.clone();
+        completed.retain(|old| old != id);
+        completed.push_back(id.to_owned());
+        let oldest =
+            (completed.len() > COMPLETED_SNAPSHOT_LIMIT).then(|| completed.pop_front().unwrap());
+        if let Some(state) = &mut current.state {
+            state.complete(completed.clone(), oldest.as_deref())?;
+        }
+        if let Some(oldest) = oldest {
+            current.frames.remove(&oldest);
+        }
+        current.completed = completed;
         Ok(())
     }
 
@@ -245,6 +288,30 @@ impl EventPublisher {
     /// Snapshot of the number of clients subscribed to future events.
     pub fn client_count(&self) -> usize {
         self.frames.receiver_count()
+    }
+}
+
+impl Snapshots {
+    fn update(&mut self, mut ticket: TaskTicket) -> io::Result<EventFrame> {
+        let worktree = self
+            .worktrees
+            .get(&ticket.id)
+            .cloned()
+            .or_else(|| ticket.worktree_path.take());
+        ticket.worktree_path = worktree
+            .as_ref()
+            .filter(|path| path.to_str().is_some())
+            .cloned();
+        let frame = encode(ServerEvent::TicketUpdated {
+            ticket: ticket.clone(),
+        })?;
+        let id = ticket.id.clone();
+        if let Some(state) = &mut self.state {
+            state.replace(ticket, worktree.map(PathBuf::into_os_string))?;
+        }
+        self.completed.retain(|old| old != &id);
+        self.frames.insert(id, frame.clone());
+        Ok(frame)
     }
 }
 
@@ -365,6 +432,9 @@ async fn command_reply(
         }
         let envelope: ControlMessage<ClientRequest> =
             serde_json::from_slice(&line).map_err(|_| RequestError::InvalidRequest)?;
+        // An admission may require arbitrarily slow Git/process setup. Once
+        // dispatched, do not manufacture a timeout while it is still running.
+        let admission = matches!(envelope.payload, ClientRequest::CreateTicket { .. });
         let (reply, receive) = oneshot::channel();
         requests
             .try_send(RoutedRequest {
@@ -377,12 +447,17 @@ async fn command_reply(
             })?;
         tokio::select! {
             biased;
-            // EOF before dispatch drops the oneshot receiver. Extra input is
-            // not a second request; command clients send exactly one line.
+            // EOF drops the receiver; already-started admissions must still be joined.
             _ = reader.read_u8() => Err(RequestError::InvalidRequest),
-            reply = tokio::time::timeout(REQUEST_DEADLINE, receive) => reply
-                .map_err(|_| RequestError::SessionIo)?
-                .map_err(|_| RequestError::NotFound),
+            reply = async {
+                if admission {
+                    receive.await.map_err(|_| RequestError::NotFound)
+                } else {
+                    tokio::time::timeout(REQUEST_DEADLINE, receive).await
+                        .map_err(|_| RequestError::SessionIo)?
+                        .map_err(|_| RequestError::NotFound)
+                }
+            } => reply,
         }
     }
     .await;
@@ -434,6 +509,33 @@ mod tests {
         assert!(waiting.reply.is_closed());
     }
 
+    #[tokio::test]
+    async fn admission_reply_does_not_expire_during_setup() {
+        let (mut client, server) = tokio::io::duplex(512);
+        let (queue, mut requests) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server);
+            let first = reader.read_u8().await.unwrap();
+            command_reply(first, &mut reader, &queue).await
+        });
+        client.write_all(b"{\"protocol_version\":1,\"request\":\"create_ticket\",\"title\":\"x\",\"harness_id\":\"x\",\"base_branch\":\"main\",\"prompt\":\"x\"}\n").await.unwrap();
+        let waiting = requests.recv().await.unwrap();
+        tokio::time::sleep(REQUEST_DEADLINE + Duration::from_millis(100)).await;
+        assert!(!waiting.reply.is_closed());
+        waiting
+            .reply
+            .send(ControlReply::Ok {
+                ticket_id: Some("T-1".into()),
+            })
+            .unwrap();
+        assert_eq!(
+            task.await.unwrap(),
+            ControlReply::Ok {
+                ticket_id: Some("T-1".into())
+            }
+        );
+    }
+
     fn test_publisher() -> EventPublisher {
         EventPublisher::new()
     }
@@ -475,6 +577,75 @@ mod tests {
             serde_json::from_str::<ControlMessage<ServerEvent>>(&line).unwrap(),
             ControlMessage::new(event)
         );
+    }
+
+    #[test]
+    fn failed_ticket_updates_only_its_own_snapshot() {
+        let publisher = test_publisher();
+        for id in ["failed", "surviving"] {
+            let ServerEvent::TicketUpdated { mut ticket } = event(id) else {
+                unreachable!();
+            };
+            ticket.id = id.into();
+            ticket.lane = core_protocol::TicketLane::Working {
+                activity_summary: None,
+            };
+            publisher.publish_current_ticket(ticket).unwrap();
+        }
+        publisher.fail_ticket("failed").unwrap();
+        publisher.complete_ticket("failed").unwrap();
+        let (_, frames) = publisher.subscribe();
+        let tickets: std::collections::HashMap<_, _> = frames
+            .iter()
+            .map(|frame| {
+                let message: ControlMessage<ServerEvent> = serde_json::from_slice(frame).unwrap();
+                let ServerEvent::TicketUpdated { ticket } = message.payload else {
+                    unreachable!();
+                };
+                (ticket.id, ticket.lane)
+            })
+            .collect();
+        assert!(matches!(
+            tickets["failed"],
+            core_protocol::TicketLane::Failed { .. }
+        ));
+        assert!(matches!(
+            tickets["surviving"],
+            core_protocol::TicketLane::Working { .. }
+        ));
+    }
+
+    #[test]
+    fn completed_snapshots_are_bounded_without_evicting_active() {
+        let publisher = test_publisher();
+        let ticket = |id: &str| match event(id) {
+            ServerEvent::TicketUpdated { mut ticket } => {
+                ticket.id = id.into();
+                ticket
+            }
+            _ => unreachable!(),
+        };
+        publisher.publish_current_ticket(ticket("active")).unwrap();
+        for n in 0..(COMPLETED_SNAPSHOT_LIMIT * 3) {
+            let id = format!("done-{n}");
+            publisher.publish_current_ticket(ticket(&id)).unwrap();
+            publisher.complete_ticket(&id).unwrap();
+        }
+        let (_, frames) = publisher.subscribe();
+        let ids: Vec<_> = frames
+            .iter()
+            .map(|frame| {
+                let message: ControlMessage<ServerEvent> = serde_json::from_slice(frame).unwrap();
+                match message.payload {
+                    ServerEvent::TicketUpdated { ticket } => ticket.id,
+                    _ => unreachable!(),
+                }
+            })
+            .collect();
+        assert_eq!(ids.len(), COMPLETED_SNAPSHOT_LIMIT + 1);
+        assert!(ids.contains(&"active".to_owned()));
+        assert!(!ids.contains(&"done-0".to_owned()));
+        assert!(ids.contains(&format!("done-{}", COMPLETED_SNAPSHOT_LIMIT * 3 - 1)));
     }
 
     #[tokio::test]

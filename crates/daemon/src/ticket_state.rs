@@ -1,6 +1,6 @@
 //! Latest ticket metadata owned by the daemon's state directory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
@@ -24,6 +24,8 @@ struct StoredTicket {
 struct Snapshot {
     version: u8,
     tickets: BTreeMap<String, StoredTicket>,
+    #[serde(default)]
+    completed: VecDeque<String>,
 }
 
 pub(crate) struct TicketState {
@@ -40,10 +42,16 @@ impl TicketState {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Snapshot {
                 version: VERSION,
                 tickets: BTreeMap::new(),
+                completed: VecDeque::new(),
             },
             Err(error) => return Err(error),
         };
+        let mut completed_ids = BTreeSet::new();
         if snapshot.version != VERSION
+            || snapshot
+                .completed
+                .iter()
+                .any(|id| !snapshot.tickets.contains_key(id) || !completed_ids.insert(id))
             || snapshot.tickets.iter().any(|(id, record)| {
                 id != &record.ticket.id
                     || record
@@ -64,6 +72,49 @@ impl TicketState {
         self.snapshot.tickets.values().map(|record| &record.ticket)
     }
 
+    pub(crate) fn completed(&self) -> &VecDeque<String> {
+        &self.snapshot.completed
+    }
+
+    /// A previous instance's sessions are never automatically relaunched.
+    /// Keep their last metadata, but make them eligible for normal eviction.
+    pub(crate) fn archive_previous_sessions(&mut self, limit: usize) -> io::Result<()> {
+        let completed: BTreeSet<_> = self.snapshot.completed.iter().collect();
+        let restored = self
+            .snapshot
+            .tickets
+            .keys()
+            .filter(|id| !completed.contains(id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if restored.is_empty() && self.snapshot.completed.len() <= limit {
+            return Ok(());
+        }
+        self.snapshot.completed.extend(restored);
+        while self.snapshot.completed.len() > limit {
+            let id = self.snapshot.completed.pop_front().unwrap();
+            self.snapshot.tickets.remove(&id);
+        }
+        self.write_snapshot()
+    }
+
+    pub(crate) fn complete(
+        &mut self,
+        completed: VecDeque<String>,
+        oldest: Option<&str>,
+    ) -> io::Result<()> {
+        let evicted = oldest.and_then(|id| self.snapshot.tickets.remove_entry(id));
+        let previous = std::mem::replace(&mut self.snapshot.completed, completed);
+        if let Err(error) = self.write_snapshot() {
+            self.snapshot.completed = previous;
+            if let Some((id, ticket)) = evicted {
+                self.snapshot.tickets.insert(id, ticket);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(crate) fn replace(
         &mut self,
         ticket: TaskTicket,
@@ -77,11 +128,18 @@ impl TicketState {
                 .and_then(|record| record.worktree.clone())
         });
         let next = StoredTicket { ticket, worktree };
-        if self.snapshot.tickets.get(&id) == Some(&next) {
+        let prior_completion = self.snapshot.completed.iter().position(|old| old == &id);
+        if prior_completion.is_none() && self.snapshot.tickets.get(&id) == Some(&next) {
             return Ok(());
         }
         let previous = self.snapshot.tickets.insert(id.clone(), next);
+        if let Some(index) = prior_completion {
+            self.snapshot.completed.remove(index);
+        }
         if let Err(error) = self.write_snapshot() {
+            if let Some(index) = prior_completion {
+                self.snapshot.completed.insert(index, id.clone());
+            }
             match previous {
                 Some(previous) => self.snapshot.tickets.insert(id, previous),
                 None => self.snapshot.tickets.remove(&id),
@@ -166,5 +224,38 @@ mod tests {
             reopened.snapshot.tickets["T-1"].worktree.as_deref(),
             Some(worktree.as_os_str())
         );
+    }
+    #[test]
+    fn restart_replays_recent_completions_and_archives_previous_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = TicketState::open(directory.path()).unwrap();
+        for id in ["old", "latest", "interrupted"] {
+            state
+                .replace(ticket(id, TicketLane::ReadyToMerge), None)
+                .unwrap();
+        }
+        state
+            .complete(["old".into(), "latest".into()].into(), None)
+            .unwrap();
+
+        let mut restored = TicketState::open(directory.path()).unwrap();
+        restored.archive_previous_sessions(2).unwrap();
+        assert_eq!(
+            restored
+                .completed()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["latest", "interrupted"]
+        );
+        assert_eq!(
+            restored
+                .tickets()
+                .map(|ticket| ticket.id.as_str())
+                .collect::<Vec<_>>(),
+            ["interrupted", "latest"]
+        );
+        let reopened = TicketState::open(directory.path()).unwrap();
+        assert_eq!(reopened.completed(), restored.completed());
     }
 }
