@@ -219,7 +219,7 @@ async fn exchange(
             ));
         }
         return match reply.payload {
-            ControlReply::Ok => Ok(()),
+            ControlReply::Ok { .. } => Ok(()),
             ControlReply::Error { code } => {
                 Err(io::Error::other(format!("daemon rejected hook: {code:?}")))
             }

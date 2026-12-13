@@ -44,6 +44,9 @@ pub enum ClientRequest {
         prompt: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         parent_id: Option<String>,
+        /// Optional opaque process-local admission reconciliation key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_request_key: Option<String>,
     },
     PtyInputBytes {
         ticket_id: String,
@@ -81,6 +84,7 @@ pub enum HookEvent {
 #[serde(tag = "type", content = "text", rename_all = "snake_case")]
 pub enum TriageAction {
     ApproveTool,
+    ApprovePrompt(String),
     RejectTool,
     SendReply(String),
     TriggerMerge,
@@ -109,11 +113,16 @@ pub enum PtyExitOutcome {
 }
 
 /// Reply to one request on a command connection, separate from event frames.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "response", rename_all = "snake_case")]
 pub enum ControlReply {
-    Ok,
-    Error { code: RequestError },
+    Ok {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket_id: Option<String>,
+    },
+    Error {
+        code: RequestError,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -125,4 +134,6 @@ pub enum RequestError {
     NotFound,
     Busy,
     SessionIo,
+    /// Admission failed and at least one owned resource could not be rolled back.
+    AdmissionCleanupFailed,
 }
