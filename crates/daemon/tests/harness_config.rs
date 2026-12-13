@@ -38,6 +38,7 @@ headless_args = ["exec", "{prompt}"]
 strengths = ["global"]
 cost_tier = "high"
 log_parser = "codex-log"
+prompt_patterns = ['^Proceed\?$']
 
 [harnesses.local-agent]
 binary = "local-agent"
@@ -89,6 +90,10 @@ fn project_replaces_whole_same_id_profiles_and_keeps_other_ids() {
     let global = load_harnesses(&paths.home, &paths.repo).unwrap();
     assert_eq!(global["codex"].binary, "codex-global");
     assert_eq!(global["codex"].log_parser.as_deref(), Some("codex-log"));
+    assert_eq!(
+        global["codex"].prompt_patterns.as_deref(),
+        Some([r"^Proceed\?$".to_owned()].as_slice())
+    );
 
     fs::write(&paths.project, PROJECT).unwrap();
     let merged = load_harnesses(&paths.home, &paths.repo).unwrap();
@@ -96,6 +101,7 @@ fn project_replaces_whole_same_id_profiles_and_keeps_other_ids() {
     assert_eq!(merged["codex"].binary, "codex-project");
     assert!(merged["codex"].interactive_args.is_empty());
     assert!(merged["codex"].log_parser.is_none());
+    assert!(merged["codex"].prompt_patterns.is_none());
     assert_eq!(merged["local-agent"], global["local-agent"]);
     assert_eq!(merged["claude-code"], global["claude-code"]);
     assert_eq!(merged["project-agent"].binary, "project-agent");

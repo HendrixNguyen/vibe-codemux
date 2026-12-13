@@ -27,7 +27,6 @@ const INPUT_LIMIT: usize = 4096;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 const EXIT_DRAIN: Duration = Duration::from_millis(500);
 const REAP_DEADLINE: Duration = Duration::from_secs(4);
-const PROMPT_QUIET: Duration = Duration::from_millis(1500);
 
 pub struct SessionOptions {
     pub workspace: PathBuf,
@@ -140,7 +139,12 @@ impl TicketSession {
                 "empty harness binary",
             ));
         }
-        let lanes = Lanes::load(&workspace, &options.ticket, &options.harness)?;
+        let lanes = Lanes::load(
+            &workspace,
+            &options.ticket,
+            &options.harness,
+            harness.prompt_patterns.as_deref(),
+        )?;
         let mut command = PtyCommand::new(&harness.binary);
         hooks::configure(
             &mut command,
@@ -347,22 +351,29 @@ impl TicketSession {
         let mut buffer = [0u8; 8192];
         let mut eof = false;
         let drain = sleep_until(Instant::now());
-        let prompt = sleep_until(Instant::now());
-        tokio::pin!(drain, prompt);
-        let mut pending_scan = false;
+        tokio::pin!(drain);
         loop {
             if eof && self.exit.is_some() {
                 return Ok(());
             }
+            let prompt_deadline = self
+                .lanes
+                .as_ref()
+                .and_then(|lanes| lanes.prompt_detector.deadline());
             tokio::select! {
                 status = self.exits.recv(), if self.exit.is_none() => {
                     self.exit = Some(status.ok_or_else(|| io::Error::other("PTY exited without a status"))?);
                     drain.as_mut().reset(Instant::now() + EXIT_DRAIN);
                 }
                 () = &mut drain, if self.exit.is_some() => return Ok(()),
-                () = &mut prompt, if pending_scan && !eof && self.exit.is_none() => {
-                    pending_scan = false;
-                    if let Some(lanes) = &mut self.lanes {
+                () = async {
+                    if let Some(deadline) = prompt_deadline {
+                        sleep_until(Instant::from_std(deadline)).await;
+                    }
+                }, if prompt_deadline.is_some() && !eof && self.exit.is_none() => {
+                    if let Some(lanes) = &mut self.lanes
+                        && lanes.prompt_detector.take_due_scan(Instant::now().into_std())
+                    {
                         lanes.observe_prompt(self.viewport.last_nonblank_row_with_index()?, events)?;
                     }
                 }
@@ -389,9 +400,9 @@ impl TicketSession {
                         } else {
                             self.apply(request, events).await
                         };
-                        if approving && result.is_ok() {
+                        if approving && result.is_ok() && let Some(lanes) = &mut self.lanes {
                             // Only output arriving after approval can arm a new prompt.
-                            pending_scan = false;
+                            lanes.prompt_detector.clear_scan();
                         }
                         let stop = aborting && result.is_ok();
                         let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok { ticket_id: None }));
@@ -408,8 +419,7 @@ impl TicketSession {
                         if let Some(lanes) = &mut self.lanes {
                             let line = self.viewport.last_nonblank_row()?;
                             lanes.invalidate_changed_prompt(line.as_deref(), events)?;
-                            pending_scan = true;
-                            prompt.as_mut().reset(Instant::now() + PROMPT_QUIET);
+                            lanes.prompt_detector.note_output(Instant::now().into_std());
                         }
                     }
                 }
