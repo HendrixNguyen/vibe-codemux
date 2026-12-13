@@ -5,4 +5,5 @@ version.workspace = true
 
 [dependencies]
 core-protocol = { path = "../core-protocol" }
+regex = "1"
 vt100 = "0.18.1"
