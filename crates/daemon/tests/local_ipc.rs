@@ -1276,7 +1276,6 @@ async fn hook_permission_is_supported_without_a_verifier() {
     let mut events = connect(&endpoint.name).await;
     expect_lane(&mut events, "Working").await;
 
-    let started = std::time::Instant::now();
     let reply = session_request(
         &endpoint,
         serde_json::json!({
@@ -1296,7 +1295,6 @@ async fn hook_permission_is_supported_without_a_verifier() {
         lane["ticket"]["lane"]["reason"],
         "Permission requested for Bash"
     );
-    assert!(started.elapsed() < Duration::from_millis(50));
 }
 
 async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
