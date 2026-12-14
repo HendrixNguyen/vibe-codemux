@@ -1409,6 +1409,13 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
             })).await;
             assert_eq!(response["response"], "ok", "{response}");
         }
+        // A Claude Stop ends a model turn, not the worker session or ticket.
+        // A fresh subscriber must still see Working, and the verifier must
+        // wait until the worker exits successfully.
+        let mut after_stop = connect(&endpoint.name).await;
+        let lane_after_stop = expect_lane(&mut after_stop, "Working").await;
+        assert_eq!(lane_after_stop["ticket"]["id"], "T-25");
+        drop(after_stop);
         assert!(repo.find_reference("refs/tags/afm25-verified").is_err());
         let notify = || {
             session_request(
