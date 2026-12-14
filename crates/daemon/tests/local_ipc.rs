@@ -101,6 +101,27 @@ async fn create_ticket_on_normal_daemon_returns_success() {
         }
     }
     let _stop = Stop(&endpoint, &state);
+    let state_file = state.join("state.json");
+    std::fs::create_dir(&state_file).unwrap();
+    let blocked_request = serde_json::json!({
+        "protocol_version": 1, "request": "create_ticket", "title": "blocked snapshot",
+        "harness_id": "fixture", "base_branch": "main", "prompt": "discard",
+        "client_request_key": "blocked-snapshot"
+    });
+    let failure = session_request(&endpoint, blocked_request.clone()).await;
+    assert_eq!(failure["code"], "session_io", "{failure}");
+    assert!(failure.get("ticket_id").is_none(), "{failure}");
+    assert!(repo.worktrees().unwrap().is_empty());
+    assert_eq!(
+        repo.branches(Some(git2::BranchType::Local))
+            .unwrap()
+            .count(),
+        1
+    );
+    std::fs::remove_dir(&state_file).unwrap();
+    assert_eq!(session_request(&endpoint, blocked_request).await, failure);
+    assert!(repo.worktrees().unwrap().is_empty());
+
     let reply = session_request(
         &endpoint,
         serde_json::json!({
@@ -111,6 +132,13 @@ async fn create_ticket_on_normal_daemon_returns_success() {
     .await;
     assert_eq!(reply["response"], "ok", "{reply}");
     let id = reply["ticket_id"].as_str().unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state_file).unwrap()).unwrap();
+    let saved = &saved["tickets"][id]["ticket"];
+    assert_eq!(saved["id"], id);
+    let worktree_path = std::path::Path::new(saved["worktree_path"].as_str().unwrap());
+    assert_eq!(worktree_path.file_name().unwrap(), id);
+    assert!(worktree_path.is_dir());
     let mut subscriber = connect(&endpoint.name).await;
     let mut line = String::new();
     timeout(DEADLINE, subscriber.read_line(&mut line))
@@ -151,6 +179,46 @@ async fn create_ticket_on_normal_daemon_returns_success() {
                 .contains("touch SHOULD_NOT_EXIST")
         );
     }
+
+    let second = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "restart after receipt",
+            "harness_id": "fixture", "base_branch": "main", "prompt": "restart"
+        }),
+    )
+    .await;
+    assert_eq!(second["response"], "ok", "{second}");
+    let restarted_id = second["ticket_id"].as_str().unwrap();
+    drop(subscriber);
+    drop(_stop);
+    wait_for_daemon_unlock(&state).await;
+    restart_without_session(&endpoint, &state);
+    let _restart_stop = Stop(&endpoint, &state);
+    let mut restored = connect(&endpoint.name).await;
+    let tickets = timeout(DEADLINE, async {
+        let mut tickets = Vec::new();
+        for _ in 0..2 {
+            line.clear();
+            assert_ne!(restored.read_line(&mut line).await.unwrap(), 0);
+            tickets.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+        }
+        tickets
+    })
+    .await
+    .unwrap();
+    let replayed = tickets
+        .iter()
+        .find(|event| event["ticket"]["id"] == restarted_id)
+        .expect("ticket accepted just before restart must be restored");
+    let restored_worktree =
+        std::path::Path::new(replayed["ticket"]["worktree_path"].as_str().unwrap());
+    assert_eq!(restored_worktree.file_name().unwrap(), restarted_id);
+    assert!(restored_worktree.is_dir());
+    let no_worker = session_request(&endpoint, serde_json::json!({
+        "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": restarted_id, "raw_bytes": [65]
+    })).await;
+    assert_eq!(no_worker["code"], "not_found");
 }
 
 #[cfg(unix)]
@@ -820,6 +888,7 @@ async fn abort_reaps_explicit_session_and_emits_exit() {
     }
     let _stop = Stop(&endpoint, &state);
     let mut events = connect(&endpoint.name).await;
+    expect_lane(&mut events, "Working").await;
     let wrong = session_request(
         &endpoint,
         serde_json::json!({
@@ -870,7 +939,7 @@ fn idle_diff_worker_fixture() {
 }
 
 #[tokio::test]
-async fn admitted_session_publishes_live_final_and_reconnect_diff() {
+async fn admitted_session_replays_final_diff_and_worktree_after_restart() {
     let endpoint = Endpoint::private();
     let root = endpoint._directory.path();
     let repo_path = root.join("repo");
@@ -903,7 +972,7 @@ async fn admitted_session_publishes_live_final_and_reconnect_diff() {
             let _ = daemon_command(self.0, self.1).arg("--stop").output();
         }
     }
-    let _stop = Stop(&endpoint, &state);
+    let stop = Stop(&endpoint, &state);
     let reply = session_request(&endpoint, serde_json::json!({"protocol_version":1,"request":"create_ticket","title":"Chosen title","harness_id":"fixture","base_branch":"main","prompt":"hello"})).await;
     let id = reply["ticket_id"].as_str().unwrap();
     let wt = repo
@@ -970,6 +1039,35 @@ async fn admitted_session_publishes_live_final_and_reconnect_diff() {
     let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(snapshot["ticket"]["diff"], final_diff);
     assert_eq!(snapshot["ticket"]["title"], "Chosen title");
+    let linked = std::path::Path::new(snapshot["ticket"]["worktree_path"].as_str().unwrap());
+    assert_eq!(linked.canonicalize().unwrap(), wt.canonicalize().unwrap());
+    assert!(git2::Repository::open(linked).unwrap().is_worktree());
+
+    drop(events);
+    drop(late);
+    drop(after);
+    drop(stop);
+    wait_for_daemon_unlock(&state).await;
+    restart_without_session(&endpoint, &state);
+    let _stop = Stop(&endpoint, &state);
+    let mut restored = connect(&endpoint.name).await;
+    line.clear();
+    timeout(DEADLINE, restored.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+        snapshot
+    );
+    let route = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "pty_resize", "ticket_id": id, "rows": 24, "cols": 80
+        }),
+    )
+    .await;
+    assert_eq!(route["code"], "not_found", "{route}");
 }
 
 #[tokio::test]
@@ -1098,6 +1196,26 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
         .unwrap();
     let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(snapshot["ticket"]["diff"], final_diff);
+    assert_eq!(
+        snapshot["ticket"]["worktree_path"],
+        serde_json::json!(worktree.path.canonicalize().unwrap())
+    );
+    drop(events);
+    drop(late);
+    drop(after_exit);
+    drop(_stop);
+    wait_for_daemon_unlock(&state).await;
+
+    restart_without_session(&endpoint, &state);
+    let _stop = Stop(&endpoint, &state);
+    let mut restored = connect(&endpoint.name).await;
+    line.clear();
+    timeout(DEADLINE, restored.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let restored: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(restored, snapshot);
 }
 
 #[tokio::test]
@@ -1114,6 +1232,71 @@ async fn failing_verification_never_marks_ticket_ready_to_merge() {
 #[tokio::test]
 async fn hook_permission_takes_priority_without_bypassing_pty_approval() {
     exercise_ticket_session(true, true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hook_permission_is_supported_without_a_verifier() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("daemon-state");
+    let workspace = root.join("ticket-workspace");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    let binary = serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(
+        workspace.join(".fleet/harnesses.toml"),
+        format!(
+            "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'interactive_worker_fixture', '--nocapture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(workspace.join("workspace-marker"), "isolated").unwrap();
+
+    let output = daemon_command(&endpoint, &state)
+        .args([
+            "--run-for",
+            "60",
+            "--ticket",
+            "T-25",
+            "--harness",
+            "fixture",
+            "--workspace",
+        ])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let mut events = connect(&endpoint.name).await;
+    expect_lane(&mut events, "Working").await;
+
+    let started = std::time::Instant::now();
+    let reply = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1,
+            "request": "hook_notify",
+            "ticket_id": "T-25",
+            "hook": {
+                "type": "notification",
+                "permission_reason": "Permission requested for Bash"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(reply["response"], "ok", "{reply}");
+    let lane = expect_lane(&mut events, "NeedsYou").await;
+    assert_eq!(
+        lane["ticket"]["lane"]["reason"],
+        "Permission requested for Bash"
+    );
+    assert!(started.elapsed() < Duration::from_millis(50));
 }
 
 async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
@@ -1241,12 +1424,15 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
         let started = std::time::Instant::now();
         assert_eq!(notify().await["response"], "ok");
         let unmatched = expect_lane(&mut events, "NeedsYou").await;
-        assert_eq!(unmatched["reason"], "Permission requested for Bash");
+        assert_eq!(
+            unmatched["ticket"]["lane"]["reason"],
+            "Permission requested for Bash"
+        );
         eprintln!(
             "Hook permission reached the event stream in {:?}",
             started.elapsed()
         );
-        let prompt_id = unmatched["prompt_id"].as_str().unwrap();
+        let prompt_id = unmatched["ticket"]["lane"]["prompt_id"].as_str().unwrap();
         assert_eq!(dismiss("stale").await["code"], "invalid_request");
         let raw = session_request(&endpoint, serde_json::json!({
             "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
@@ -1257,14 +1443,17 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
         assert_eq!(dismiss(prompt_id).await["code"], "invalid_request");
         assert_eq!(notify().await["response"], "ok");
         let lane = expect_lane(&mut events, "NeedsYou").await;
-        assert_ne!(lane["prompt_id"], unmatched["prompt_id"]);
+        assert_ne!(
+            lane["ticket"]["lane"]["prompt_id"],
+            unmatched["ticket"]["lane"]["prompt_id"]
+        );
         assert_eq!(dismiss(prompt_id).await["code"], "invalid_request");
         Some(lane)
     } else {
         None
     };
     let premature = session_request(&endpoint, serde_json::json!({
-        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_prompt", "text":hook_prompt.as_ref().and_then(|lane| lane["prompt_id"].as_str()).unwrap_or("not-current")}
+        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_prompt", "text":hook_prompt.as_ref().and_then(|event| event["ticket"]["lane"]["prompt_id"].as_str()).unwrap_or("not-current")}
     })).await;
     assert_eq!(premature["code"], "invalid_request");
     std::fs::write(workspace.join("client-ready"), "ready").unwrap();
@@ -1309,7 +1498,7 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
         Some(prompt) => prompt,
         None => {
             let pending = expect_lane(&mut events, "NeedsYou").await;
-            assert_eq!(pending["reason"], prompt);
+            assert_eq!(pending["ticket"]["lane"]["reason"], prompt);
             pending
         }
     };
@@ -1365,7 +1554,7 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
     eprintln!("Observed resized viewport");
     if use_hook {
         assert_eq!(
-            dismiss(prompt["prompt_id"].as_str().unwrap()).await["code"],
+            dismiss(prompt["ticket"]["lane"]["prompt_id"].as_str().unwrap()).await["code"],
             "invalid_request"
         );
         // The settled visible prompt corroborates the hook without changing
@@ -1379,10 +1568,20 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
         let lane = expect_lane(&mut subscriber, "NeedsYou").await;
         assert_eq!(lane, prompt);
     }
-    approve_tool(&endpoint, &mut events, &prompt["prompt_id"]).await;
+    approve_tool(
+        &endpoint,
+        &mut events,
+        &prompt["ticket"]["lane"]["prompt_id"],
+    )
+    .await;
     if !verify_ok {
         let prompt = expect_lane(&mut events, "NeedsYou").await;
-        approve_tool(&endpoint, &mut events, &prompt["prompt_id"]).await;
+        approve_tool(
+            &endpoint,
+            &mut events,
+            &prompt["ticket"]["lane"]["prompt_id"],
+        )
+        .await;
     }
     let mut line = String::new();
     timeout(DEADLINE, events.read_line(&mut line))
@@ -1405,7 +1604,7 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
     );
     // A subscriber attaching after exit receives the latest lane, not old events.
     let mut reconnected = connect(&endpoint.name).await;
-    expect_lane(&mut reconnected, terminal_lane).await;
+    let terminal = expect_lane(&mut reconnected, terminal_lane).await;
     drop(reconnected);
     let mut retired = connect(&viewport_name).await;
     retired.write_all(b"T-25\n").await.unwrap();
@@ -1414,7 +1613,22 @@ async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
         "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
     })).await;
     assert_eq!(ended["code"], "not_found");
+    drop(events);
+    drop(display);
+    drop(retired);
     drop(_stop);
+    wait_for_daemon_unlock(&state).await;
+
+    restart_without_session(&endpoint, &state);
+    let replay_stop = Stop(&endpoint, &state);
+    let mut restored = connect(&endpoint.name).await;
+    assert_eq!(expect_lane(&mut restored, terminal_lane).await, terminal);
+    let mut viewport_without_worker = connect(&viewport_name).await;
+    viewport_without_worker.write_all(b"T-25\n").await.unwrap();
+    viewport::expect_closed(&mut viewport_without_worker).await;
+    drop(viewport_without_worker);
+    drop(restored);
+    drop(replay_stop);
     wait_for_daemon_unlock(&state).await;
 
     #[cfg(unix)]
@@ -1499,6 +1713,14 @@ async fn approve_tool(
     expect_lane(events, "Working").await;
 }
 
+fn restart_without_session(endpoint: &Endpoint, state: &std::path::Path) {
+    let output = daemon_command(endpoint, state)
+        .args(["--run-for", "30"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 async fn expect_lane(client: &mut BufReader<Client>, expected: &str) -> serde_json::Value {
     let mut line = String::new();
     timeout(DEADLINE, client.read_line(&mut line))
@@ -1510,7 +1732,7 @@ async fn expect_lane(client: &mut BufReader<Client>, expected: &str) -> serde_js
     assert_eq!(event["ticket"]["id"], "T-25");
     assert_eq!(event["ticket"]["lane"]["type"], expected, "{event}");
     eprintln!("Observed ticket lane: {expected}");
-    event["ticket"]["lane"].clone()
+    event
 }
 
 async fn wait_for_daemon_unlock(state: &std::path::Path) {
@@ -1578,6 +1800,7 @@ async fn session_raw_request(endpoint: &Endpoint, bytes: &[u8]) -> serde_json::V
 fn event(title: &str) -> ServerEvent {
     ServerEvent::TicketUpdated {
         ticket: TaskTicket {
+            worktree_path: None,
             id: "AFM-9".into(),
             parent_id: None,
             title: title.into(),

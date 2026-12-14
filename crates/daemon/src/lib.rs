@@ -15,6 +15,8 @@ pub mod pty;
 pub mod session_dispatch;
 #[cfg(any(unix, windows))]
 pub mod ticket_session;
+#[cfg(any(unix, windows))]
+mod ticket_state;
 pub mod worktree;
 pub mod worktree_recovery;
 

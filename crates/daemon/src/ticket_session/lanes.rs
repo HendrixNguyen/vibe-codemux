@@ -25,6 +25,7 @@ pub(super) struct Lanes {
     workspace: PathBuf,
     base: String,
     verifier: Vec<String>,
+    passive_detection: bool,
     ticket: TaskTicket,
     pub(super) prompt_detector: PtyPromptDetector,
     attempted_prompt: Option<String>,
@@ -40,6 +41,7 @@ impl Lanes {
             workspace: PathBuf::new(),
             base: String::new(),
             verifier: vec![],
+            passive_detection: true,
             ticket: initial_ticket("T-23", "fixture", "ticket".into(), "T-23"),
             prompt_detector: PtyPromptDetector::new(None).unwrap(),
             attempted_prompt: None,
@@ -56,15 +58,22 @@ impl Lanes {
         prompt_patterns: Option<&[String]>,
     ) -> io::Result<Option<Self>> {
         let config = ProjectConfig::load(workspace).map_err(io::Error::other)?;
-        let Some(verify_cmd) = config.verify_cmd else {
-            return Ok(None);
-        };
-        let verifier = shell_words::split(&verify_cmd).map_err(io::Error::other)?;
-        if verifier.first().is_none_or(|binary| binary.is_empty()) {
+        let verifier = config
+            .verify_cmd
+            .as_deref()
+            .map(shell_words::split)
+            .transpose()
+            .map_err(io::Error::other)?
+            .unwrap_or_default();
+        if config.verify_cmd.is_some() && verifier.first().is_none_or(|binary| binary.is_empty()) {
             return Err(invalid("verify_cmd must name an executable"));
         }
-        let repo = Repository::open(workspace).map_err(io::Error::other)?;
-        let branch_name = local_head(&repo)?.0;
+        let branch_name = if verifier.is_empty() {
+            ticket.to_owned()
+        } else {
+            let repo = Repository::open(workspace).map_err(io::Error::other)?;
+            local_head(&repo)?.0
+        };
         let prompt_detector = PtyPromptDetector::new(prompt_patterns).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -75,6 +84,7 @@ impl Lanes {
             workspace: workspace.to_owned(),
             base: config.base_branch,
             verifier,
+            passive_detection: config.verify_cmd.is_some(),
             ticket: initial_ticket(ticket, harness, branch_name, ticket),
             prompt_detector,
             attempted_prompt: None,
@@ -86,6 +96,10 @@ impl Lanes {
 
     pub(super) fn set_title(&mut self, title: &str) {
         self.ticket.title = title.to_owned();
+    }
+
+    pub(super) fn set_branch(&mut self, branch: String) {
+        self.ticket.branch_name = branch;
     }
 
     pub(super) fn publish(&self, events: &EventPublisher) -> io::Result<()> {
@@ -106,6 +120,9 @@ impl Lanes {
         line: Option<(usize, String)>,
         events: &EventPublisher,
     ) -> io::Result<()> {
+        if !self.passive_detection {
+            return Ok(());
+        }
         let text = line.as_ref().map(|(_, text)| text.trim());
         if self.hook_pending {
             // Passive output can corroborate a PTY approval, but it cannot
@@ -293,6 +310,9 @@ impl Lanes {
         events: &EventPublisher,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
+        if self.verifier.is_empty() {
+            return Ok(());
+        }
         if exit != &(PtyExitOutcome::Exited { code: 0 }) {
             return self.fail("worker did not exit successfully", events);
         }
@@ -412,6 +432,7 @@ pub(super) fn initial_ticket(
         title: title.to_owned(),
         harness_id: harness.to_owned(),
         branch_name,
+        worktree_path: None,
         lane: transition(None, &Event::Create)
             .expect("creation has no preconditions")
             .lane,
