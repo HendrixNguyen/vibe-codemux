@@ -106,7 +106,7 @@ impl IpcServer {
         let publisher = EventPublisher::new();
         {
             let mut current = publisher.current.lock().unwrap();
-            for ticket in state.tickets() {
+            for ticket in state.replayable_tickets() {
                 let event = ServerEvent::TicketUpdated {
                     ticket: ticket.clone(),
                 };
@@ -287,7 +287,7 @@ impl EventPublisher {
         let oldest =
             (completed.len() > COMPLETED_SNAPSHOT_LIMIT).then(|| completed.pop_front().unwrap());
         if let Some(state) = &mut current.state {
-            state.complete(completed.clone(), oldest.as_deref())?;
+            state.complete(completed.clone(), id)?;
         }
         if let Some(oldest) = oldest {
             current.frames.remove(&oldest);
