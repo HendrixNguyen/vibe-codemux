@@ -10,6 +10,9 @@ pub struct TaskTicket {
     pub title: String,
     pub harness_id: String,
     pub branch_name: String,
+    /// Local workspace path when available to the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<std::path::PathBuf>,
     pub lane: TicketLane,
     pub diff: TicketDiff,
     pub telemetry: TicketTelemetry,

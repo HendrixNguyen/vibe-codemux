@@ -328,6 +328,7 @@ pub(super) fn initial_ticket(
         title: title.to_owned(),
         harness_id: harness.to_owned(),
         branch_name,
+        worktree_path: None,
         lane: transition(None, &Event::Create)
             .expect("creation has no preconditions")
             .lane,

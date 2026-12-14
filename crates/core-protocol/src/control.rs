@@ -68,6 +68,9 @@ pub enum TriageAction {
 /// Control events broadcast by the daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+// Ticket updates are serialized before they are queued. Keep their payload
+// inline instead of allocating a box for each event.
+#[allow(clippy::large_enum_variant)]
 pub enum ServerEvent {
     TicketUpdated {
         ticket: TaskTicket,
