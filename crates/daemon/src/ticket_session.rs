@@ -124,7 +124,14 @@ impl TicketSession {
                 } else {
                     session.watched_ticket = Some(initial.clone());
                 }
-                if let Err(save) = events.persist_admission(initial, &worktree.path) {
+                let spec = crate::artifact_writer::ArtifactSpec {
+                    ticket_id: ticket,
+                    prompt,
+                    harness_id: harness,
+                    base_branch: base,
+                    constraints: "No separate constraints supplied.",
+                };
+                if let Err(save) = events.persist_admission(initial, &worktree.path, &spec) {
                     // This callback runs on the admission blocking thread. Release
                     // the worktree to rollback only after the worker has been reaped.
                     let cleanup = tokio::runtime::Handle::current().block_on(session.cancel());

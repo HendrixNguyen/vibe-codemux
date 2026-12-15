@@ -140,6 +140,35 @@ impl TicketState {
         Ok(())
     }
 
+    pub(crate) fn record_admission(
+        &mut self,
+        ticket: TaskTicket,
+        worktree: &Path,
+        spec: &crate::artifact_writer::ArtifactSpec<'_>,
+    ) -> io::Result<()> {
+        let root = self.path.parent().expect("state file has a parent");
+        let published = crate::artifact_writer::publish_spec(root, spec)?;
+        if let Some(warning) = published.cleanup_warning {
+            eprintln!(
+                "event=artifact_temp_cleanup_failed path={:?} message={:?}",
+                warning.temporary,
+                warning.error.to_string()
+            );
+        }
+        if let Err(save) = self.replace(ticket, Some(worktree.as_os_str().to_owned())) {
+            if let Err(cleanup) = std::fs::remove_file(&published.path) {
+                return Err(io::Error::other(format!(
+                    "{save}; could not roll back ticket artifact: {cleanup}"
+                )));
+            }
+            if let Some(directory) = published.path.parent() {
+                let _ = std::fs::remove_dir(directory);
+            }
+            return Err(save);
+        }
+        Ok(())
+    }
+
     pub(crate) fn replace(
         &mut self,
         ticket: TaskTicket,
