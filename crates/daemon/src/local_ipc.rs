@@ -223,6 +223,7 @@ impl EventPublisher {
         &self,
         mut ticket: TaskTicket,
         worktree: &Path,
+        spec: &crate::artifact_writer::ArtifactSpec<'_>,
     ) -> io::Result<()> {
         let mut current = self
             .current
@@ -230,7 +231,7 @@ impl EventPublisher {
             .unwrap_or_else(|poison| poison.into_inner());
         if let Some(state) = &mut current.state {
             ticket.worktree_path = worktree.to_str().map(|_| worktree.to_owned());
-            state.replace(ticket, Some(worktree.as_os_str().to_owned()))?;
+            state.record_admission(ticket, worktree, spec)?;
         }
         Ok(())
     }

@@ -112,6 +112,8 @@ async fn create_ticket_on_normal_daemon_returns_success() {
     assert_eq!(failure["code"], "session_io", "{failure}");
     assert!(failure.get("ticket_id").is_none(), "{failure}");
     assert!(repo.worktrees().unwrap().is_empty());
+    let artifact_root = state.join(".fleet/artifacts");
+    assert!(std::fs::read_dir(&artifact_root).unwrap().next().is_none());
     assert_eq!(
         repo.branches(Some(git2::BranchType::Local))
             .unwrap()
@@ -132,6 +134,13 @@ async fn create_ticket_on_normal_daemon_returns_success() {
     .await;
     assert_eq!(reply["response"], "ok", "{reply}");
     let id = reply["ticket_id"].as_str().unwrap();
+    let spec = std::fs::read_to_string(artifact_root.join(id).join("spec.md")).unwrap();
+    assert_eq!(
+        spec,
+        format!(
+            "# Ticket specification\n\n- Ticket ID: {id}\n- Harness ID: fixture\n- Base branch: main\n\n## Prompt\n\nliteral $(touch SHOULD_NOT_EXIST)\n'quoted'\n\n## Constraints\n\nNo separate constraints supplied.\n"
+        )
+    );
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(state_file).unwrap()).unwrap();
     let saved = &saved["tickets"][id]["ticket"];

@@ -6,4 +6,6 @@
 cargo test -p daemon --locked --lib artifact_writer
 ```
 
-`publish_spec` returns a published path with an optional cleanup warning. If removing the temporary hard link fails after publication, the artifact is still reported as published; the warning includes the temporary path and I/O error for diagnosis. The tests cover first-run content, existing and concurrent writers, injected post-publication cleanup failure, invalid ticket IDs, and symlinked parents. This is the writer only. Production auto-creation, the admission transaction and the constraints source remain with AFM-98; AFM-18's end-to-end acceptance is not yet met.
+`CreateTicket` publishes the spec under the daemon's state directory before recording the admission and acknowledging the ticket. A failed snapshot write removes the published spec and fails the admission. The request has no separate constraints field, so the artifact records the prompt verbatim and states that no separate constraints were supplied. On Unix, the spec is created with owner access only.
+
+`publish_spec` returns the path with an optional warning if its temporary hard link could not be removed. The tests cover the writer and the real IPC admission path, including rollback if saving the ticket fails.
