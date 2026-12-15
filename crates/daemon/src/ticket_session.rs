@@ -1,8 +1,10 @@
 //! Owns the lifetime of one explicitly configured interactive ticket.
 
+mod hooks;
 mod lanes;
 
 use std::env;
+use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -67,6 +69,7 @@ pub struct TicketSession {
     watched_ticket: Option<TaskTicket>,
     watcher: Option<Watcher>,
     updates: Option<watch::Receiver<Option<DiffStats>>>,
+    _hook_config: Option<hooks::HookConfigGuard>,
     #[cfg(test)]
     fail_after_prefix: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -82,9 +85,9 @@ impl TicketSession {
         title: &str,
         prompt: &str,
         root: Option<&Path>,
-        launch: (ViewportRegistry, &EventPublisher),
+        launch: (ViewportRegistry, &EventPublisher, &OsStr),
     ) -> Result<crate::admission::Admission<Self>, Box<dyn std::error::Error + Send + Sync>> {
-        let (registry, events) = launch;
+        let (registry, events, ipc_endpoint) = launch;
         let admission = project.provision_and_start(
             base,
             harness,
@@ -106,7 +109,12 @@ impl TicketSession {
                     branch: worktree.branch.clone(),
                     base_branch: base.to_owned(),
                 })?;
-                let mut session = Self::start_with_prompt(&options, registry, Some(prompt))?;
+                let mut session = Self::start_with_prompt(
+                    &options,
+                    registry.clone(),
+                    ipc_endpoint,
+                    Some(prompt),
+                )?;
                 session.watcher = Some(watcher);
                 session.updates = Some(updates);
                 let initial =
@@ -148,13 +156,18 @@ impl TicketSession {
         &self.ticket
     }
 
-    pub fn start(options: &SessionOptions, registry: ViewportRegistry) -> io::Result<Self> {
-        Self::start_with_prompt(options, registry, None)
+    pub fn start(
+        options: &SessionOptions,
+        registry: ViewportRegistry,
+        ipc_endpoint: &OsStr,
+    ) -> io::Result<Self> {
+        Self::start_with_prompt(options, registry, ipc_endpoint, None)
     }
 
     fn start_with_prompt(
         options: &SessionOptions,
         registry: ViewportRegistry,
+        ipc_endpoint: &OsStr,
         prompt: Option<&str>,
     ) -> io::Result<Self> {
         let workspace = options.workspace.canonicalize()?;
@@ -182,6 +195,14 @@ impl TicketSession {
             harness.prompt_patterns.as_deref(),
         )?;
         let mut command = PtyCommand::new(&harness.binary);
+        let hook_config = hooks::configure(
+            &mut command,
+            &options.harness,
+            &harness.interactive_args,
+            ipc_endpoint,
+            &workspace,
+            &options.ticket,
+        )?;
         command.args(&harness.interactive_args);
         if let Some(prompt) = prompt {
             command.env("FLEET_CREATE_PROMPT", prompt);
@@ -202,6 +223,7 @@ impl TicketSession {
                 watched_ticket: None,
                 watcher: None,
                 updates: None,
+                _hook_config: hook_config,
                 #[cfg(test)]
                 fail_after_prefix: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
@@ -356,6 +378,7 @@ impl TicketSession {
             pty,
             registry,
             viewport,
+            _hook_config,
             mut exits,
             exit,
             ..
@@ -371,6 +394,7 @@ impl TicketSession {
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PTY child did not reap"))?
                 .ok_or_else(|| io::Error::other("PTY reaper ended without child status"))?,
         };
+        drop(_hook_config);
         retirement?;
         Ok(event)
     }
@@ -667,6 +691,7 @@ mod tests {
             watched_ticket: None,
             watcher: None,
             updates: None,
+            _hook_config: None,
             fail_after_prefix: std::sync::atomic::AtomicBool::new(true),
             write_calls: std::sync::atomic::AtomicUsize::new(0),
         };

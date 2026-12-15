@@ -72,7 +72,7 @@ fn missing_files_leave_all_five_builtin_profiles() {
     for (id, binary) in [
         ("claude-code", "claude"),
         ("codex", "codex"),
-        ("gemini-cli", "gemini"),
+        ("gemini-cli", "agy"),
         ("kilo-code", "kilo"),
         ("opencode", "opencode"),
     ] {

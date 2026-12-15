@@ -107,8 +107,10 @@ fn default_profiles() -> BTreeMap<String, HarnessProfile> {
             Some("codex-log"),
         ),
         (
+            // Keep the existing profile ID for config compatibility; Google's
+            // current Gemini-derived terminal agent is launched as `agy`.
             "gemini-cli",
-            "gemini",
+            "agy",
             ["-p", "{prompt}"],
             &["large-context-reading", "frontend-ui", "documentation"][..],
             Low,

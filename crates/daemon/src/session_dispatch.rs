@@ -1,5 +1,5 @@
 //! Bounded routing for explicitly configured and newly admitted sessions.
-use std::{collections::HashMap, future::Future, io, path::PathBuf};
+use std::{collections::HashMap, ffi::OsString, future::Future, io, path::PathBuf};
 
 use core_protocol::{ClientRequest, ControlReply, RequestError};
 use sha2::{Digest, Sha256};
@@ -14,10 +14,15 @@ use crate::{
     ticket_session::{AdmissionSnapshotError, TicketSession},
 };
 
+pub struct DispatchConfig {
+    pub project: Option<TrustedProject>,
+    pub worktree_root: PathBuf,
+    pub ipc_endpoint: OsString,
+}
+
 pub async fn run(
     initial: Option<TicketSession>,
-    project: Option<TrustedProject>,
-    root: PathBuf,
+    config: DispatchConfig,
     registry: ViewportRegistry,
     requests: mpsc::Receiver<RoutedRequest>,
     events: EventPublisher,
@@ -25,7 +30,7 @@ pub async fn run(
 ) -> io::Result<()> {
     run_inner(
         initial,
-        (project, root),
+        config,
         registry,
         requests,
         events,
@@ -38,13 +43,18 @@ pub async fn run(
 
 async fn run_inner(
     initial: Option<TicketSession>,
-    (project, root): (Option<TrustedProject>, PathBuf),
+    config: DispatchConfig,
     registry: ViewportRegistry,
     mut requests: mpsc::Receiver<RoutedRequest>,
     events: EventPublisher,
     shutdown: impl Future<Output = ()>,
     #[cfg(test)] admission_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 ) -> io::Result<()> {
+    let DispatchConfig {
+        project,
+        worktree_root,
+        ipc_endpoint,
+    } = config;
     // Snapshot trusted configuration at dispatcher startup; zero disables admission.
     let limit = project
         .as_ref()
@@ -164,7 +174,8 @@ async fn run_inner(
                             let harness = harness_id.clone();
                             let title = title.clone();
                             let prompt = prompt.clone();
-                            let root = root.clone();
+                            let root = worktree_root.clone();
+                            let ipc_endpoint = ipc_endpoint.clone();
                             let registry = registry.clone();
                             let events = events.clone();
                             #[cfg(test)]
@@ -175,7 +186,7 @@ async fn run_inner(
                                 let outcome = if key.is_none() && request.reply.is_closed() {
                                     Err(io::Error::new(io::ErrorKind::Interrupted, "admission requester disconnected").into())
                                 } else {
-                                    TicketSession::provision_and_start(&project, &base, &harness, &title, &prompt, Some(&root), (registry, &events))
+                                    TicketSession::provision_and_start(&project, &base, &harness, &title, &prompt, Some(&root), (registry, &events, &ipc_endpoint))
                                 };
                                 (request.reply, key, outcome)
                             });
@@ -354,10 +365,11 @@ mod tests {
         });
         let dispatcher = tokio::spawn(super::run_inner(
             None,
-            (
-                Some(TrustedProject::new(&repo_path).unwrap()),
-                dir.path().join("worktrees"),
-            ),
+            super::DispatchConfig {
+                project: Some(TrustedProject::new(&repo_path).unwrap()),
+                worktree_root: dir.path().join("worktrees"),
+                ipc_endpoint: endpoint.clone().into_os_string(),
+            },
             ViewportRegistry::default(),
             rx,
             events.clone(),
