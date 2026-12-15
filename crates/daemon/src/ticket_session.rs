@@ -4,8 +4,8 @@ mod hooks;
 mod lanes;
 
 use std::env;
-use std::fmt;
 use std::ffi::OsStr;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};

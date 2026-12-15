@@ -963,14 +963,18 @@ mv "$HOOK_OUTPUT.pending" "$HOOK_OUTPUT"
         serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
     let fleet = &hooks[format!("agent-fleet-{id}")];
     assert_eq!(fleet["PreToolUse"][0]["matcher"], "*");
-    assert!(fleet["PreToolUse"][0]["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("--ticket {id} --event PreToolUse --hook-stdin")));
-    assert!(fleet["Stop"][0]["command"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("--ticket {id} --event Stop --hook-stdin")));
+    assert!(
+        fleet["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--ticket {id} --event PreToolUse --hook-stdin"))
+    );
+    assert!(
+        fleet["Stop"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--ticket {id} --event Stop --hook-stdin"))
+    );
     timeout(DEADLINE, async {
         while worktree.join(".agents/hooks.json").exists() {
             sleep(Duration::from_millis(10)).await;
@@ -1064,18 +1068,24 @@ mv "$HOOK_OUTPUT.pending" "$HOOK_OUTPUT"
     .expect("Codex fixture observed generated workspace hooks and launch args");
     let hooks: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
-    assert!(hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("--ticket {id} --event PreToolUse --hook-stdin")));
-    assert!(hooks["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("--ticket {id} --event Notification --hook-stdin")));
-    assert!(!std::fs::read_to_string(&args_snapshot)
-        .unwrap()
-        .lines()
-        .any(|arg| arg == "--dangerously-bypass-hook-trust"));
+    assert!(
+        hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--ticket {id} --event PreToolUse --hook-stdin"))
+    );
+    assert!(
+        hooks["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--ticket {id} --event Notification --hook-stdin"))
+    );
+    assert!(
+        !std::fs::read_to_string(&args_snapshot)
+            .unwrap()
+            .lines()
+            .any(|arg| arg == "--dangerously-bypass-hook-trust")
+    );
     timeout(DEADLINE, async {
         while worktree.join(".codex").exists() {
             sleep(Duration::from_millis(10)).await;

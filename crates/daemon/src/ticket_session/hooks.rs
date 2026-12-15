@@ -1,7 +1,6 @@
 use std::{
     ffi::OsStr,
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -49,8 +48,13 @@ pub(super) struct HookConfigGuard {
 }
 
 enum ManagedEntry {
-    Antigravity { key: String, entry: Value },
-    Codex { groups: serde_json::Map<String, Value> },
+    Antigravity {
+        key: String,
+        entry: Value,
+    },
+    Codex {
+        groups: serde_json::Map<String, Value>,
+    },
 }
 
 impl HookConfigGuard {
@@ -157,7 +161,9 @@ impl HookConfigGuard {
                     if directory_created {
                         let _ = fs::remove_dir(&directory);
                     }
-                    return Err(invalid_config(format!("invalid .codex/hooks.json: {error}")));
+                    return Err(invalid_config(format!(
+                        "invalid .codex/hooks.json: {error}"
+                    )));
                 }
             },
             None => json!({}),
@@ -366,8 +372,15 @@ mod tests {
         let args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
         let mut command = PtyCommand::new("fixture");
         let endpoint = OsStr::new("endpoint with spaces");
-        let _hooks = configure(&mut command, harness, &args, endpoint, workspace.path(), "T-1")
-            .unwrap();
+        let _hooks = configure(
+            &mut command,
+            harness,
+            &args,
+            endpoint,
+            workspace.path(),
+            "T-1",
+        )
+        .unwrap();
         command.args(&args);
 
         #[cfg(unix)]
@@ -445,31 +458,44 @@ mod tests {
         )
         .unwrap();
         #[cfg(unix)]
-        assert!(!command
-            .get_args()
-            .any(|arg| arg == "--dangerously-bypass-hook-trust"));
+        assert!(
+            !command
+                .get_args()
+                .any(|arg| arg == "--dangerously-bypass-hook-trust")
+        );
         #[cfg(windows)]
-        assert!(!command
-            .get_argv()
-            .iter()
-            .any(|arg| arg == "--dangerously-bypass-hook-trust"));
+        assert!(
+            !command
+                .get_argv()
+                .iter()
+                .any(|arg| arg == "--dangerously-bypass-hook-trust")
+        );
 
         let config: Value = serde_json::from_slice(&std::fs::read(&hooks_path).unwrap()).unwrap();
-        assert_eq!(config["hooks"]["SessionStart"], original["hooks"]["SessionStart"]);
+        assert_eq!(
+            config["hooks"]["SessionStart"],
+            original["hooks"]["SessionStart"]
+        );
         let pre_tool = &config["hooks"]["PreToolUse"][0];
         assert_eq!(pre_tool["matcher"], "Bash");
-        assert!(pre_tool["hooks"][0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("--ticket T-44 --event PreToolUse --hook-stdin"));
-        assert!(config["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("--ticket T-44 --event Notification --hook-stdin"));
-        assert!(config["hooks"]["Stop"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("--ticket T-44 --event Stop --hook-stdin"));
+        assert!(
+            pre_tool["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("--ticket T-44 --event PreToolUse --hook-stdin")
+        );
+        assert!(
+            config["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("--ticket T-44 --event Notification --hook-stdin")
+        );
+        assert!(
+            config["hooks"]["Stop"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("--ticket T-44 --event Stop --hook-stdin")
+        );
 
         drop(hooks);
         let restored: Value = serde_json::from_slice(&std::fs::read(&hooks_path).unwrap()).unwrap();
@@ -504,10 +530,12 @@ mod tests {
         let fleet = &config["agent-fleet-T-42"];
         assert_eq!(fleet["PreToolUse"][0]["matcher"], "*");
         assert_eq!(fleet["Stop"][0]["type"], "command");
-        assert!(fleet["PreToolUse"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("--event PreToolUse --hook-stdin"));
+        assert!(
+            fleet["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("--event PreToolUse --hook-stdin")
+        );
         drop(hooks);
         assert_eq!(std::fs::read(&hooks_path).unwrap(), original);
     }
