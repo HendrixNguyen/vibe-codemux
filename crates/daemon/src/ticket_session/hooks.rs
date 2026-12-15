@@ -32,9 +32,8 @@ pub(super) fn configure(
         return HookConfigGuard::install_antigravity(workspace, ticket).map(Some);
     }
     if harness == "codex" {
-        if !args.iter().any(|arg| arg == "--dangerously-bypass-hook-trust") {
-            command.arg("--dangerously-bypass-hook-trust");
-        }
+        // Codex performs its normal trust review for project hooks. The daemon
+        // must not bypass trust for unrelated user and plugin hooks in that run.
         return HookConfigGuard::install_codex(workspace, ticket).map(Some);
     }
     Ok(None)
@@ -421,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_installs_ticket_hooks_and_opts_into_hook_trust_for_automation() {
+    fn codex_installs_ticket_hooks_without_bypassing_hook_trust() {
         let workspace = tempfile::tempdir().unwrap();
         let codex_dir = workspace.path().join(".codex");
         std::fs::create_dir(&codex_dir).unwrap();
@@ -445,7 +444,15 @@ mod tests {
             "T-44",
         )
         .unwrap();
-        assert!(command.get_args().any(|arg| arg == "--dangerously-bypass-hook-trust"));
+        #[cfg(unix)]
+        assert!(!command
+            .get_args()
+            .any(|arg| arg == "--dangerously-bypass-hook-trust"));
+        #[cfg(windows)]
+        assert!(!command
+            .get_argv()
+            .iter()
+            .any(|arg| arg == "--dangerously-bypass-hook-trust"));
 
         let config: Value = serde_json::from_slice(&std::fs::read(&hooks_path).unwrap()).unwrap();
         assert_eq!(config["hooks"]["SessionStart"], original["hooks"]["SessionStart"]);

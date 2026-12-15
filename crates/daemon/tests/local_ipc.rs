@@ -981,6 +981,111 @@ mv "$HOOK_OUTPUT.pending" "$HOOK_OUTPUT"
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn admitted_codex_worktree_receives_and_cleans_workspace_hooks() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let workspace = root.join("codex checkout");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    let worker = root.join("codex fixture");
+    std::fs::write(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$ARGS_OUTPUT.pending"
+mv "$ARGS_OUTPUT.pending" "$ARGS_OUTPUT"
+cat .codex/hooks.json > "$HOOK_OUTPUT.pending"
+mv "$HOOK_OUTPUT.pending" "$HOOK_OUTPUT"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = serde_json::to_string(&worker).unwrap();
+    std::fs::write(
+        workspace.join(".fleet/harnesses.toml"),
+        format!(
+            "[harnesses.codex]\nbinary = {binary}\ninteractive_args = []\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+        ),
+    )
+    .unwrap();
+
+    let repo = git2::Repository::init(&workspace).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_path(std::path::Path::new(".fleet/harnesses.toml"))
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &signature, &signature, "base", &tree, &[])
+        .unwrap();
+
+    let snapshot = root.join("codex-hooks.json");
+    let args_snapshot = root.join("codex-args.txt");
+    let state = root.join("daemon-state");
+    let output = daemon_command(&endpoint, &state)
+        .env("HOOK_OUTPUT", &snapshot)
+        .env("ARGS_OUTPUT", &args_snapshot)
+        .args(["--run-for", "30", "--trusted-repo"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let reply = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "Codex hook test",
+            "harness_id": "codex", "base_branch": "main", "prompt": "fixture"
+        }),
+    )
+    .await;
+    assert_eq!(reply["response"], "ok", "{reply}");
+    let id = reply["ticket_id"].as_str().unwrap();
+    let worktree = std::fs::read_dir(state.join("worktrees"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join(id);
+    timeout(DEADLINE, async {
+        while !snapshot.exists() || !args_snapshot.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Codex fixture observed generated workspace hooks and launch args");
+    let hooks: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+    assert!(hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("--ticket {id} --event PreToolUse --hook-stdin")));
+    assert!(hooks["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("--ticket {id} --event Notification --hook-stdin")));
+    assert!(!std::fs::read_to_string(&args_snapshot)
+        .unwrap()
+        .lines()
+        .any(|arg| arg == "--dangerously-bypass-hook-trust"));
+    timeout(DEADLINE, async {
+        while worktree.join(".codex").exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("generated Codex hook config directory was removed after worker exit");
+}
+
+#[cfg(unix)]
 #[test]
 #[ignore = "subprocess fixture launched by the normal daemon"]
 fn interactive_worker_fixture() {
