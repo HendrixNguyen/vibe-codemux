@@ -72,7 +72,16 @@ pub fn quarantine_stale(primary: &Path, root: &Path, name: &str) -> io::Result<P
         return Err(invalid(reason));
     }
     let record = repo.find_worktree(name).map_err(io::Error::other)?;
-    if record.path() != checkout {
+    // Canonicalize the existing parent only. Windows Git may record a
+    // non-verbatim spelling even though the managed root is canonical.
+    let record_path = record.path();
+    if record_path.file_name() != Some(std::ffi::OsStr::new(name))
+        || record_path
+            .parent()
+            .ok_or_else(|| invalid("Git checkout path has no parent"))?
+            .canonicalize()?
+            != parent
+    {
         return Err(invalid("Git records a different checkout path"));
     }
     require_absent(&checkout, "checkout still exists")?;

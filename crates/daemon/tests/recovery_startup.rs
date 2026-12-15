@@ -94,7 +94,11 @@ fn missing_and_foreign_metadata_are_reported_without_pruning() {
     let valid = provision(&repo, "T-21", "valid", Some(&root)).unwrap();
     let missing = provision(&repo, "T-22", "missing", Some(&root)).unwrap();
     fs::remove_dir_all(&missing.path).unwrap();
-    let foreign_checkout = valid.path.with_file_name("T-23");
+    // Native Git for Windows expects the ordinary path, not a verbatim
+    // canonical path returned by Fleet provisioning.
+    let foreign_checkout = root
+        .join(valid.path.parent().unwrap().file_name().unwrap())
+        .join("T-23");
     let output = Command::new("git")
         .arg("-C")
         .arg(&repo)
