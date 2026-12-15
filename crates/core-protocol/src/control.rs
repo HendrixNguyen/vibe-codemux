@@ -4,6 +4,16 @@ use crate::TaskTicket;
 
 /// The wire version used when creating a control message.
 pub const PROTOCOL_VERSION: u16 = 1;
+/// The daemon's local control endpoint when no custom endpoint is configured.
+#[cfg(unix)]
+pub const DEFAULT_CONTROL_ENDPOINT: &str = "/tmp/agent-fleet.sock";
+#[cfg(windows)]
+pub const DEFAULT_CONTROL_ENDPOINT: &str = r"\\.\pipe\agent-fleet";
+
+/// Maximum bytes in a control event before its LF terminator.
+pub const MAX_CONTROL_EVENT_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 bytes in a hook permission notice shown in the Ticket Table.
+pub const MAX_HOOK_REASON_BYTES: usize = 256;
 
 /// Versioned JSON envelope for a [`ClientRequest`] or [`ServerEvent`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +61,22 @@ pub enum ClientRequest {
         ticket_id: String,
         action: TriageAction,
     },
+    HookNotify {
+        ticket_id: String,
+        hook: HookEvent,
+    },
+}
+
+/// Advisory signals from a running harness. Hooks never carry operator approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HookEvent {
+    PreToolUse,
+    Notification {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        permission_reason: Option<String>,
+    },
+    Stop,
 }
 
 /// Operator actions on an existing ticket.
@@ -59,6 +85,7 @@ pub enum ClientRequest {
 pub enum TriageAction {
     ApproveTool,
     ApprovePrompt(String),
+    DismissHookPrompt(String),
     RejectTool,
     SendReply(String),
     TriggerMerge,

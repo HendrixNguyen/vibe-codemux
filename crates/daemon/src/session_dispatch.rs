@@ -181,7 +181,7 @@ async fn run_inner(
                             });
                         }
                     }
-                    ClientRequest::PtyInputBytes { ticket_id, .. } | ClientRequest::PtyResize { ticket_id, .. } | ClientRequest::TriageAction { ticket_id, .. } => {
+                    ClientRequest::PtyInputBytes { ticket_id, .. } | ClientRequest::PtyResize { ticket_id, .. } | ClientRequest::TriageAction { ticket_id, .. } | ClientRequest::HookNotify { ticket_id, .. } => {
                         if let Some(route) = routes.get(ticket_id) {
                             if let Err(error) = route.try_send(request) {
                                 let (request, code) = match error {

@@ -35,11 +35,11 @@ mod transport;
 #[path = "local_ipc/windows.rs"]
 mod transport;
 
-pub use transport::DEFAULT_ENDPOINT;
+pub use core_protocol::DEFAULT_CONTROL_ENDPOINT as DEFAULT_ENDPOINT;
 pub mod viewport;
 
 /// Maximum UTF-8 JSON payload size, excluding the trailing LF byte.
-pub const MAX_EVENT_BYTES: usize = 64 * 1024;
+pub use core_protocol::MAX_CONTROL_EVENT_BYTES as MAX_EVENT_BYTES;
 const EVENT_BACKLOG: usize = 32;
 const COMPLETED_SNAPSHOT_LIMIT: usize = 64;
 const MAX_CLIENTS: usize = 32;

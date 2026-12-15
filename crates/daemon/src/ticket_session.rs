@@ -15,7 +15,8 @@ use crate::local_ipc::viewport::{ViewportInput, ViewportRegistry};
 use crate::local_ipc::{EventPublisher, RoutedRequest};
 use crate::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
 use core_protocol::{
-    ClientRequest, ControlReply, RequestError, ServerEvent, TaskTicket, TicketDiff, TriageAction,
+    ClientRequest, ControlReply, HookEvent, MAX_HOOK_REASON_BYTES, RequestError, ServerEvent,
+    TaskTicket, TicketDiff, TriageAction,
 };
 use lanes::Lanes;
 use state_engine::TerminalViewport;
@@ -229,6 +230,8 @@ impl TicketSession {
                 branch,
                 &self.ticket,
             ));
+        } else if let Some(lanes) = &mut self.lanes {
+            lanes.set_branch(branch);
         }
         self.watcher = Some(watcher);
         self.updates = Some(updates);
@@ -418,6 +421,8 @@ impl TicketSession {
                 }
                 command = commands.recv(), if !commands.is_closed() => {
                     if let Some(RoutedRequest { request, reply }) = command && !reply.is_closed() {
+                        let hook_permission = matches!(request, ClientRequest::HookNotify { hook: HookEvent::Notification { permission_reason: Some(_) }, .. });
+                        let resized = matches!(request, ClientRequest::PtyResize { .. });
                         let approving = matches!(request, ClientRequest::TriageAction { action: TriageAction::ApprovePrompt(_), .. });
                         let aborting = matches!(&request, ClientRequest::TriageAction {
                             ticket_id, action: TriageAction::AbortTicket
@@ -432,6 +437,13 @@ impl TicketSession {
                         if approving && result.is_ok() && let Some(lanes) = &mut self.lanes {
                             // Only output arriving after approval can arm a new prompt.
                             lanes.prompt_detector.clear_scan();
+                        }
+                        if result.is_ok() && let Some(lanes) = &mut self.lanes
+                            && (hook_permission || resized && lanes.awaiting_hook_approval())
+                        {
+                            // A hook can arrive after the last terminal frame. Verify
+                            // the visible prompt before allowing a human PTY approval.
+                            lanes.prompt_detector.note_output(Instant::now().into_std());
                         }
                         let stop = aborting && result.is_ok();
                         let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok { ticket_id: None }));
@@ -462,6 +474,30 @@ impl TicketSession {
         events: &EventPublisher,
     ) -> Result<(), RequestError> {
         match &request {
+            ClientRequest::HookNotify { ticket_id, hook } => {
+                if ticket_id != &self.ticket {
+                    return Err(RequestError::NotFound);
+                }
+                if let HookEvent::Notification {
+                    permission_reason: Some(reason),
+                } = hook
+                {
+                    if reason.trim().is_empty()
+                        || reason.len() > MAX_HOOK_REASON_BYTES
+                        || reason.chars().any(char::is_control)
+                    {
+                        return Err(RequestError::InvalidRequest);
+                    }
+                    self.lanes
+                        .as_mut()
+                        .ok_or(RequestError::UnsupportedRequest)?
+                        .observe_hook_permission(reason, events)
+                        .map_err(|_| RequestError::SessionIo)?;
+                }
+                // PreToolUse, generic notifications and Stop are advisory.
+                // Claude Stop marks a turn, not successful worker termination.
+                Ok(())
+            }
             ClientRequest::PtyInputBytes {
                 ticket_id,
                 raw_bytes,
@@ -521,9 +557,9 @@ impl TicketSession {
                         events,
                     )
                     .map_err(|_| RequestError::SessionIo)?;
-                let (row, _) = visible.ok_or(RequestError::InvalidRequest)?;
+                let visible = visible.ok_or(RequestError::InvalidRequest)?;
                 let decision = lanes
-                    .approval(prompt_id)
+                    .approval(prompt_id, &visible)
                     .ok_or(RequestError::InvalidRequest)?;
                 let state_engine::Effect::WritePty(bytes) = &decision.effect else {
                     return Err(RequestError::SessionIo);
@@ -532,8 +568,25 @@ impl TicketSession {
                 self.lanes
                     .as_mut()
                     .unwrap()
-                    .approval_delivered(decision, row, events)
+                    .approval_delivered(decision, visible.0, events)
                     .map_err(|_| RequestError::SessionIo)
+            }
+            ClientRequest::TriageAction {
+                ticket_id,
+                action: TriageAction::DismissHookPrompt(prompt_id),
+            } => {
+                if ticket_id != &self.ticket {
+                    return Err(RequestError::NotFound);
+                }
+                let lanes = self
+                    .lanes
+                    .as_mut()
+                    .ok_or(RequestError::UnsupportedRequest)?;
+                let visible = self
+                    .viewport
+                    .last_nonblank_row()
+                    .map_err(|_| RequestError::SessionIo)?;
+                lanes.dismiss_hook_prompt(prompt_id, visible.as_deref(), events)
             }
             _ => Err(RequestError::UnsupportedRequest),
         }

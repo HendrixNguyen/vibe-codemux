@@ -9,7 +9,6 @@ use interprocess::os::windows::named_pipe::{
 use interprocess::os::windows::security_descriptor::SecurityDescriptor;
 use widestring::u16cstr;
 
-pub const DEFAULT_ENDPOINT: &str = r"\\.\pipe\agent-fleet";
 pub(super) type Stream = PipeStream<Bytes, Bytes>;
 
 pub(super) struct Listener {

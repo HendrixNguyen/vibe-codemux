@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::local_ipc::EventPublisher;
 use core_protocol::{
-    ProjectConfig, PtyExitOutcome, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
+    ProjectConfig, PtyExitOutcome, RequestError, TaskTicket, TicketDiff, TicketLane,
+    TicketTelemetry,
 };
 use git2::{BranchType, Oid, Repository, StatusOptions};
 use state_engine::{Event, PtyPromptDetector, Transition, transition};
@@ -24,10 +25,13 @@ pub(super) struct Lanes {
     workspace: PathBuf,
     base: String,
     verifier: Vec<String>,
+    passive_detection: bool,
     ticket: TaskTicket,
     pub(super) prompt_detector: PtyPromptDetector,
     attempted_prompt: Option<String>,
     delivered_row: Option<usize>,
+    hook_pending: bool,
+    hook_prompt: Option<(usize, String)>,
 }
 
 impl Lanes {
@@ -37,10 +41,13 @@ impl Lanes {
             workspace: PathBuf::new(),
             base: String::new(),
             verifier: vec![],
+            passive_detection: true,
             ticket: initial_ticket("T-23", "fixture", "ticket".into(), "T-23"),
             prompt_detector: PtyPromptDetector::new(None).unwrap(),
             attempted_prompt: None,
             delivered_row: None,
+            hook_pending: false,
+            hook_prompt: None,
         }
     }
 
@@ -51,15 +58,22 @@ impl Lanes {
         prompt_patterns: Option<&[String]>,
     ) -> io::Result<Option<Self>> {
         let config = ProjectConfig::load(workspace).map_err(io::Error::other)?;
-        let Some(verify_cmd) = config.verify_cmd else {
-            return Ok(None);
-        };
-        let verifier = shell_words::split(&verify_cmd).map_err(io::Error::other)?;
-        if verifier.first().is_none_or(|binary| binary.is_empty()) {
+        let verifier = config
+            .verify_cmd
+            .as_deref()
+            .map(shell_words::split)
+            .transpose()
+            .map_err(io::Error::other)?
+            .unwrap_or_default();
+        if config.verify_cmd.is_some() && verifier.first().is_none_or(|binary| binary.is_empty()) {
             return Err(invalid("verify_cmd must name an executable"));
         }
-        let repo = Repository::open(workspace).map_err(io::Error::other)?;
-        let branch_name = local_head(&repo)?.0;
+        let branch_name = if verifier.is_empty() {
+            ticket.to_owned()
+        } else {
+            let repo = Repository::open(workspace).map_err(io::Error::other)?;
+            local_head(&repo)?.0
+        };
         let prompt_detector = PtyPromptDetector::new(prompt_patterns).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -70,15 +84,22 @@ impl Lanes {
             workspace: workspace.to_owned(),
             base: config.base_branch,
             verifier,
+            passive_detection: config.verify_cmd.is_some(),
             ticket: initial_ticket(ticket, harness, branch_name, ticket),
             prompt_detector,
             attempted_prompt: None,
             delivered_row: None,
+            hook_pending: false,
+            hook_prompt: None,
         }))
     }
 
     pub(super) fn set_title(&mut self, title: &str) {
         self.ticket.title = title.to_owned();
+    }
+
+    pub(super) fn set_branch(&mut self, branch: String) {
+        self.ticket.branch_name = branch;
     }
 
     pub(super) fn publish(&self, events: &EventPublisher) -> io::Result<()> {
@@ -99,7 +120,16 @@ impl Lanes {
         line: Option<(usize, String)>,
         events: &EventPublisher,
     ) -> io::Result<()> {
+        if !self.passive_detection {
+            return Ok(());
+        }
         let text = line.as_ref().map(|(_, text)| text.trim());
+        if self.hook_pending {
+            // Passive output can corroborate a PTY approval, but it cannot
+            // replace a hook's reason or put the ticket back into Working.
+            self.hook_prompt = line.filter(|(_, text)| self.prompt_detector.matches(text.trim()));
+            return Ok(());
+        }
         // Re-observing the spent prompt is not a new approval. An identical
         // prompt on another settled row can be new only after a full delivery;
         // never use movement alone to clear an uncertain write.
@@ -132,8 +162,55 @@ impl Lanes {
         Ok(())
     }
 
+    pub(super) fn observe_hook_permission(
+        &mut self,
+        reason: &str,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        let replaced = transition(Some(&self.ticket.lane), &Event::PromptInvalidated);
+        let current = replaced
+            .as_ref()
+            .map_or(&self.ticket.lane, |step| &step.lane);
+        if let Some(decision) = transition(
+            Some(current),
+            &Event::Permission {
+                reason: reason.into(),
+                pending_command: None,
+            },
+        ) {
+            self.hook_pending = true;
+            self.hook_prompt = None;
+            self.apply_transition(decision, events)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn awaiting_approval(&self) -> bool {
         matches!(self.ticket.lane, TicketLane::NeedsYou { .. })
+    }
+
+    pub(super) fn awaiting_hook_approval(&self) -> bool {
+        self.hook_pending
+    }
+
+    /// Release an unmatched hook alert by its current ID without writing to the PTY.
+    pub(super) fn dismiss_hook_prompt(
+        &mut self,
+        prompt_id: &str,
+        visible: Option<&str>,
+        events: &EventPublisher,
+    ) -> Result<(), RequestError> {
+        // Check the current viewport even if its quiet-period scan is still pending.
+        if !self.hook_pending
+            || self.prompt_id() != Some(prompt_id)
+            || self.hook_prompt.is_some()
+            || visible.is_some_and(|line| self.prompt_detector.matches(line.trim()))
+        {
+            return Err(RequestError::InvalidRequest);
+        }
+        self.prompt_detector.clear_scan();
+        self.clear_prompt(events)
+            .map_err(|_| RequestError::SessionIo)
     }
 
     /// Clear an old approval as soon as its prompt is no longer visible.
@@ -142,14 +219,27 @@ impl Lanes {
         line: Option<&str>,
         events: &EventPublisher,
     ) -> io::Result<()> {
-        if let TicketLane::NeedsYou { reason, .. } = &self.ticket.lane
-            && line.map(str::trim) != Some(reason.as_str())
-        {
-            let decision = transition(Some(&self.ticket.lane), &Event::PromptInvalidated)
-                .expect("only an approval can be invalidated");
-            self.apply_transition(decision, events)?;
+        let changed = if self.hook_pending {
+            self.hook_prompt
+                .as_ref()
+                .is_some_and(|(_, prompt)| line != Some(prompt))
+        } else {
+            matches!(&self.ticket.lane, TicketLane::NeedsYou { reason, .. }
+                if line.map(str::trim) != Some(reason.as_str()))
+        };
+        if changed {
+            // A corroborated hook must never authorize a different prompt.
+            self.clear_prompt(events)?;
         }
         Ok(())
+    }
+
+    fn clear_prompt(&mut self, events: &EventPublisher) -> io::Result<()> {
+        self.hook_pending = false;
+        self.hook_prompt = None;
+        let decision = transition(Some(&self.ticket.lane), &Event::PromptInvalidated)
+            .expect("only an approval can be invalidated");
+        self.apply_transition(decision, events)
     }
 
     pub(super) fn prompt_id(&self) -> Option<&str> {
@@ -159,19 +249,28 @@ impl Lanes {
         }
     }
 
-    pub(super) fn approval(&mut self, prompt_id: &str) -> Option<Transition> {
+    pub(super) fn approval(
+        &mut self,
+        prompt_id: &str,
+        visible: &(usize, String),
+    ) -> Option<Transition> {
         if self.prompt_id() != Some(prompt_id) {
             return None;
         }
         let TicketLane::NeedsYou { reason, .. } = &self.ticket.lane else {
             return None;
         };
-        if self.attempted_prompt.as_deref() == Some(reason) {
+        let prompt = if self.hook_pending {
+            (self.hook_prompt.as_ref() == Some(visible)).then_some(visible.1.trim())?
+        } else {
+            reason.as_str()
+        };
+        if self.attempted_prompt.as_deref() == Some(prompt) {
             return None;
         }
         let decision = transition(Some(&self.ticket.lane), &Event::Approve)?;
         // Reserve before writing: even an error or cancellation may have delivered bytes.
-        self.attempted_prompt = Some(reason.clone());
+        self.attempted_prompt = Some(prompt.into());
         self.delivered_row = None;
         Some(decision)
     }
@@ -183,6 +282,8 @@ impl Lanes {
         events: &EventPublisher,
     ) -> io::Result<()> {
         self.delivered_row = Some(row);
+        self.hook_pending = false;
+        self.hook_prompt = None;
         self.apply_transition(decision, events)
     }
 
@@ -209,6 +310,9 @@ impl Lanes {
         events: &EventPublisher,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
+        if self.verifier.is_empty() {
+            return Ok(());
+        }
         if exit != &(PtyExitOutcome::Exited { code: 0 }) {
             return self.fail("worker did not exit successfully", events);
         }

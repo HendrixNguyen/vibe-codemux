@@ -574,7 +574,7 @@ async fn admitted_workers_route_independently() {
     std::fs::write(workspace.join(".fleet/harnesses.toml"), format!("[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'routing_worker_fixture', '--nocapture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n")).unwrap();
     std::fs::write(
         workspace.join(".fleet/config.toml"),
-        "max_concurrent_workers = 2\n",
+        "max_concurrent_workers = 2\nverify_cmd = 'git status --porcelain'\n",
     )
     .unwrap();
     let repo = git2::Repository::init(&workspace).unwrap();
@@ -670,18 +670,57 @@ async fn admitted_workers_route_independently() {
     .await;
     // Closing the PTY route precedes watcher and session cleanup. The worker
     // slot remains reserved until cleanup finishes, so admission can be busy.
-    timeout(DEADLINE, async {
+    let replacement = timeout(DEADLINE, async {
         loop {
             let replacement = session_request(&endpoint, create()).await;
             if replacement["code"] != "busy" {
                 assert_eq!(replacement["response"], "ok", "{replacement}");
-                break;
+                break replacement;
             }
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("replacement worker admitted after cleanup");
+    let c = replacement["ticket_id"].as_str().unwrap();
+    let notification = |id| {
+        serde_json::json!({
+            "protocol_version": 1, "request": "hook_notify", "ticket_id": id,
+            "hook": {"type": "notification", "permission_reason": "Permission requested in second worker"}
+        })
+    };
+    let missing = session_request(&endpoint, notification(a)).await;
+    assert_eq!(missing["code"], "not_found", "{missing}");
+    let started = std::time::Instant::now();
+    let routed = session_request(&endpoint, notification(b)).await;
+    let route_elapsed = started.elapsed();
+    assert_eq!(routed["response"], "ok", "{routed}");
+    let mut events = connect(&endpoint.name).await;
+    timeout(DEADLINE, async {
+        let mut saw_second = false;
+        let mut saw_replacement = false;
+        let mut line = String::new();
+        while !saw_second || !saw_replacement {
+            line.clear();
+            assert_ne!(events.read_line(&mut line).await.unwrap(), 0);
+            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let ticket = &event["ticket"];
+            if ticket["id"] == b {
+                assert_eq!(ticket["lane"]["type"], "NeedsYou");
+                assert_eq!(
+                    ticket["lane"]["reason"],
+                    "Permission requested in second worker"
+                );
+                saw_second = true;
+            } else if ticket["id"] == c {
+                assert_eq!(ticket["lane"]["type"], "Working");
+                saw_replacement = true;
+            }
+        }
+    })
+    .await
+    .expect("notification updated only the targeted worker");
+    eprintln!("Admitted worker acknowledged permission in {route_elapsed:?}");
 }
 
 #[tokio::test]
@@ -769,7 +808,7 @@ fn interactive_worker_fixture() {
         1
     };
     for _ in 0..prompts {
-        if prompts == 2 {
+        if prompts == 2 || std::path::Path::new("custom-prompt").exists() {
             println!("worker {id}: confirm cleanup!");
         } else {
             println!("worker {id}: continue? [y/N]");
@@ -800,7 +839,11 @@ if ($env:FLEET_TICKET_ID -ne 'T-25') { throw 'wrong ticket' }
 if ([IO.File]::ReadAllText((Join-Path $PWD 'workspace-marker')) -ne 'isolated') { throw 'wrong workspace' }
 Set-Content -LiteralPath 'worker-pid' -Value $PID
 try {
-    [Console]::WriteLine('worker T-25: continue? [y/N]')
+    if (Test-Path -LiteralPath 'custom-prompt') {
+        [Console]::WriteLine('worker T-25: confirm cleanup!')
+    } else {
+        [Console]::WriteLine('worker T-25: continue? [y/N]')
+    }
     $inputLine = [Console]::ReadLine()
     if ($inputLine -ne 'y') { throw "wrong input: [$inputLine]" }
     if ([Console]::WindowWidth -ne 109 -or [Console]::WindowHeight -ne 36) {
@@ -845,6 +888,7 @@ async fn abort_reaps_explicit_session_and_emits_exit() {
     }
     let _stop = Stop(&endpoint, &state);
     let mut events = connect(&endpoint.name).await;
+    expect_lane(&mut events, "Working").await;
     let wrong = session_request(
         &endpoint,
         serde_json::json!({
@@ -1176,16 +1220,84 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
 
 #[tokio::test]
 async fn normal_daemon_routes_interactive_pty_session() {
-    exercise_ticket_session(true).await;
+    exercise_ticket_session(true, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn failing_verification_never_marks_ticket_ready_to_merge() {
-    exercise_ticket_session(false).await;
+    exercise_ticket_session(false, false).await;
 }
 
-async fn exercise_ticket_session(verify_ok: bool) {
+#[tokio::test]
+async fn hook_permission_takes_priority_without_bypassing_pty_approval() {
+    exercise_ticket_session(true, true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hook_permission_is_supported_without_a_verifier() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let state = root.join("daemon-state");
+    let workspace = root.join("ticket-workspace");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    let binary = serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(
+        workspace.join(".fleet/harnesses.toml"),
+        format!(
+            "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'interactive_worker_fixture', '--nocapture']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(workspace.join("workspace-marker"), "isolated").unwrap();
+
+    let output = daemon_command(&endpoint, &state)
+        .args([
+            "--run-for",
+            "60",
+            "--ticket",
+            "T-25",
+            "--harness",
+            "fixture",
+            "--workspace",
+        ])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let mut events = connect(&endpoint.name).await;
+    expect_lane(&mut events, "Working").await;
+
+    let reply = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1,
+            "request": "hook_notify",
+            "ticket_id": "T-25",
+            "hook": {
+                "type": "notification",
+                "permission_reason": "Permission requested for Bash"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(reply["response"], "ok", "{reply}");
+    let lane = expect_lane(&mut events, "NeedsYou").await;
+    assert_eq!(
+        lane["ticket"]["lane"]["reason"],
+        "Permission requested for Bash"
+    );
+}
+
+async fn exercise_ticket_session(verify_ok: bool, use_hook: bool) {
     let endpoint = Endpoint::private();
     let root = endpoint._directory.path();
     let state = root.join("daemon-state");
@@ -1207,7 +1319,7 @@ async fn exercise_ticket_session(verify_ok: bool) {
             format!("['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', {script}]"),
         )
     };
-    let (prompt, prompt_config) = if verify_ok {
+    let (prompt, prompt_config) = if verify_ok && !use_hook {
         ("worker T-25: continue? [y/N]", "")
     } else {
         (
@@ -1231,12 +1343,15 @@ async fn exercise_ticket_session(verify_ok: bool) {
     .unwrap();
     std::fs::write(
         workspace.join(".gitignore"),
-        "client-ready\nworker-pid\nworker-cwd\nworker-error\nrepeat-prompt\n",
+        "client-ready\ncustom-prompt\nworker-pid\nworker-cwd\nworker-error\nrepeat-prompt\n",
     )
     .unwrap();
     let repo = fixture_ticket_repo(&workspace);
     if !verify_ok {
         std::fs::write(workspace.join("repeat-prompt"), "repeat").unwrap();
+    }
+    if use_hook {
+        std::fs::write(workspace.join("custom-prompt"), "custom").unwrap();
     }
 
     let start_session = || {
@@ -1274,8 +1389,76 @@ async fn exercise_ticket_session(verify_ok: bool) {
     let _stop = Stop(&endpoint, &state);
     let mut events = connect(&endpoint.name).await;
     expect_lane(&mut events, "Working").await;
+    let dismiss = |prompt: &str| {
+        session_request(
+            &endpoint,
+            serde_json::json!({
+                "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25",
+                "action": {"type": "dismiss_hook_prompt", "text": prompt}
+            }),
+        )
+    };
+    let hook_prompt = if use_hook {
+        for hook in [
+            serde_json::json!({"type": "pre_tool_use"}),
+            serde_json::json!({"type": "notification"}),
+            serde_json::json!({"type": "stop"}),
+        ] {
+            let response = session_request(&endpoint, serde_json::json!({
+                "protocol_version": 1, "request": "hook_notify", "ticket_id": "T-25", "hook": hook
+            })).await;
+            assert_eq!(response["response"], "ok", "{response}");
+        }
+        // A Claude Stop ends a model turn, not the worker session or ticket.
+        // A fresh subscriber must still see Working, and the verifier must
+        // wait until the worker exits successfully.
+        let mut after_stop = connect(&endpoint.name).await;
+        let lane_after_stop = expect_lane(&mut after_stop, "Working").await;
+        assert_eq!(lane_after_stop["ticket"]["id"], "T-25");
+        drop(after_stop);
+        assert!(repo.find_reference("refs/tags/afm25-verified").is_err());
+        let notify = || {
+            session_request(
+                &endpoint,
+                serde_json::json!({
+                    "protocol_version": 1, "request": "hook_notify", "ticket_id": "T-25",
+                    "hook": {"type": "notification", "permission_reason": "Permission requested for Bash"}
+                }),
+            )
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(notify().await["response"], "ok");
+        let unmatched = expect_lane(&mut events, "NeedsYou").await;
+        assert_eq!(
+            unmatched["ticket"]["lane"]["reason"],
+            "Permission requested for Bash"
+        );
+        eprintln!(
+            "Hook permission reached the event stream in {:?}",
+            started.elapsed()
+        );
+        let prompt_id = unmatched["ticket"]["lane"]["prompt_id"].as_str().unwrap();
+        assert_eq!(dismiss("stale").await["code"], "invalid_request");
+        let raw = session_request(&endpoint, serde_json::json!({
+            "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
+        })).await;
+        assert_eq!(raw["code"], "invalid_request");
+        assert_eq!(dismiss(prompt_id).await["response"], "ok");
+        expect_lane(&mut events, "Working").await;
+        assert_eq!(dismiss(prompt_id).await["code"], "invalid_request");
+        assert_eq!(notify().await["response"], "ok");
+        let lane = expect_lane(&mut events, "NeedsYou").await;
+        assert_ne!(
+            lane["ticket"]["lane"]["prompt_id"],
+            unmatched["ticket"]["lane"]["prompt_id"]
+        );
+        assert_eq!(dismiss(prompt_id).await["code"], "invalid_request");
+        Some(lane)
+    } else {
+        None
+    };
     let premature = session_request(&endpoint, serde_json::json!({
-        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_tool"}
+        "protocol_version": 1, "request": "triage_action", "ticket_id": "T-25", "action": {"type":"approve_prompt", "text":hook_prompt.as_ref().and_then(|event| event["ticket"]["lane"]["prompt_id"].as_str()).unwrap_or("not-current")}
     })).await;
     assert_eq!(premature["code"], "invalid_request");
     std::fs::write(workspace.join("client-ready"), "ready").unwrap();
@@ -1316,9 +1499,14 @@ async fn exercise_ticket_session(verify_ok: bool) {
     .await;
 
     eprintln!("Observed prompt over the viewport");
-    let pending = expect_lane(&mut events, "NeedsYou").await;
-    assert_eq!(pending["ticket"]["lane"]["reason"], prompt);
-    let prompt = pending;
+    let prompt = match hook_prompt {
+        Some(prompt) => prompt,
+        None => {
+            let pending = expect_lane(&mut events, "NeedsYou").await;
+            assert_eq!(pending["ticket"]["lane"]["reason"], prompt);
+            pending
+        }
+    };
     let raw_approval = session_request(&endpoint, serde_json::json!({
         "protocol_version": 1, "request": "pty_input_bytes", "ticket_id": "T-25", "raw_bytes": [121,13]
     })).await;
@@ -1369,6 +1557,22 @@ async fn exercise_ticket_session(verify_ok: bool) {
     .await;
 
     eprintln!("Observed resized viewport");
+    if use_hook {
+        assert_eq!(
+            dismiss(prompt["ticket"]["lane"]["prompt_id"].as_str().unwrap()).await["code"],
+            "invalid_request"
+        );
+        // The settled visible prompt corroborates the hook without changing
+        // the displayed hook reason or its guarded approval identity.
+        let replaced = timeout(Duration::from_millis(1750), events.fill_buf()).await;
+        assert!(
+            replaced.is_err(),
+            "passive scan overwrote the hook: {replaced:?}"
+        );
+        let mut subscriber = connect(&endpoint.name).await;
+        let lane = expect_lane(&mut subscriber, "NeedsYou").await;
+        assert_eq!(lane, prompt);
+    }
     approve_tool(
         &endpoint,
         &mut events,
@@ -1433,7 +1637,7 @@ async fn exercise_ticket_session(verify_ok: bool) {
     wait_for_daemon_unlock(&state).await;
 
     #[cfg(unix)]
-    if verify_ok {
+    if verify_ok && !use_hook {
         // Restart and stop while the worker is still waiting for input. The
         // daemon must not release its lock before the direct child is gone.
         std::fs::remove_file(workspace.join("worker-pid")).unwrap();
