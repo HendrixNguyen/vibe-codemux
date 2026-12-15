@@ -45,6 +45,7 @@ pub struct TicketSession {
     watched_ticket: Option<TaskTicket>,
     watcher: Option<Watcher>,
     updates: Option<watch::Receiver<Option<DiffStats>>>,
+    _hook_config: Option<hooks::HookConfigGuard>,
     #[cfg(test)]
     fail_after_prefix: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -146,12 +147,14 @@ impl TicketSession {
             harness.prompt_patterns.as_deref(),
         )?;
         let mut command = PtyCommand::new(&harness.binary);
-        hooks::configure(
+        let hook_config = hooks::configure(
             &mut command,
             &options.harness,
             &harness.interactive_args,
             ipc_endpoint,
-        );
+            &workspace,
+            &options.ticket,
+        )?;
         command.args(&harness.interactive_args);
         if let Some(prompt) = prompt {
             command.env("FLEET_CREATE_PROMPT", prompt);
@@ -172,6 +175,7 @@ impl TicketSession {
                 watched_ticket: None,
                 watcher: None,
                 updates: None,
+                _hook_config: hook_config,
                 #[cfg(test)]
                 fail_after_prefix: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
@@ -324,6 +328,7 @@ impl TicketSession {
             pty,
             registry,
             viewport,
+            _hook_config,
             mut exits,
             exit,
             ..
@@ -339,6 +344,7 @@ impl TicketSession {
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PTY child did not reap"))?
                 .ok_or_else(|| io::Error::other("PTY reaper ended without child status"))?,
         };
+        drop(_hook_config);
         retirement?;
         Ok(event)
     }
@@ -585,6 +591,7 @@ mod tests {
             watched_ticket: None,
             watcher: None,
             updates: None,
+            _hook_config: None,
             fail_after_prefix: std::sync::atomic::AtomicBool::new(true),
             write_calls: std::sync::atomic::AtomicUsize::new(0),
         };

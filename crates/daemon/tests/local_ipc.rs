@@ -775,6 +775,105 @@ mv pending-endpoint observed-endpoint
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn admitted_antigravity_worktree_receives_and_cleans_workspace_hooks() {
+    let endpoint = Endpoint::private();
+    let root = endpoint._directory.path();
+    let workspace = root.join("antigravity checkout");
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    let worker = root.join("agy fixture");
+    std::fs::write(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+cat .agents/hooks.json > "$HOOK_OUTPUT.pending"
+mv "$HOOK_OUTPUT.pending" "$HOOK_OUTPUT"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = serde_json::to_string(&worker).unwrap();
+    std::fs::write(
+        workspace.join(".fleet/harnesses.toml"),
+        format!(
+            "[harnesses.gemini-cli]\nbinary = {binary}\ninteractive_args = []\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+        ),
+    )
+    .unwrap();
+
+    let repo = git2::Repository::init(&workspace).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_path(std::path::Path::new(".fleet/harnesses.toml"))
+        .unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &signature, &signature, "base", &tree, &[])
+        .unwrap();
+
+    let snapshot = root.join("antigravity-hooks.json");
+    let state = root.join("daemon-state");
+    let output = daemon_command(&endpoint, &state)
+        .env("HOOK_OUTPUT", &snapshot)
+        .args(["--run-for", "30", "--trusted-repo"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    struct Stop<'a>(&'a Endpoint, &'a std::path::Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = daemon_command(self.0, self.1).arg("--stop").output();
+        }
+    }
+    let _stop = Stop(&endpoint, &state);
+    let reply = session_request(
+        &endpoint,
+        serde_json::json!({
+            "protocol_version": 1, "request": "create_ticket", "title": "hook test",
+            "harness_id": "gemini-cli", "base_branch": "main", "prompt": "fixture"
+        }),
+    )
+    .await;
+    assert_eq!(reply["response"], "ok", "{reply}");
+    let id = reply["ticket_id"].as_str().unwrap();
+    let worktree = std::fs::read_dir(state.join("worktrees"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join(id);
+    timeout(DEADLINE, async {
+        while !snapshot.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Antigravity fixture observed generated workspace hooks");
+    let hooks: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+    let fleet = &hooks[format!("agent-fleet-{id}")];
+    assert_eq!(fleet["PreToolUse"][0]["matcher"], "*");
+    assert!(fleet["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("--ticket {id} --event PreToolUse --hook-stdin")));
+    assert!(fleet["Stop"][0]["command"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("--ticket {id} --event Stop --hook-stdin")));
+    timeout(DEADLINE, async {
+        while worktree.join(".agents/hooks.json").exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("generated Antigravity hook config was removed after worker exit");
+}
+
+#[cfg(unix)]
 #[test]
 #[ignore = "subprocess fixture launched by the normal daemon"]
 fn interactive_worker_fixture() {

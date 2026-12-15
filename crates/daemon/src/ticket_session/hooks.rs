@@ -1,4 +1,9 @@
-use std::ffi::OsStr;
+use std::{
+    ffi::OsStr,
+    fs,
+    io,
+    path::{Path, PathBuf},
+};
 
 use serde_json::{Value, json};
 
@@ -9,7 +14,9 @@ pub(super) fn configure(
     harness: &str,
     args: &[String],
     endpoint: &OsStr,
-) {
+    workspace: &Path,
+    ticket: &str,
+) -> io::Result<Option<HookConfigGuard>> {
     command.env("FLEET_IPC_ENDPOINT", endpoint);
 
     // Preserve an explicitly selected settings source, including its hooks.
@@ -21,6 +28,148 @@ pub(super) fn configure(
         command.arg("--settings");
         command.arg(claude_settings().to_string());
     }
+    if harness == "gemini-cli" {
+        return HookConfigGuard::install(workspace, ticket).map(Some);
+    }
+    Ok(None)
+}
+
+pub(super) struct HookConfigGuard {
+    path: PathBuf,
+    directory: PathBuf,
+    directory_created: bool,
+    key: String,
+    entry: Value,
+    original: Option<Vec<u8>>,
+    installed: Vec<u8>,
+}
+
+impl HookConfigGuard {
+    fn install(workspace: &Path, ticket: &str) -> io::Result<Self> {
+        let directory = workspace.join(".agents");
+        let directory_created = match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => false,
+            Ok(_) => return Err(invalid_config(".agents must be a real directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&directory)?;
+                true
+            }
+            Err(error) => return Err(error),
+        };
+        let path = directory.join("hooks.json");
+        let original = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                Some(fs::read(&path)?)
+            }
+            Ok(_) => {
+                if directory_created {
+                    let _ = fs::remove_dir(&directory);
+                }
+                return Err(invalid_config(".agents/hooks.json must be a regular file"));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let mut config = match &original {
+            Some(bytes) => serde_json::from_slice::<Value>(bytes)
+                .map_err(|error| invalid_config(format!("invalid .agents/hooks.json: {error}")))?,
+            None => json!({}),
+        };
+        if !config.is_object() {
+            return Err(invalid_config(".agents/hooks.json must contain an object"));
+        }
+        let key = format!("agent-fleet-{ticket}");
+        let entry = antigravity_hooks(ticket);
+        let mut restore = original.clone();
+        if let Some(existing) = config.get(&key) {
+            if existing != &entry {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Antigravity hook name is already configured",
+                ));
+            }
+            config.as_object_mut().unwrap().remove(&key);
+            restore = if config.as_object().unwrap().is_empty() {
+                None
+            } else {
+                Some(serde_json::to_vec_pretty(&config).map_err(io::Error::other)?)
+            };
+        }
+        config
+            .as_object_mut()
+            .unwrap()
+            .insert(key.clone(), entry.clone());
+        let installed = serde_json::to_vec_pretty(&config).map_err(io::Error::other)?;
+        if let Err(error) = fs::write(&path, &installed) {
+            if directory_created {
+                let _ = fs::remove_dir(&directory);
+            }
+            return Err(error);
+        }
+        Ok(Self {
+            path,
+            directory,
+            directory_created,
+            key,
+            entry,
+            original: restore,
+            installed,
+        })
+    }
+}
+
+impl Drop for HookConfigGuard {
+    fn drop(&mut self) {
+        let Ok(current) = fs::read(&self.path) else {
+            return;
+        };
+        if current == self.installed {
+            match &self.original {
+                Some(original) => {
+                    let _ = fs::write(&self.path, original);
+                }
+                None => {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        } else if let Ok(mut config) = serde_json::from_slice::<Value>(&current)
+            && let Some(hooks) = config.as_object_mut()
+            && hooks.get(&self.key) == Some(&self.entry)
+        {
+            hooks.remove(&self.key);
+            if hooks.is_empty() && self.original.is_none() {
+                let _ = fs::remove_file(&self.path);
+            } else if let Ok(updated) = serde_json::to_vec_pretty(&config) {
+                let _ = fs::write(&self.path, updated);
+            }
+        }
+        if self.directory_created {
+            let _ = fs::remove_dir(&self.directory);
+        }
+    }
+}
+
+fn antigravity_hooks(ticket: &str) -> Value {
+    json!({
+        "PreToolUse": [{
+            "matcher": "*",
+            "hooks": [antigravity_notify(ticket, "PreToolUse")],
+        }],
+        "Stop": [antigravity_notify(ticket, "Stop")],
+    })
+}
+
+fn antigravity_notify(ticket: &str, event: &str) -> Value {
+    let ticket = shell_words::quote(ticket);
+    json!({
+        "type": "command",
+        "command": format!("fleet-ctl notify --ticket {ticket} --event {event} --hook-stdin"),
+        "timeout": 2,
+    })
+}
+
+fn invalid_config(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 fn claude_settings() -> Value {
@@ -50,10 +199,12 @@ mod tests {
     use super::*;
 
     fn launch(harness: &str, args: &[&str]) -> Vec<OsString> {
+        let workspace = tempfile::tempdir().unwrap();
         let args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
         let mut command = PtyCommand::new("fixture");
         let endpoint = OsStr::new("endpoint with spaces");
-        configure(&mut command, harness, &args, endpoint);
+        let _hooks = configure(&mut command, harness, &args, endpoint, workspace.path(), "T-1")
+            .unwrap();
         command.args(&args);
 
         #[cfg(unix)]
@@ -103,5 +254,67 @@ mod tests {
         for harness in ["codex", "gemini-cli", "kilo-code", "custom"] {
             assert_eq!(launch(harness, &["--verbose"]), ["--verbose"]);
         }
+    }
+
+    #[test]
+    fn antigravity_installs_workspace_hooks_and_removes_only_its_entry() {
+        let workspace = tempfile::tempdir().unwrap();
+        let agents = workspace.path().join(".agents");
+        std::fs::create_dir(&agents).unwrap();
+        let hooks_path = agents.join("hooks.json");
+        let original = br#"{"existing":{"Stop":[]}}"#;
+        std::fs::write(&hooks_path, original).unwrap();
+
+        let args = Vec::new();
+        let mut command = PtyCommand::new("agy");
+        let endpoint = OsStr::new("endpoint with spaces");
+        let hooks = configure(
+            &mut command,
+            "gemini-cli",
+            &args,
+            endpoint,
+            workspace.path(),
+            "T-42",
+        )
+        .unwrap()
+        .unwrap();
+
+        let config: Value = serde_json::from_slice(&std::fs::read(&hooks_path).unwrap()).unwrap();
+        assert_eq!(config["existing"]["Stop"], json!([]));
+        let fleet = &config["agent-fleet-T-42"];
+        assert_eq!(fleet["PreToolUse"][0]["matcher"], "*");
+        assert_eq!(fleet["Stop"][0]["type"], "command");
+        assert!(fleet["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--event PreToolUse --hook-stdin"));
+        drop(hooks);
+        assert_eq!(std::fs::read(&hooks_path).unwrap(), original);
+    }
+
+    #[test]
+    fn antigravity_recovers_a_stale_managed_hook_from_a_previous_session() {
+        let workspace = tempfile::tempdir().unwrap();
+        let agents = workspace.path().join(".agents");
+        std::fs::create_dir(&agents).unwrap();
+        let hooks_path = agents.join("hooks.json");
+        let stale = json!({"agent-fleet-T-43": antigravity_hooks("T-43")});
+        std::fs::write(&hooks_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+
+        let mut command = PtyCommand::new("agy");
+        let hooks = configure(
+            &mut command,
+            "gemini-cli",
+            &[],
+            OsStr::new("endpoint"),
+            workspace.path(),
+            "T-43",
+        )
+        .unwrap()
+        .unwrap();
+        let config: Value = serde_json::from_slice(&std::fs::read(&hooks_path).unwrap()).unwrap();
+        assert_eq!(config["agent-fleet-T-43"]["Stop"][0]["type"], "command");
+        drop(hooks);
+        assert!(!hooks_path.exists());
     }
 }
