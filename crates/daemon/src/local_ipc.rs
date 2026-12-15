@@ -1,16 +1,16 @@
 //! Local AFM-3 control stream. Subscribers keep their write side open and send
 //! no data. Events are compact LF-terminated JSON. Tracked sessions send the
 //! latest state for active tickets and the 64 most recently completed tickets
-//! to new subscribers; older completed metadata is evicted from memory. Replay
-//! lasts only for this daemon process. Other events are not replayed. If a request
-//! handler is enabled, an inbound line switches that connection to handling one
-//! command and returning a reply before closing. A previously queued event
-//! may arrive before the reply; command clients identify replies by their tag.
+//! to new subscribers, including recovered snapshots. Other events are not
+//! replayed. With a request handler enabled, an inbound line switches that
+//! connection to handling one command and returning a reply before closing.
+//! A queued event may arrive first, so command clients match the reply tag.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +26,8 @@ use tokio::io::{
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
+use crate::ticket_state::TicketState;
+
 #[cfg(unix)]
 #[path = "local_ipc/unix.rs"]
 mod transport;
@@ -33,11 +35,11 @@ mod transport;
 #[path = "local_ipc/windows.rs"]
 mod transport;
 
-pub use transport::DEFAULT_ENDPOINT;
+pub use core_protocol::DEFAULT_CONTROL_ENDPOINT as DEFAULT_ENDPOINT;
 pub mod viewport;
 
 /// Maximum UTF-8 JSON payload size, excluding the trailing LF byte.
-pub const MAX_EVENT_BYTES: usize = 64 * 1024;
+pub use core_protocol::MAX_CONTROL_EVENT_BYTES as MAX_EVENT_BYTES;
 const EVENT_BACKLOG: usize = 32;
 const COMPLETED_SNAPSHOT_LIMIT: usize = 64;
 const MAX_CLIENTS: usize = 32;
@@ -66,7 +68,9 @@ pub struct EventPublisher {
 #[derive(Default)]
 struct Snapshots {
     frames: BTreeMap<String, EventFrame>,
+    worktrees: BTreeMap<String, PathBuf>,
     completed: VecDeque<String>,
+    state: Option<TicketState>,
 }
 
 impl IpcServer {
@@ -76,10 +80,52 @@ impl IpcServer {
     /// An occupied endpoint is an error unless Unix recovery can prove it is
     /// a socket left by a previous instance of this service with no listener.
     pub fn bind(endpoint: impl AsRef<OsStr>) -> io::Result<Self> {
+        Self::bind_with_publisher(endpoint, EventPublisher::new())
+    }
+
+    /// Bind with previously published ticket metadata. The caller must hold
+    /// the daemon's state-directory lifetime lock.
+    pub fn bind_with_ticket_state(
+        endpoint: impl AsRef<OsStr>,
+        state_dir: &Path,
+    ) -> io::Result<Self> {
+        let state = TicketState::open(state_dir)
+            .and_then(|mut state| {
+                state.archive_previous_sessions(COMPLETED_SNAPSHOT_LIMIT)?;
+                Ok(state)
+            })
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot load {}: {error}",
+                        state_dir.join("state.json").display()
+                    ),
+                )
+            })?;
+        let publisher = EventPublisher::new();
+        {
+            let mut current = publisher.current.lock().unwrap();
+            for ticket in state.replayable_tickets() {
+                let event = ServerEvent::TicketUpdated {
+                    ticket: ticket.clone(),
+                };
+                current.frames.insert(ticket.id.clone(), encode(event)?);
+            }
+            current.completed = state.completed().clone();
+            current.state = Some(state);
+        }
+        Self::bind_with_publisher(endpoint, publisher)
+    }
+
+    fn bind_with_publisher(
+        endpoint: impl AsRef<OsStr>,
+        publisher: EventPublisher,
+    ) -> io::Result<Self> {
         let listener = transport::Listener::bind(endpoint.as_ref())?;
         Ok(Self {
             listener,
-            publisher: EventPublisher::new(),
+            publisher,
         })
     }
 
@@ -158,61 +204,96 @@ impl EventPublisher {
         )
     }
 
-    /// Store each ticket's latest state and broadcast it. The same lock
-    /// during subscription prevents a gap or duplicate snapshot.
-    pub fn publish_current_ticket(&self, ticket: TaskTicket) -> io::Result<()> {
-        let id = ticket.id.clone();
-        let frame = encode(ServerEvent::TicketUpdated { ticket })?;
+    /// Associate an operator-selected or provisioned workspace with a live session.
+    pub fn register_ticket_workspace(&self, id: &str, workspace: PathBuf) {
         let mut current = self
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        current.completed.retain(|old| old != &id);
-        current.frames.insert(id, frame.clone());
+        // The session will publish its own lane. Until then keep its saved
+        // record on disk, but do not replay stale metadata to new subscribers.
+        current.frames.remove(id);
+        current.completed.retain(|old| old != id);
+        current.worktrees.insert(id.to_owned(), workspace);
+    }
+
+    /// Save admission metadata before the dispatcher exposes the route or receipt.
+    /// The routed session publishes the first live event when it starts pumping.
+    pub(crate) fn persist_admission(
+        &self,
+        mut ticket: TaskTicket,
+        worktree: &Path,
+    ) -> io::Result<()> {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(state) = &mut current.state {
+            ticket.worktree_path = worktree.to_str().map(|_| worktree.to_owned());
+            state.replace(ticket, Some(worktree.as_os_str().to_owned()))?;
+        }
+        Ok(())
+    }
+
+    /// Store the ticket's latest state and broadcast it. The same lock
+    /// during subscription prevents a gap or duplicate snapshot.
+    pub fn publish_current_ticket(&self, ticket: TaskTicket) -> io::Result<()> {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let frame = current.update(ticket)?;
         let _ = self.frames.send(frame);
         Ok(())
     }
 
-    pub(crate) fn fail_ticket(&self, id: &str) {
+    pub(crate) fn fail_ticket(&self, id: &str) -> io::Result<()> {
         let mut current = self
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let Some(frame) = current.frames.get_mut(id) else {
-            return;
+        let Some(frame) = current.frames.get(id) else {
+            return Ok(());
         };
-        let Ok(ControlMessage {
+        let ControlMessage {
             payload: ServerEvent::TicketUpdated { mut ticket },
             ..
-        }) = serde_json::from_slice(frame)
+        } = serde_json::from_slice(frame)?
         else {
-            return;
+            return Err(io::Error::other("invalid ticket snapshot"));
         };
         ticket.lane = core_protocol::TicketLane::Failed {
             error: "Ticket session I/O failed".into(),
         };
-        if let Ok(failed) = encode(ServerEvent::TicketUpdated { ticket }) {
-            *frame = failed.clone();
-            let _ = self.frames.send(failed);
-        }
+        let frame = current.update(ticket)?;
+        let _ = self.frames.send(frame);
+        Ok(())
     }
 
     /// Retain the last final snapshot until displaced by newer completions.
     /// Active tickets are never selected for eviction.
-    pub fn complete_ticket(&self, id: &str) {
+    pub fn complete_ticket(&self, id: &str) -> io::Result<()> {
         let mut current = self
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        current.worktrees.remove(id);
         if !current.frames.contains_key(id) {
-            return;
+            return Ok(());
         }
-        current.completed.retain(|old| old != id);
-        current.completed.push_back(id.to_owned());
-        while current.completed.len() > COMPLETED_SNAPSHOT_LIMIT {
-            let oldest = current.completed.pop_front().unwrap();
+        let mut completed = current.completed.clone();
+        completed.retain(|old| old != id);
+        completed.push_back(id.to_owned());
+        let oldest =
+            (completed.len() > COMPLETED_SNAPSHOT_LIMIT).then(|| completed.pop_front().unwrap());
+        if let Some(state) = &mut current.state {
+            state.complete(completed.clone(), id)?;
+        }
+        if let Some(oldest) = oldest {
             current.frames.remove(&oldest);
         }
+        current.completed = completed;
+        Ok(())
     }
 
     /// Returns the number of clients subscribed at the point of publication.
@@ -225,6 +306,30 @@ impl EventPublisher {
     /// Snapshot of the number of clients subscribed to future events.
     pub fn client_count(&self) -> usize {
         self.frames.receiver_count()
+    }
+}
+
+impl Snapshots {
+    fn update(&mut self, mut ticket: TaskTicket) -> io::Result<EventFrame> {
+        let worktree = self
+            .worktrees
+            .get(&ticket.id)
+            .cloned()
+            .or_else(|| ticket.worktree_path.take());
+        ticket.worktree_path = worktree
+            .as_ref()
+            .filter(|path| path.to_str().is_some())
+            .cloned();
+        let frame = encode(ServerEvent::TicketUpdated {
+            ticket: ticket.clone(),
+        })?;
+        let id = ticket.id.clone();
+        if let Some(state) = &mut self.state {
+            state.replace(ticket, worktree.map(PathBuf::into_os_string))?;
+        }
+        self.completed.retain(|old| old != &id);
+        self.frames.insert(id, frame.clone());
+        Ok(frame)
     }
 }
 
@@ -505,8 +610,8 @@ mod tests {
             };
             publisher.publish_current_ticket(ticket).unwrap();
         }
-        publisher.fail_ticket("failed");
-        publisher.complete_ticket("failed");
+        publisher.fail_ticket("failed").unwrap();
+        publisher.complete_ticket("failed").unwrap();
         let (_, frames) = publisher.subscribe();
         let tickets: std::collections::HashMap<_, _> = frames
             .iter()
@@ -542,7 +647,7 @@ mod tests {
         for n in 0..(COMPLETED_SNAPSHOT_LIMIT * 3) {
             let id = format!("done-{n}");
             publisher.publish_current_ticket(ticket(&id)).unwrap();
-            publisher.complete_ticket(&id);
+            publisher.complete_ticket(&id).unwrap();
         }
         let (_, frames) = publisher.subscribe();
         let ids: Vec<_> = frames

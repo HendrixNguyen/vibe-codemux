@@ -90,6 +90,10 @@ fn triage_request_round_trips_every_action() {
             TriageAction::ApprovePrompt("prompt-1".into()),
             json!({"type": "approve_prompt", "text": "prompt-1"}),
         ),
+        (
+            TriageAction::DismissHookPrompt("prompt-1".into()),
+            json!({"type": "dismiss_hook_prompt", "text": "prompt-1"}),
+        ),
         (TriageAction::RejectTool, json!({"type": "reject_tool"})),
         (
             TriageAction::SendReply("Tiếp tục\r\n".into()),

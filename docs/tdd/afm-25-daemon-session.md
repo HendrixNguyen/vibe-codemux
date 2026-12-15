@@ -12,6 +12,8 @@ The tracked session publishes `Working` at startup. After 1.5 seconds without PT
 
 After exit code zero, the daemon requires the ticket to be on its original local branch, with a clean worktree and a nonempty committed change on top of the configured local base. It publishes `InReview`, runs `verify_cmd` (five-minute limit), and rechecks that the base and ticket commits did not change and the worktree stayed clean. Only then does it publish `ReadyToMerge`. Failures publish `Failed`; the daemon does not merge the branch, generate commits, or retry verification automatically. This is a point-in-time gate around a trusted local verifier, not a read-only sandbox: a verifier deliberately changing and restoring tracked files during its own run is outside this guarantee. Revalidate the tree when implementing the merge action. This is the single configured session path, not the general hook/triage state machine.
 
+A permission hook on a tracked ticket publishes `NeedsYou` immediately. Approval still requires a visible, settled match against that harness's configured prompt patterns. To clear an unmatched alert, send `dismiss_hook_prompt` with the current `NeedsYou.prompt_id`. This returns the ticket to `Working` without writing to the PTY. The daemon rejects stale IDs and dismissals while a matching prompt is visible. A hook `Stop` event acknowledges the end of a model turn. Verification still starts on worker exit.
+
 ## Send a command
 
 Use an owner-local control connection, separate from a passive event subscription. Send LF-terminated versioned JSON and read one reply identified by `response`. A previously published event may precede the reply; close the connection after reading it. The daemon bounds frame size, queue size, and the request/reply deadlines; malformed, unsupported, and unknown-ticket operations are rejected. A timeout or I/O error may follow a partially delivered input; do not retry it automatically. Only the latest tracked ticket state is sent to new subscribers.
@@ -19,6 +21,7 @@ Use an owner-local control connection, separate from a passive event subscriptio
 ```json
 {"protocol_version":1,"request":"pty_resize","ticket_id":"T-25","rows":36,"cols":109}
 {"protocol_version":1,"request":"triage_action","ticket_id":"T-25","action":{"type":"approve_prompt","text":"<prompt_id from NeedsYou>"}}
+{"protocol_version":1,"request":"triage_action","ticket_id":"T-25","action":{"type":"dismiss_hook_prompt","text":"<prompt_id from NeedsYou>"}}
 ```
 
 ## Run the regression

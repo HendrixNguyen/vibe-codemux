@@ -11,7 +11,7 @@ use tokio::{
 use crate::{
     admission::TrustedProject,
     local_ipc::{EventPublisher, RoutedRequest, viewport::ViewportRegistry},
-    ticket_session::TicketSession,
+    ticket_session::{AdmissionSnapshotError, TicketSession},
 };
 
 pub struct DispatchConfig {
@@ -90,9 +90,13 @@ async fn run_inner(
                         routes.remove(&id);
                         if let Err(error) = result {
                             eprintln!("event=ticket_session_failed ticket={id:?} message={:?}", error.to_string());
-                            events.fail_ticket(&id);
+                            if let Err(error) = events.fail_ticket(&id) {
+                                break Err(error);
+                            }
                         }
-                        events.complete_ticket(&id);
+                        if let Err(error) = events.complete_ticket(&id) {
+                            break Err(error);
+                        }
                     }
                     Some(Err(error)) => break Err(io::Error::other(error)),
                     None => {}
@@ -104,6 +108,7 @@ async fn run_inner(
                         let response = match outcome {
                             Ok(admission) => {
                                 let id = admission.ticket;
+                                events.register_ticket_workspace(&id, admission.worktree.path);
                                 add(admission.session, &events, &stop, &mut workers, &mut routes);
                                 ControlReply::Ok { ticket_id: Some(id) }
                             }
@@ -172,6 +177,7 @@ async fn run_inner(
                             let root = worktree_root.clone();
                             let ipc_endpoint = ipc_endpoint.clone();
                             let registry = registry.clone();
+                            let events = events.clone();
                             #[cfg(test)]
                             let admission_hook = admission_hook.clone();
                             admissions.spawn_blocking(move || {
@@ -180,13 +186,13 @@ async fn run_inner(
                                 let outcome = if key.is_none() && request.reply.is_closed() {
                                     Err(io::Error::new(io::ErrorKind::Interrupted, "admission requester disconnected").into())
                                 } else {
-                                    TicketSession::provision_and_start(&project, &base, &harness, &title, &prompt, Some(&root), (registry, &ipc_endpoint))
+                                    TicketSession::provision_and_start(&project, &base, &harness, &title, &prompt, Some(&root), (registry, &events, &ipc_endpoint))
                                 };
                                 (request.reply, key, outcome)
                             });
                         }
                     }
-                    ClientRequest::PtyInputBytes { ticket_id, .. } | ClientRequest::PtyResize { ticket_id, .. } | ClientRequest::TriageAction { ticket_id, .. } => {
+                    ClientRequest::PtyInputBytes { ticket_id, .. } | ClientRequest::PtyResize { ticket_id, .. } | ClientRequest::TriageAction { ticket_id, .. } | ClientRequest::HookNotify { ticket_id, .. } => {
                         if let Some(route) = routes.get(ticket_id) {
                             if let Err(error) = route.try_send(request) {
                                 let (request, code) = match error {
@@ -230,10 +236,7 @@ async fn run_inner(
     }
     while let Some(joined) = workers.join_next().await {
         let cleanup = match joined {
-            Ok((id, result)) => {
-                events.complete_ticket(&id);
-                result
-            }
+            Ok((id, result)) => result.and(events.complete_ticket(&id)),
             Err(error) => Err(io::Error::other(error)),
         };
         if result.is_ok() {
@@ -253,11 +256,16 @@ fn has_capacity(limit: u64, active: usize, pending: usize) -> bool {
 }
 
 pub(crate) fn admission_failure(error: &(dyn std::error::Error + 'static)) -> ControlReply {
-    let code = if error
-        .downcast_ref::<crate::worktree::ProvisionError>()
-        .is_some_and(|error| !error.cleanup_failures().is_empty())
+    let provisioning = error.downcast_ref::<crate::worktree::ProvisionError>();
+    let snapshot = error
+        .downcast_ref::<AdmissionSnapshotError>()
+        .or_else(|| error.source()?.downcast_ref::<AdmissionSnapshotError>());
+    let code = if provisioning.is_some_and(|error| !error.cleanup_failures().is_empty())
+        || snapshot.is_some_and(|error| error.cleanup.is_some())
     {
         RequestError::AdmissionCleanupFailed
+    } else if snapshot.is_some() {
+        RequestError::SessionIo
     } else {
         RequestError::InvalidRequest
     };

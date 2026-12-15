@@ -354,7 +354,9 @@ fn serve(options: &Options) -> io::Result<()> {
         .enable_time()
         .build()?;
     let server = runtime
-        .block_on(async { IpcServer::bind(&options.ipc_endpoint) })
+        .block_on(async {
+            IpcServer::bind_with_ticket_state(&options.ipc_endpoint, &options.state_dir)
+        })
         .map_err(|error| {
             io::Error::other(format!(
                 "cannot bind IPC endpoint {:?}: {error}",
@@ -405,6 +407,9 @@ fn serve(options: &Options) -> io::Result<()> {
                     };
                 }
             }
+            server
+                .publisher()
+                .register_ticket_workspace(&config.ticket, workspace);
             Some(session)
         }
         None => None,
