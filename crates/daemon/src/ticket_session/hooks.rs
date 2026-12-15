@@ -257,6 +257,55 @@ mod tests {
     }
 
     #[test]
+    fn codex_installs_ticket_hooks_and_opts_into_hook_trust_for_automation() {
+        let workspace = tempfile::tempdir().unwrap();
+        let codex_dir = workspace.path().join(".codex");
+        std::fs::create_dir(&codex_dir).unwrap();
+        let hooks_path = codex_dir.join("hooks.json");
+        let original = json!({
+            "hooks": {
+                "SessionStart": [{
+                    "hooks": [{"type": "command", "command": "existing-hook"}]
+                }]
+            }
+        });
+        std::fs::write(&hooks_path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+        let mut command = PtyCommand::new("codex");
+        let hooks = configure(
+            &mut command,
+            "codex",
+            &[],
+            OsStr::new("endpoint"),
+            workspace.path(),
+            "T-44",
+        )
+        .unwrap();
+        assert!(command.get_args().any(|arg| arg == "--dangerously-bypass-hook-trust"));
+
+        let config: Value = serde_json::from_slice(&std::fs::read(&hooks_path).unwrap()).unwrap();
+        assert_eq!(config["hooks"]["SessionStart"], original["hooks"]["SessionStart"]);
+        let pre_tool = &config["hooks"]["PreToolUse"][0];
+        assert_eq!(pre_tool["matcher"], "Bash");
+        assert!(pre_tool["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--ticket T-44 --event PreToolUse --hook-stdin"));
+        assert!(config["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--ticket T-44 --event Notification --hook-stdin"));
+        assert!(config["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--ticket T-44 --event Stop --hook-stdin"));
+
+        drop(hooks);
+        let restored: Value = serde_json::from_slice(&std::fs::read(&hooks_path).unwrap()).unwrap();
+        assert_eq!(restored, original);
+    }
+
+    #[test]
     fn antigravity_installs_workspace_hooks_and_removes_only_its_entry() {
         let workspace = tempfile::tempdir().unwrap();
         let agents = workspace.path().join(".agents");
