@@ -8,7 +8,17 @@ The receipt is exclusively created, written and synced; on Unix the admin direct
 
 Recovery verifies both Git directions, the exact managed path, and the Fleet ticket branch. Valid legacy worktrees without a receipt are still discoverable but have no receipt-based ownership evidence. Dirty and locked worktrees can be reported; none are started or unlocked. Missing receipts are classified legacy (also potentially foreign); mismatched bindings are foreign; malformed, unsupported, or inconsistent records are ambiguous; inaccessible evidence is reported separately. Only ticket-shaped Git admin names are considered. Entries that do not qualify are preserved with diagnostics. Receipt reads are bounded and reject symlinks, reparse points, and non-regular files. No migration or deletion is attempted.
 
-**No automatic pruning is implemented.** A matching receipt alone is not deletion authority: paths and evidence can be replaced, and external Git can move or recreate a checkout between inspection and any action. A daemon-only lock does not coordinate with external Git. Do not close the broken-metadata cleanup criterion until a guarded per-entry operation and externally coordinated safety are proven.
+## Maintenance
+
+Stop the daemon and any Git tools using the repository, including tools using a different daemon state directory. Confirm the selected checkout was deleted and is not a moved worktree. Run:
+
+```sh
+fleet-daemon --quarantine-stale-worktree T-19 --trusted-repo /path/to/repo
+```
+
+Pass the same `--state-dir` and `--worktree-root` used to provision the ticket. The command rejects a running daemon for that state directory, an existing checkout, a mismatched or absent ownership receipt, a different Git checkout path, and a locked worktree. It moves only the selected admin directory to the printed backup path in the Git common directory. It preserves branches and checkout files.
+
+To undo, stop the same tools and move the backup record back to its original `worktrees/<ticket-id>` location if that destination is still absent. Startup still performs discovery only. The maintenance command relies on operator-exclusive access because external Git repair can modify locked worktree metadata.
 
 ```sh
 cargo test -p daemon --locked --test recovery_startup

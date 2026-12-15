@@ -34,6 +34,7 @@ enum Mode {
     Foreground,
     Worker,
     Stop,
+    Quarantine,
 }
 
 struct Options {
@@ -44,6 +45,7 @@ struct Options {
     session: Option<SessionOptions>,
     trusted_repos: Vec<PathBuf>,
     worktree_root: Option<PathBuf>,
+    quarantine_ticket: Option<String>,
     #[cfg(feature = "ipc-demo")]
     ipc_demo: bool,
 }
@@ -54,6 +56,9 @@ fn main() -> ExitCode {
         Ok(None) => {
             println!(
                 "Usage: fleet-daemon [--state-dir PATH] [--ipc-endpoint NAME] [--foreground | --stop] [--run-for SECONDS] [--workspace DIR --ticket ID --harness ID] [--trusted-repo DIR]... [--worktree-root DIR]"
+            );
+            println!(
+                "Maintenance: fleet-daemon [--state-dir PATH] --quarantine-stale-worktree ID --trusted-repo DIR [--worktree-root DIR]"
             );
             #[cfg(feature = "ipc-demo")]
             println!("Demo build: --ipc-demo requires explicit --state-dir and --ipc-endpoint.");
@@ -69,6 +74,7 @@ fn main() -> ExitCode {
         Mode::Launch => launch(&options),
         Mode::Foreground | Mode::Worker => serve(&options),
         Mode::Stop => request_stop(&options.state_dir),
+        Mode::Quarantine => quarantine_worktree(&options),
     };
     if let Err(error) = result {
         let message = error.to_string();
@@ -93,6 +99,7 @@ fn parse_options() -> io::Result<Option<Options>> {
     let mut harness = None;
     let mut trusted_repos = Vec::new();
     let mut worktree_root = None;
+    let mut quarantine_ticket = None;
     #[cfg(feature = "ipc-demo")]
     let mut ipc_demo = false;
     while let Some(arg) = args.next() {
@@ -100,6 +107,10 @@ fn parse_options() -> io::Result<Option<Options>> {
             Some("--help" | "-h") => return Ok(None),
             Some("--foreground") if mode == Mode::Launch => mode = Mode::Foreground,
             Some("--stop") if mode == Mode::Launch => mode = Mode::Stop,
+            Some("--quarantine-stale-worktree") if mode == Mode::Launch => {
+                mode = Mode::Quarantine;
+                quarantine_ticket = Some(next_id(&mut args, "--quarantine-stale-worktree")?);
+            }
             Some("--daemon-worker") if mode == Mode::Launch => mode = Mode::Worker,
             Some("--state-dir") => {
                 state_dir = Some(PathBuf::from(next_value(&mut args, "--state-dir")?));
@@ -146,6 +157,19 @@ fn parse_options() -> io::Result<Option<Options>> {
             "--stop cannot be combined with --run-for",
         ));
     }
+    if mode == Mode::Quarantine
+        && (trusted_repos.len() != 1
+            || run_for.is_some()
+            || workspace.is_some()
+            || ticket.is_some()
+            || harness.is_some()
+            || ipc_endpoint.is_some())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "quarantine requires exactly one trusted repository and no session or IPC options",
+        ));
+    }
     if (!trusted_repos.is_empty() && mode == Mode::Stop)
         || (worktree_root.is_some() && trusted_repos.is_empty())
         || trusted_repos
@@ -178,7 +202,10 @@ fn parse_options() -> io::Result<Option<Options>> {
     };
     #[cfg(feature = "ipc-demo")]
     if ipc_demo {
-        if mode == Mode::Stop || session.is_some() || state_dir.is_none() || ipc_endpoint.is_none()
+        if matches!(mode, Mode::Stop | Mode::Quarantine)
+            || session.is_some()
+            || state_dir.is_none()
+            || ipc_endpoint.is_none()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -210,6 +237,7 @@ fn parse_options() -> io::Result<Option<Options>> {
         session,
         trusted_repos,
         worktree_root,
+        quarantine_ticket,
         #[cfg(feature = "ipc-demo")]
         ipc_demo,
     }))
@@ -650,6 +678,23 @@ fn request_stop(state_dir: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
     }
     report(format_args!("event=shutdown_requested"))
+}
+
+fn quarantine_worktree(options: &Options) -> io::Result<()> {
+    let _startup = lock_startup(&options.state_dir)?;
+    let _lifecycle = Lifecycle::try_acquire(&options.state_dir)?
+        .ok_or_else(|| io::Error::other("stop the daemon before worktree maintenance"))?;
+    let default_root = options.state_dir.join("worktrees");
+    let root = options.worktree_root.as_deref().unwrap_or(&default_root);
+    let ticket = options
+        .quarantine_ticket
+        .as_deref()
+        .expect("quarantine requires a ticket");
+    let backup =
+        daemon::worktree_recovery::quarantine_stale(&options.trusted_repos[0], root, ticket)?;
+    report(format_args!(
+        "event=worktree_metadata_quarantined ticket={ticket:?} backup={backup:?}"
+    ))
 }
 
 fn stop_requested(path: &Path) -> io::Result<bool> {

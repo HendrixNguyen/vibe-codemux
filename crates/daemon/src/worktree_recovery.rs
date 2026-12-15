@@ -1,4 +1,4 @@
-//! Read-only discovery of existing Fleet worktrees in explicitly trusted repositories.
+//! Startup discovery and explicit maintenance of Fleet worktree records.
 
 use std::fs;
 use std::io;
@@ -39,6 +39,65 @@ pub struct SkippedWorktree {
     pub name: String,
     pub kind: SkipKind,
     pub reason: String,
+}
+
+/// Move one stale admin directory out of Git's worktree list without deleting it.
+///
+/// The operator must have exclusive access to the repository and must verify
+/// that the missing checkout was deleted rather than moved. Git's worktree
+/// lock does not prevent an external repair.
+pub fn quarantine_stale(primary: &Path, root: &Path, name: &str) -> io::Result<PathBuf> {
+    if !valid_ticket_id(name) {
+        return Err(invalid("expected a Fleet ticket ID"));
+    }
+    let project = crate::admission::TrustedProject::new(primary).map_err(io::Error::other)?;
+    let primary = project.checkout();
+    let repo = Repository::open(primary).map_err(io::Error::other)?;
+    let gitdir = repo.commondir().canonicalize()?;
+    let root = root.canonicalize()?;
+    if root.starts_with(primary) || root.starts_with(&gitdir) {
+        return Err(invalid(
+            "managed root must be outside the checkout and Git metadata",
+        ));
+    }
+    let parent = root.join(repo_hash(primary));
+    ordinary_directory(&parent)?;
+    let checkout = parent.join(name);
+    let admin_parent = gitdir.join("worktrees");
+    ordinary_directory(&admin_parent)?;
+    let admin = admin_parent.join(name);
+    ordinary_directory(&admin)?;
+    let (evidence, reason) = worktree_receipt::inspect(primary, &gitdir, &admin, &checkout);
+    if evidence != Evidence::Owned {
+        return Err(invalid(reason));
+    }
+    let record = repo.find_worktree(name).map_err(io::Error::other)?;
+    if record.path() != checkout {
+        return Err(invalid("Git records a different checkout path"));
+    }
+    require_absent(&checkout, "checkout still exists")?;
+    require_absent(&admin.join("locked"), "worktree is locked")?;
+
+    // Keep the complete Git admin record on the same filesystem, outside
+    // worktrees/, so an operator can undo the operation if needed.
+    let backup = tempfile::Builder::new()
+        .prefix("fleet-worktree-quarantine-")
+        .tempdir_in(&gitdir)?
+        .keep();
+    let target = backup.join(name);
+    if let Err(error) = fs::rename(&admin, &target) {
+        let _ = fs::remove_dir(&backup);
+        return Err(error);
+    }
+    Ok(target)
+}
+
+fn require_absent(path: &Path, message: &'static str) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(invalid(message)),
+    }
 }
 
 /// Discover the valid Fleet worktrees owned by one known primary checkout.

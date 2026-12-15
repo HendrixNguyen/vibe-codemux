@@ -138,6 +138,60 @@ fn missing_and_foreign_metadata_are_reported_without_pruning() {
 }
 
 #[test]
+fn maintenance_quarantines_only_the_selected_unlocked_stale_record() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    let repository = initialize_repository(&repo);
+    let state = fixture.path().join("state");
+    let root = fixture.path().join("worktrees");
+    let stale = provision(&repo, "T-41", "stale", Some(&root)).unwrap();
+    let live = provision(&repo, "T-42", "live", Some(&root)).unwrap();
+    let other = provision(&repo, "T-43", "other", Some(&root)).unwrap();
+    let admin = repository.path().join("worktrees");
+    fs::remove_dir_all(&stale.path).unwrap();
+    fs::remove_dir_all(&other.path).unwrap();
+    fs::remove_file(admin.join("T-43/fleet-ownership.json")).unwrap();
+    let maintenance = |ticket| {
+        Command::new(env!("CARGO_BIN_EXE_fleet-daemon"))
+            .args(["--quarantine-stale-worktree", ticket, "--trusted-repo"])
+            .arg(&repo)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--worktree-root")
+            .arg(&root)
+            .output()
+            .unwrap()
+    };
+    assert!(!maintenance("T-42").status.success());
+    assert!(!maintenance("T-43").status.success());
+    let lock = admin.join("T-41/locked");
+    fs::write(&lock, "keep").unwrap();
+    assert!(!maintenance("T-41").status.success());
+    fs::remove_file(lock).unwrap();
+    let active = daemon::Lifecycle::try_acquire(&state).unwrap().unwrap();
+    assert!(!maintenance("T-41").status.success());
+    drop(active);
+
+    let output = maintenance("T-41");
+    assert!(output.status.success(), "{output:?}");
+    assert!(!admin.join("T-41").exists());
+    assert!(live.path.is_dir());
+    assert!(admin.join("T-43").is_dir());
+    assert!(
+        repository
+            .find_branch(&stale.branch, git2::BranchType::Local)
+            .is_ok()
+    );
+    let backup = fs::read_dir(repository.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("T-41/fleet-ownership.json").is_file())
+        .expect("complete admin record is retained");
+    fs::rename(backup.join("T-41"), admin.join("T-41")).unwrap();
+    assert!(repository.find_worktree("T-41").is_ok());
+}
+
+#[test]
 fn receipts_bind_original_paths_without_breaking_legacy_discovery() {
     use daemon::worktree_recovery::{SkipKind, discover};
     let fixture = tempfile::tempdir().unwrap();
@@ -174,6 +228,7 @@ fn receipts_bind_original_paths_without_breaking_legacy_discovery() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    assert!(daemon::worktree_recovery::quarantine_stale(&repo, &root, "T-36").is_err());
     for _ in 0..2 {
         let report = discover(&repo, &root).unwrap();
         assert_eq!(report.worktrees.len(), 2);
