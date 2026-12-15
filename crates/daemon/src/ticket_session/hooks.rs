@@ -29,7 +29,13 @@ pub(super) fn configure(
         command.arg(claude_settings().to_string());
     }
     if harness == "gemini-cli" {
-        return HookConfigGuard::install(workspace, ticket).map(Some);
+        return HookConfigGuard::install_antigravity(workspace, ticket).map(Some);
+    }
+    if harness == "codex" {
+        if !args.iter().any(|arg| arg == "--dangerously-bypass-hook-trust") {
+            command.arg("--dangerously-bypass-hook-trust");
+        }
+        return HookConfigGuard::install_codex(workspace, ticket).map(Some);
     }
     Ok(None)
 }
@@ -38,14 +44,18 @@ pub(super) struct HookConfigGuard {
     path: PathBuf,
     directory: PathBuf,
     directory_created: bool,
-    key: String,
-    entry: Value,
+    managed: ManagedEntry,
     original: Option<Vec<u8>>,
     installed: Vec<u8>,
 }
 
+enum ManagedEntry {
+    Antigravity { key: String, entry: Value },
+    Codex { groups: serde_json::Map<String, Value> },
+}
+
 impl HookConfigGuard {
-    fn install(workspace: &Path, ticket: &str) -> io::Result<Self> {
+    fn install_antigravity(workspace: &Path, ticket: &str) -> io::Result<Self> {
         let directory = workspace.join(".agents");
         let directory_created = match fs::symlink_metadata(&directory) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => false,
@@ -110,8 +120,93 @@ impl HookConfigGuard {
             path,
             directory,
             directory_created,
-            key,
-            entry,
+            managed: ManagedEntry::Antigravity { key, entry },
+            original: restore,
+            installed,
+        })
+    }
+
+    fn install_codex(workspace: &Path, ticket: &str) -> io::Result<Self> {
+        let directory = workspace.join(".codex");
+        let directory_created = match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => false,
+            Ok(_) => return Err(invalid_config(".codex must be a real directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&directory)?;
+                true
+            }
+            Err(error) => return Err(error),
+        };
+        let path = directory.join("hooks.json");
+        let original = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                Some(fs::read(&path)?)
+            }
+            Ok(_) => {
+                if directory_created {
+                    let _ = fs::remove_dir(&directory);
+                }
+                return Err(invalid_config(".codex/hooks.json must be a regular file"));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let mut config = match &original {
+            Some(bytes) => match serde_json::from_slice::<Value>(bytes) {
+                Ok(config) => config,
+                Err(error) => {
+                    if directory_created {
+                        let _ = fs::remove_dir(&directory);
+                    }
+                    return Err(invalid_config(format!("invalid .codex/hooks.json: {error}")));
+                }
+            },
+            None => json!({}),
+        };
+        if !config.is_object() {
+            if directory_created {
+                let _ = fs::remove_dir(&directory);
+            }
+            return Err(invalid_config(".codex/hooks.json must contain an object"));
+        }
+        let groups = codex_hooks(ticket);
+        let mut restore = original.clone();
+        let before_cleanup = config.clone();
+        remove_codex_groups(&mut config, &groups);
+        if config != before_cleanup {
+            restore = if config.as_object().is_some_and(serde_json::Map::is_empty) {
+                None
+            } else {
+                Some(serde_json::to_vec_pretty(&config).map_err(io::Error::other)?)
+            };
+        }
+        let hooks = config
+            .as_object_mut()
+            .unwrap()
+            .entry("hooks")
+            .or_insert_with(|| json!({}));
+        let hooks = hooks
+            .as_object_mut()
+            .ok_or_else(|| invalid_config(".codex/hooks.json hooks must contain an object"))?;
+        for (event, group) in &groups {
+            let entries = hooks.entry(event).or_insert_with(|| json!([]));
+            let entries = entries.as_array_mut().ok_or_else(|| {
+                invalid_config(format!(".codex/hooks.json hooks.{event} must be an array"))
+            })?;
+            entries.push(group.clone());
+        }
+        let installed = serde_json::to_vec_pretty(&config).map_err(io::Error::other)?;
+        if let Err(error) = fs::write(&path, &installed) {
+            if directory_created {
+                let _ = fs::remove_dir(&directory);
+            }
+            return Err(error);
+        }
+        Ok(Self {
+            path,
+            directory,
+            directory_created,
+            managed: ManagedEntry::Codex { groups },
             original: restore,
             installed,
         })
@@ -132,15 +227,30 @@ impl Drop for HookConfigGuard {
                     let _ = fs::remove_file(&self.path);
                 }
             }
-        } else if let Ok(mut config) = serde_json::from_slice::<Value>(&current)
-            && let Some(hooks) = config.as_object_mut()
-            && hooks.get(&self.key) == Some(&self.entry)
-        {
-            hooks.remove(&self.key);
-            if hooks.is_empty() && self.original.is_none() {
-                let _ = fs::remove_file(&self.path);
-            } else if let Ok(updated) = serde_json::to_vec_pretty(&config) {
-                let _ = fs::write(&self.path, updated);
+        } else if let Ok(mut config) = serde_json::from_slice::<Value>(&current) {
+            match &self.managed {
+                ManagedEntry::Antigravity { key, entry } => {
+                    if let Some(hooks) = config.as_object_mut()
+                        && hooks.get(key) == Some(entry)
+                    {
+                        hooks.remove(key);
+                        if hooks.is_empty() && self.original.is_none() {
+                            let _ = fs::remove_file(&self.path);
+                        } else if let Ok(updated) = serde_json::to_vec_pretty(&config) {
+                            let _ = fs::write(&self.path, updated);
+                        }
+                    }
+                }
+                ManagedEntry::Codex { groups } => {
+                    remove_codex_groups(&mut config, groups);
+                    if config.as_object().is_some_and(serde_json::Map::is_empty)
+                        && self.original.is_none()
+                    {
+                        let _ = fs::remove_file(&self.path);
+                    } else if let Ok(updated) = serde_json::to_vec_pretty(&config) {
+                        let _ = fs::write(&self.path, updated);
+                    }
+                }
             }
         }
         if self.directory_created {
@@ -157,6 +267,60 @@ fn antigravity_hooks(ticket: &str) -> Value {
         }],
         "Stop": [antigravity_notify(ticket, "Stop")],
     })
+}
+
+fn codex_hooks(ticket: &str) -> serde_json::Map<String, Value> {
+    let marker = format!("Agent Fleet ticket {ticket}");
+    let mut groups = serde_json::Map::new();
+    groups.insert(
+        "PreToolUse".into(),
+        json!({
+            "matcher": "Bash",
+            "hooks": [codex_notify(ticket, "PreToolUse", &marker)],
+        }),
+    );
+    groups.insert(
+        "PermissionRequest".into(),
+        json!({
+            "matcher": "Bash",
+            "hooks": [codex_notify(ticket, "Notification", &marker)],
+        }),
+    );
+    groups.insert(
+        "Stop".into(),
+        json!({"hooks": [codex_notify(ticket, "Stop", &marker)]}),
+    );
+    groups
+}
+
+fn codex_notify(ticket: &str, event: &str, marker: &str) -> Value {
+    let ticket = shell_words::quote(ticket);
+    json!({
+        "type": "command",
+        "command": format!("fleet-ctl notify --ticket {ticket} --event {event} --hook-stdin"),
+        "statusMessage": marker,
+        "timeout": 2,
+    })
+}
+
+fn remove_codex_groups(config: &mut Value, groups: &serde_json::Map<String, Value>) {
+    let Some(root) = config.as_object_mut() else {
+        return;
+    };
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (event, managed) in groups {
+        if let Some(entries) = hooks.get_mut(event).and_then(Value::as_array_mut) {
+            entries.retain(|entry| entry != managed);
+            if entries.is_empty() {
+                hooks.remove(event);
+            }
+        }
+    }
+    if hooks.is_empty() {
+        root.remove("hooks");
+    }
 }
 
 fn antigravity_notify(ticket: &str, event: &str) -> Value {
@@ -251,7 +415,7 @@ mod tests {
         ] {
             assert_eq!(launch("claude-code", &args), args);
         }
-        for harness in ["codex", "gemini-cli", "kilo-code", "custom"] {
+        for harness in ["gemini-cli", "kilo-code", "custom"] {
             assert_eq!(launch(harness, &["--verbose"]), ["--verbose"]);
         }
     }
