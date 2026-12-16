@@ -5,14 +5,54 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use core_protocol::{
-    ControlMessage, MAX_CONTROL_EVENT_BYTES, PROTOCOL_VERSION, ServerEvent, TaskTicket,
+    ControlMessage, DEFAULT_CONTROL_ENDPOINT, MAX_CONTROL_EVENT_BYTES, PROTOCOL_VERSION,
+    ServerEvent, TaskTicket,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
 
+pub(crate) const FLEET_IPC_ENDPOINT_ENV: &str = "FLEET_IPC_ENDPOINT";
 const RECONNECT_MIN: Duration = Duration::from_millis(100);
 const RECONNECT_MAX: Duration = Duration::from_secs(2);
 const UPDATE_QUEUE_CAPACITY: usize = 64;
+
+#[cfg(windows)]
+const ERROR_PIPE_BUSY: i32 = 231;
+#[cfg(windows)]
+const PIPE_BUSY_RETRY: Duration = Duration::from_millis(5);
+
+pub(crate) fn resolve_endpoint(configured: Option<OsString>) -> OsString {
+    configured.unwrap_or_else(|| OsString::from(DEFAULT_CONTROL_ENDPOINT))
+}
+
+#[derive(Debug)]
+struct Backoff {
+    delay: Duration,
+}
+
+impl Backoff {
+    const fn new() -> Self {
+        Self {
+            delay: RECONNECT_MIN,
+        }
+    }
+
+    /// Return the delay before the next attempt, then double it up to the cap.
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.delay;
+        self.delay = (delay * 2).min(RECONNECT_MAX);
+        delay
+    }
+
+    /// Keep backing off through short-lived connections and reset after a stable one.
+    fn on_disconnect(&mut self, connected_for: Duration) {
+        if connected_for >= RECONNECT_MAX {
+            self.delay = RECONNECT_MIN;
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum Update {
@@ -43,7 +83,7 @@ pub(crate) fn subscribe(endpoint: OsString) -> io::Result<mpsc::Receiver<Update>
 }
 
 async fn listen(endpoint: &OsStr, updates: &mpsc::Sender<Update>) {
-    let mut delay = RECONNECT_MIN;
+    let mut backoff = Backoff::new();
     loop {
         if let Ok(stream) = connect(endpoint).await {
             let connected_at = Instant::now();
@@ -67,14 +107,9 @@ async fn listen(endpoint: &OsStr, updates: &mpsc::Sender<Update>) {
             if updates.send(Update::Disconnected).await.is_err() {
                 return;
             }
-            // A stream that breaks repeatedly during startup should still
-            // back off. Reset after a connection has had time to stabilize.
-            if connected_at.elapsed() >= RECONNECT_MAX {
-                delay = RECONNECT_MIN;
-            }
+            backoff.on_disconnect(connected_at.elapsed());
         }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(RECONNECT_MAX);
+        tokio::time::sleep(backoff.next_delay()).await;
     }
 }
 
@@ -113,18 +148,36 @@ async fn connect(endpoint: &OsStr) -> io::Result<tokio::net::UnixStream> {
 }
 
 #[cfg(windows)]
-async fn connect(endpoint: &OsStr) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
-    if !endpoint.to_str().is_some_and(|endpoint| {
-        endpoint
-            .strip_prefix(r"\\.\pipe\")
-            .is_some_and(|name| !name.is_empty() && !name.contains(['\\', '/']))
-    }) {
+async fn connect(endpoint: &OsStr) -> io::Result<NamedPipeClient> {
+    if !is_local_pipe_path(endpoint) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a local named pipe path",
         ));
     }
-    tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint)
+    let options = ClientOptions::new();
+    tokio::time::timeout(RECONNECT_MIN, async {
+        loop {
+            match options.open(endpoint) {
+                // The listener is between instances. The subscriber has sent no data.
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    tokio::time::sleep(PIPE_BUSY_RETRY).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "named pipe stayed busy"))?
+}
+
+/// Match the local pipe name rules in `daemon::local_ipc::windows::Listener::bind`.
+#[cfg(any(windows, test))]
+fn is_local_pipe_path(endpoint: &OsStr) -> bool {
+    endpoint
+        .to_str()
+        .and_then(|path| path.strip_prefix(r"\\.\pipe\"))
+        .is_some_and(|name| !name.is_empty() && !name.contains(['\\', '/', '\0']))
 }
 
 #[cfg(test)]
