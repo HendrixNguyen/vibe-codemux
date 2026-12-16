@@ -1,4 +1,4 @@
-//! Read-only discovery of existing Fleet worktrees in explicitly trusted repositories.
+//! Startup discovery and explicit maintenance of Fleet worktree records.
 
 use std::fs;
 use std::io;
@@ -8,6 +8,7 @@ use core_protocol::ProjectConfig;
 use git2::Repository;
 
 use crate::worktree::{repo_hash, valid_ticket_id};
+use crate::worktree_receipt::{self, Evidence};
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct RecoveredWorktree {
@@ -24,10 +25,88 @@ pub struct RecoveryReport {
     pub skipped: Vec<SkippedWorktree>,
 }
 
+/// Classification is diagnostic only; even a matching receipt is not deletion authority.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum SkipKind {
+    Legacy,
+    Foreign,
+    Ambiguous,
+    Inaccessible,
+}
+
 #[derive(Debug)]
 pub struct SkippedWorktree {
     pub name: String,
+    pub kind: SkipKind,
     pub reason: String,
+}
+
+/// Move one stale admin directory out of Git's worktree list without deleting it.
+///
+/// The operator must have exclusive access to the repository and must verify
+/// that the missing checkout was deleted rather than moved. Git's worktree
+/// lock does not prevent an external repair.
+pub fn quarantine_stale(primary: &Path, root: &Path, name: &str) -> io::Result<PathBuf> {
+    if !valid_ticket_id(name) {
+        return Err(invalid("expected a Fleet ticket ID"));
+    }
+    let project = crate::admission::TrustedProject::new(primary).map_err(io::Error::other)?;
+    let primary = project.checkout();
+    let repo = Repository::open(primary).map_err(io::Error::other)?;
+    let gitdir = repo.commondir().canonicalize()?;
+    let root = root.canonicalize()?;
+    if root.starts_with(primary) || root.starts_with(&gitdir) {
+        return Err(invalid(
+            "managed root must be outside the checkout and Git metadata",
+        ));
+    }
+    let parent = root.join(repo_hash(primary));
+    ordinary_directory(&parent)?;
+    let checkout = parent.join(name);
+    let admin_parent = gitdir.join("worktrees");
+    ordinary_directory(&admin_parent)?;
+    let admin = admin_parent.join(name);
+    ordinary_directory(&admin)?;
+    let (evidence, reason) = worktree_receipt::inspect(primary, &gitdir, &admin, &checkout);
+    if evidence != Evidence::Owned {
+        return Err(invalid(reason));
+    }
+    let record = repo.find_worktree(name).map_err(io::Error::other)?;
+    // Canonicalize the existing parent only. Windows Git may record a
+    // non-verbatim spelling even though the managed root is canonical.
+    let record_path = record.path();
+    if record_path.file_name() != Some(std::ffi::OsStr::new(name))
+        || record_path
+            .parent()
+            .ok_or_else(|| invalid("Git checkout path has no parent"))?
+            .canonicalize()?
+            != parent
+    {
+        return Err(invalid("Git records a different checkout path"));
+    }
+    require_absent(&checkout, "checkout still exists")?;
+    require_absent(&admin.join("locked"), "worktree is locked")?;
+
+    // Keep the complete Git admin record on the same filesystem, outside
+    // worktrees/, so an operator can undo the operation if needed.
+    let backup = tempfile::Builder::new()
+        .prefix("fleet-worktree-quarantine-")
+        .tempdir_in(&gitdir)?
+        .keep();
+    let target = backup.join(name);
+    if let Err(error) = fs::rename(&admin, &target) {
+        let _ = fs::remove_dir(&backup);
+        return Err(error);
+    }
+    Ok(target)
+}
+
+fn require_absent(path: &Path, message: &'static str) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(invalid(message)),
+    }
 }
 
 /// Discover the valid Fleet worktrees owned by one known primary checkout.
@@ -70,6 +149,35 @@ pub fn discover(primary: &Path, root: &Path) -> io::Result<RecoveryReport> {
             Ok(Some(name)) if valid_ticket_id(name) => name,
             _ => continue,
         };
+        let admin = gitdir.join("worktrees").join(name);
+        let evidence = ordinary_directory(&gitdir.join("worktrees"))
+            .and_then(|()| ordinary_directory(&admin))
+            .map(|()| worktree_receipt::inspect(&primary, &gitdir, &admin, &parent.join(name)));
+        let (evidence, diagnostic) = match evidence {
+            Ok(value) => value,
+            Err(error) => {
+                report.skipped.push(SkippedWorktree {
+                    name: name.to_owned(),
+                    kind: if error.kind() == io::ErrorKind::InvalidInput { SkipKind::Ambiguous } else { SkipKind::Inaccessible },
+                    reason: format!("cannot inspect worktree metadata: {error}; preserved (automatic pruning unavailable)"),
+                });
+                continue;
+            }
+        };
+        if !matches!(evidence, Evidence::Owned | Evidence::Legacy) {
+            let kind = match evidence {
+                Evidence::Foreign => SkipKind::Foreign,
+                Evidence::Ambiguous => SkipKind::Ambiguous,
+                Evidence::Inaccessible => SkipKind::Inaccessible,
+                Evidence::Owned | Evidence::Legacy => unreachable!(),
+            };
+            report.skipped.push(SkippedWorktree {
+                name: name.to_owned(),
+                kind,
+                reason: format!("{diagnostic}; preserved (automatic pruning unavailable)"),
+            });
+            continue;
+        }
         match discover_one(&repo, &gitdir, &parent, name) {
             Ok((worktree, branch)) => report.worktrees.push(RecoveredWorktree {
                 ticket_id: name.to_owned(),
@@ -80,7 +188,14 @@ pub fn discover(primary: &Path, root: &Path) -> io::Result<RecoveryReport> {
             }),
             Err(error) => report.skipped.push(SkippedWorktree {
                 name: name.to_owned(),
-                reason: error.to_string(),
+                kind: if error.kind() == io::ErrorKind::PermissionDenied {
+                    SkipKind::Inaccessible
+                } else if evidence == Evidence::Legacy {
+                    SkipKind::Legacy
+                } else {
+                    SkipKind::Ambiguous
+                },
+                reason: format!("{diagnostic}; checkout validation failed: {error}; preserved (automatic pruning unavailable)"),
             }),
         }
     }

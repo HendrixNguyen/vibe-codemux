@@ -88,6 +88,7 @@ pub fn provision_and_then<T>(
 pub(crate) enum Stage {
     Branch,
     Metadata,
+    Receipt,
 }
 
 pub(crate) fn provision_with(
@@ -234,6 +235,8 @@ fn provision_inner<'repo>(
     check_filters(&linked, &commit.tree()?)?;
     linked.checkout_head(None)?;
     repo.find_worktree(ticket_id)?.validate()?;
+    crate::worktree_receipt::write(&checkout, &git_dir, &metadata, &path)?;
+    checkpoint(Stage::Receipt, &path)?;
     Ok(ProvisionedWorktree { branch, path })
 }
 

@@ -561,7 +561,7 @@ fn applicable_required_filter_in_base_tree_blocks_checkout() {
 
 #[test]
 fn rolls_back_after_branch_and_after_metadata_acquisition() {
-    for fail_at in [Stage::Branch, Stage::Metadata] {
+    for fail_at in [Stage::Branch, Stage::Metadata, Stage::Receipt] {
         let fixture = Fixture::new();
         let error = provision_with(
             &fixture.checkout,

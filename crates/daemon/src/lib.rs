@@ -18,6 +18,7 @@ pub mod ticket_session;
 #[cfg(any(unix, windows))]
 mod ticket_state;
 pub mod worktree;
+mod worktree_receipt;
 pub mod worktree_recovery;
 
 pub use harness_config::{HarnessConfigError, load_harnesses};
