@@ -404,9 +404,17 @@ mod ui_probe {
         probe.state.set(Some(state));
         rsx! {
             Connection { state }
+            TicketIds { state }
             Row { state, id: "T-000" }
             Row { state, id: "T-064" }
         }
+    }
+
+    #[component]
+    fn TicketIds(state: FleetUiState) -> Element {
+        let ids = use_memo(move || state.tickets.read().keys().cloned().collect::<Vec<_>>());
+        let count = ids.read().len();
+        rsx! { span { "{count}" } }
     }
 
     #[component]
