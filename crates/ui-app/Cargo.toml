@@ -3,6 +3,16 @@ name = "ui-app"
 edition.workspace = true
 version.workspace = true
 
+[features]
+default = ["desktop"]
+desktop = ["dioxus/desktop"]
+
+[dependencies]
+base64 = "0.22"
+core-protocol = { path = "../core-protocol" }
+dioxus = { version = "0.7.10", default-features = false, features = ["html", "macro", "signals", "hooks", "launch"] }
+
 [[bin]]
 name = "fleet-ui"
 path = "src/main.rs"
+required-features = ["desktop"]

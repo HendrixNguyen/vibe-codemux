@@ -20,6 +20,22 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev libxdo-dev libx11-dev libxrandr-dev xvfb x11-utils
+      - uses: actions/setup-node@v6
+        if: runner.os == 'Linux'
+        with:
+          node-version: '24'
+      - name: Verify compiled desktop CSS
+        if: runner.os == 'Linux'
+        working-directory: crates/ui-app
+        run: |
+          npm ci
+          npm run build:css
+          git diff --exit-code -- assets/fleet.css
       - name: Set up stable Rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -32,5 +48,40 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test the workspace
         run: cargo test --workspace --locked
+      - name: Launch the native Linux window
+        if: runner.os == 'Linux'
+        run: |
+          GDK_BACKEND=x11 xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" bash -e -c '
+            target/debug/fleet-ui &
+            app_pid=$!
+            trap "kill \"$app_pid\" 2>/dev/null || true" EXIT
+            for attempt in {1..45}; do
+              kill -0 "$app_pid"
+              if xwininfo -root -tree | grep -F "\"VibeCode-Mux\""; then exit 0; fi
+              sleep 1
+            done
+            xwininfo -root -tree
+            exit 1
+          '
+      - name: Launch the native Windows window
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $app = Start-Process (Resolve-Path ./target/debug/fleet-ui.exe) -PassThru
+          try {
+            for ($attempt = 0; $attempt -lt 45; $attempt++) {
+              $app.Refresh()
+              if ($app.HasExited) { throw "fleet-ui exited with code $($app.ExitCode)" }
+              if ($app.MainWindowHandle -ne 0 -and $app.MainWindowTitle -eq 'VibeCode-Mux') {
+                Write-Output $app.MainWindowTitle
+                exit 0
+              }
+              Start-Sleep -Seconds 1
+            }
+            throw 'Timed out waiting for the VibeCode-Mux window'
+          } finally {
+            $app.Refresh()
+            if (!$app.HasExited) { Stop-Process -Id $app.Id }
+          }
       - name: Exercise IPC with a detached daemon and three native clients
         run: cargo test -p daemon --locked --features ipc-demo --test local_ipc detached_daemon_publishes_to_three_clients_and_stops_cleanly -- --nocapture
