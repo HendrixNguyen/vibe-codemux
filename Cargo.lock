@@ -4716,7 +4716,11 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "core-protocol",
+ "daemon",
  "dioxus",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
