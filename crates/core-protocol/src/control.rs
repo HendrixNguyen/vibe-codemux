@@ -106,6 +106,10 @@ pub enum ServerEvent {
         ticket_id: String,
         outcome: PtyExitOutcome,
     },
+    /// Distinct workspace paths registered to live sessions.
+    ActiveWorktreeCount {
+        count: usize,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

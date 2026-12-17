@@ -149,14 +149,8 @@ async fn create_ticket_on_normal_daemon_returns_success() {
     assert_eq!(worktree_path.file_name().unwrap(), id);
     assert!(worktree_path.is_dir());
     let mut subscriber = connect(&endpoint.name).await;
-    let mut line = String::new();
-    timeout(DEADLINE, subscriber.read_line(&mut line))
-        .await
-        .expect("unverified admitted ticket must publish Working")
-        .unwrap();
-    let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let event = next_ticket_event(&mut subscriber).await;
     assert_eq!(event["protocol_version"], 1);
-    assert_eq!(event["event"], "ticket_updated");
     assert_eq!(event["ticket"]["id"], id);
     assert_eq!(event["ticket"]["title"], "fixture");
     assert_eq!(event["ticket"]["harness_id"], "fixture");
@@ -208,9 +202,7 @@ async fn create_ticket_on_normal_daemon_returns_success() {
     let tickets = timeout(DEADLINE, async {
         let mut tickets = Vec::new();
         for _ in 0..2 {
-            line.clear();
-            assert_ne!(restored.read_line(&mut line).await.unwrap(), 0);
-            tickets.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+            tickets.push(next_ticket_event(&mut restored).await);
         }
         tickets
     })
@@ -1303,22 +1295,14 @@ async fn admitted_session_replays_final_diff_and_worktree_after_restart() {
         .path()
         .to_owned();
     let mut events = connect(&endpoint.name).await;
-    let mut line = String::new();
-    timeout(DEADLINE, events.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    let initial: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let initial = next_ticket_event(&mut events).await;
     assert_eq!(initial["ticket"]["id"], id);
     assert_eq!(initial["ticket"]["title"], "Chosen title");
     std::fs::write(wt.join("new-file"), "one\ntwo\n").unwrap();
     let live = serde_json::json!({"added":2,"removed":0,"files_changed":1});
     timeout(DEADLINE, async {
         loop {
-            line.clear();
-            assert_ne!(events.read_line(&mut line).await.unwrap(), 0);
-            let e: serde_json::Value = serde_json::from_str(&line).unwrap();
-            if e["ticket"]["diff"] == live {
+            if next_ticket_event(&mut events).await["ticket"]["diff"] == live {
                 break;
             }
         }
@@ -1326,23 +1310,13 @@ async fn admitted_session_replays_final_diff_and_worktree_after_restart() {
     .await
     .unwrap();
     let mut late = connect(&endpoint.name).await;
-    line.clear();
-    timeout(DEADLINE, late.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&line).unwrap()["ticket"]["diff"],
-        live
-    );
+    assert_eq!(next_ticket_event(&mut late).await["ticket"]["diff"], live);
     std::fs::write(wt.parent().unwrap().join("diff-worker-exit-requested"), "").unwrap();
     let final_diff = serde_json::json!({"added":3,"removed":0,"files_changed":2});
     let mut seen = false;
     timeout(DEADLINE, async {
         loop {
-            line.clear();
-            assert_ne!(events.read_line(&mut line).await.unwrap(), 0);
-            let e: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let e = next_event(&mut events).await;
             if e["event"] == "pty_exited" {
                 assert!(seen);
                 break;
@@ -1353,12 +1327,7 @@ async fn admitted_session_replays_final_diff_and_worktree_after_restart() {
     .await
     .unwrap();
     let mut after = connect(&endpoint.name).await;
-    line.clear();
-    timeout(DEADLINE, after.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let snapshot = next_ticket_event(&mut after).await;
     assert_eq!(snapshot["ticket"]["diff"], final_diff);
     assert_eq!(snapshot["ticket"]["title"], "Chosen title");
     let linked = std::path::Path::new(snapshot["ticket"]["worktree_path"].as_str().unwrap());
@@ -1373,15 +1342,7 @@ async fn admitted_session_replays_final_diff_and_worktree_after_restart() {
     restart_without_session(&endpoint, &state);
     let _stop = Stop(&endpoint, &state);
     let mut restored = connect(&endpoint.name).await;
-    line.clear();
-    timeout(DEADLINE, restored.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&line).unwrap(),
-        snapshot
-    );
+    assert_eq!(next_ticket_event(&mut restored).await, snapshot);
     let route = session_request(
         &endpoint,
         serde_json::json!({
@@ -1451,35 +1412,26 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
     }
     let _stop = Stop(&endpoint, &state);
     let mut events = connect(&endpoint.name).await;
-    let mut line = String::new();
-    timeout(DEADLINE, events.read_line(&mut line))
-        .await
-        .expect("initial snapshot")
-        .unwrap();
-    let initial: serde_json::Value = serde_json::from_str(&line).unwrap();
+    receive(&mut events, &ServerEvent::ActiveWorktreeCount { count: 1 }).await;
+    let initial = next_event(&mut events).await;
     assert_eq!(initial["protocol_version"], 1);
+    assert_eq!(initial["event"], "ticket_updated");
     assert_eq!(
         initial["ticket"]["diff"],
         serde_json::json!({"added": 1, "removed": 0, "files_changed": 1})
     );
     std::fs::write(worktree.path.join("new-file"), "one\ntwo\n").unwrap();
-    line.clear();
-    timeout(Duration::from_secs(2), events.read_line(&mut line))
+    let update = timeout(Duration::from_secs(2), next_ticket_event(&mut events))
         .await
-        .expect("live diff event")
-        .unwrap();
-    let update: serde_json::Value = serde_json::from_str(&line).unwrap();
+        .expect("live diff event");
     assert_eq!(
         update["ticket"]["diff"],
         serde_json::json!({"added": 3, "removed": 0, "files_changed": 2})
     );
     let mut late = connect(&endpoint.name).await;
-    line.clear();
-    timeout(DEADLINE, late.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
+    receive(&mut late, &ServerEvent::ActiveWorktreeCount { count: 1 }).await;
+    let snapshot = next_event(&mut late).await;
+    assert_eq!(snapshot["event"], "ticket_updated");
     assert_eq!(snapshot["ticket"]["diff"], update["ticket"]["diff"]);
 
     std::fs::write(
@@ -1495,9 +1447,7 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
     let mut final_update = false;
     timeout(DEADLINE, async {
         loop {
-            line.clear();
-            assert_ne!(events.read_line(&mut line).await.unwrap(), 0);
-            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let event = next_event(&mut events).await;
             if event["event"] == "pty_exited" {
                 assert!(
                     final_update,
@@ -1510,13 +1460,17 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
     })
     .await
     .unwrap();
+    expect_worktree_count(&mut events, 0).await;
+
     let mut after_exit = connect(&endpoint.name).await;
-    line.clear();
-    timeout(DEADLINE, after_exit.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
+    receive(
+        &mut after_exit,
+        &ServerEvent::ActiveWorktreeCount { count: 0 },
+    )
+    .await;
+    let snapshot = next_event(&mut after_exit).await;
+    assert_eq!(snapshot["event"], "ticket_updated");
+    assert_eq!(snapshot["ticket"]["lane"]["type"], "Working");
     assert_eq!(snapshot["ticket"]["diff"], final_diff);
     assert_eq!(
         snapshot["ticket"]["worktree_path"],
@@ -1531,13 +1485,12 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
     restart_without_session(&endpoint, &state);
     let _stop = Stop(&endpoint, &state);
     let mut restored = connect(&endpoint.name).await;
-    line.clear();
-    timeout(DEADLINE, restored.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    let restored: serde_json::Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(restored, snapshot);
+    receive(
+        &mut restored,
+        &ServerEvent::ActiveWorktreeCount { count: 0 },
+    )
+    .await;
+    assert_eq!(next_event(&mut restored).await, snapshot);
 }
 
 #[tokio::test]
@@ -2048,14 +2001,46 @@ fn restart_without_session(endpoint: &Endpoint, state: &std::path::Path) {
     assert!(output.status.success(), "{output:?}");
 }
 
-async fn expect_lane(client: &mut BufReader<Client>, expected: &str) -> serde_json::Value {
+async fn next_event(client: &mut BufReader<Client>) -> serde_json::Value {
     let mut line = String::new();
     timeout(DEADLINE, client.read_line(&mut line))
         .await
-        .expect("ticket lane event")
+        .expect("control event")
         .unwrap();
-    let event: serde_json::Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(event["event"], "ticket_updated", "{event}");
+    assert!(line.ends_with('\n'), "expected a complete event frame");
+    serde_json::from_str(&line).unwrap()
+}
+
+async fn next_ticket_event(client: &mut BufReader<Client>) -> serde_json::Value {
+    timeout(DEADLINE, async {
+        loop {
+            let event = next_event(client).await;
+            if event["event"] != "active_worktree_count" {
+                assert_eq!(event["event"], "ticket_updated", "{event}");
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("ticket update")
+}
+
+async fn expect_worktree_count(client: &mut BufReader<Client>, expected: u64) {
+    timeout(DEADLINE, async {
+        loop {
+            let event = next_event(client).await;
+            if event["event"] == "active_worktree_count" {
+                assert_eq!(event["count"], expected, "{event}");
+                return;
+            }
+        }
+    })
+    .await
+    .expect("active worktree count");
+}
+
+async fn expect_lane(client: &mut BufReader<Client>, expected: &str) -> serde_json::Value {
+    let event = next_ticket_event(client).await;
     assert_eq!(event["ticket"]["id"], "T-25");
     assert_eq!(event["ticket"]["lane"]["type"], expected, "{event}");
     eprintln!("Observed ticket lane: {expected}");
@@ -2180,14 +2165,9 @@ async fn wait_for_clients(publisher: &EventPublisher, expected: usize) {
 }
 
 async fn receive(client: &mut BufReader<Client>, event: &ServerEvent) {
-    let mut line = String::new();
-    timeout(DEADLINE, client.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(line.ends_with('\n'));
+    let frame = next_event(client).await;
     assert_eq!(
-        serde_json::from_str::<ControlMessage<ServerEvent>>(&line).unwrap(),
+        serde_json::from_value::<ControlMessage<ServerEvent>>(frame).unwrap(),
         ControlMessage::new(event.clone())
     );
 }
@@ -2226,6 +2206,7 @@ async fn reconnect_replays_latest_state_for_each_ticket() {
     let second = ServerEvent::TicketUpdated { ticket };
     let (stop, task) = start(server);
     let mut client = connect(&endpoint.name).await;
+    receive(&mut client, &ServerEvent::ActiveWorktreeCount { count: 0 }).await;
     receive(&mut client, &first).await;
     receive(&mut client, &second).await;
     stop_server(stop, task).await;
@@ -2255,6 +2236,9 @@ async fn three_clients_receive_versioned_events_and_a_disconnect_does_not_stall_
         connect(&endpoint.name)
     );
     wait_for_clients(&publisher, 3).await;
+    for client in [&mut first, &mut second, &mut third] {
+        receive(client, &ServerEvent::ActiveWorktreeCount { count: 0 }).await;
+    }
     let initial = event("first line\nsecond line: Tiếng Việt");
     let next = event("second event in the same stream");
     assert_eq!(publisher.publish(initial.clone()).unwrap(), 3);
@@ -2308,6 +2292,7 @@ async fn oversized_event_is_rejected_and_slow_reader_is_disconnected() {
     let (stop, task) = start(server);
     let (_slow, mut fast) = tokio::join!(connect(&endpoint.name), connect(&endpoint.name));
     wait_for_clients(&publisher, 2).await;
+    receive(&mut fast, &ServerEvent::ActiveWorktreeCount { count: 0 }).await;
 
     let overhead = serde_json::to_vec(&ControlMessage::new(event("")))
         .unwrap()
@@ -2364,6 +2349,9 @@ async fn detached_daemon_publishes_to_three_clients_and_stops_cleanly() {
         connect(&endpoint.name),
         connect(&endpoint.name)
     );
+    for client in [&mut first, &mut second, &mut third] {
+        receive(client, &ServerEvent::ActiveWorktreeCount { count: 0 }).await;
+    }
     let ready = event("IPC demo: three clients connected");
     tokio::join!(
         receive(&mut first, &ready),
