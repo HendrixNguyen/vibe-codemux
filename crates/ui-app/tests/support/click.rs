@@ -44,11 +44,19 @@ impl HtmlEventConverter for TestEventConverter {
     }
 
     fn convert_keyboard_data(&self, data: &PlatformEventData) -> KeyboardData {
-        data.downcast::<Box<dyn Fn() -> KeyboardData>>().unwrap()()
+        if let Some(builder) = data.downcast::<Box<dyn Fn() -> KeyboardData>>() {
+            builder()
+        } else {
+            KeyboardData::new(KeyData(data.downcast::<Key>().unwrap().clone()))
+        }
     }
 
     fn convert_mounted_data(&self, data: &PlatformEventData) -> MountedData {
         data.downcast::<Box<dyn Fn() -> MountedData>>().unwrap()()
+    }
+
+    fn convert_form_data(&self, data: &PlatformEventData) -> FormData {
+        FormData::new(ValueData(data.downcast::<String>().unwrap().clone()))
     }
 
     unused_events! {
@@ -58,7 +66,6 @@ impl HtmlEventConverter for TestEventConverter {
         convert_composition_data -> CompositionData,
         convert_drag_data -> DragData,
         convert_focus_data -> FocusData,
-        convert_form_data -> FormData,
         convert_image_data -> ImageData,
         convert_media_data -> MediaData,
         convert_pointer_data -> PointerData,
@@ -114,5 +121,65 @@ impl PointerInteraction for ClickData {
 
     fn trigger_button(&self) -> Option<MouseButton> {
         Some(MouseButton::Primary)
+    }
+}
+
+struct KeyData(Key);
+
+impl ModifiersInteraction for KeyData {
+    fn modifiers(&self) -> Modifiers {
+        Modifiers::empty()
+    }
+}
+
+impl HasKeyboardData for KeyData {
+    fn key(&self) -> Key {
+        self.0.clone()
+    }
+
+    fn code(&self) -> Code {
+        Code::Unidentified
+    }
+
+    fn location(&self) -> Location {
+        Location::Standard
+    }
+
+    fn is_auto_repeating(&self) -> bool {
+        false
+    }
+
+    fn is_composing(&self) -> bool {
+        false
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+struct ValueData(String);
+
+impl HasFileData for ValueData {
+    fn files(&self) -> Vec<FileData> {
+        Vec::new()
+    }
+}
+
+impl HasFormData for ValueData {
+    fn value(&self) -> String {
+        self.0.clone()
+    }
+
+    fn valid(&self) -> bool {
+        true
+    }
+
+    fn values(&self) -> Vec<(String, FormValue)> {
+        Vec::new()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }

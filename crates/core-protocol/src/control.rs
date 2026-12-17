@@ -68,6 +68,10 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_request_key: Option<String>,
     },
+    /// Read an admission receipt from the current daemon without starting a session.
+    LookupCreateTicket {
+        client_request_key: String,
+    },
     PtyInputBytes {
         ticket_id: String,
         raw_bytes: Vec<u8>,

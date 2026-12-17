@@ -93,6 +93,20 @@ fn create_ticket_mode_defaults_to_interactive_and_round_trips_headless() {
 }
 
 #[test]
+fn lookup_create_ticket_round_trips_receipt_key() {
+    assert_message(
+        ClientRequest::LookupCreateTicket {
+            client_request_key: "receipt-key".into(),
+        },
+        json!({
+            "protocol_version": 1,
+            "request": "lookup_create_ticket",
+            "client_request_key": "receipt-key",
+        }),
+    );
+}
+
+#[test]
 fn pty_input_round_trips_non_text_bytes() {
     assert_message(
         ClientRequest::PtyInputBytes {

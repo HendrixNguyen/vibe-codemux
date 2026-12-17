@@ -13,6 +13,8 @@ pub struct FleetUiState {
     /// Starts false, turns true on connect, and returns to false on disconnect
     /// or when the subscriber exits.
     pub daemon_connected: ReadSignal<bool>,
+    /// Advances on disconnect even if the UI renders after a subsequent reconnect.
+    pub(crate) connection_generation: ReadSignal<u64>,
     /// The daemon's count of distinct live worktrees, independent of tickets and filters.
     /// Starts at zero, resets before each connection's replay, and returns to zero
     /// on disconnect or subscriber exit. The first replay event supplies the live count.
@@ -39,6 +41,7 @@ pub fn control_endpoint() -> OsString {
 /// command connection and never retry the submission on reconnect.
 pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
     let mut daemon_connected = use_signal(|| false);
+    let mut connection_generation = use_signal(|| 0_u64);
     let mut active_worktree_count = use_signal(|| 0);
     let mut tickets = use_signal(BTreeMap::new);
 
@@ -70,6 +73,7 @@ pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
                         daemon_connected.set(true);
                     }
                     disconnected @ (Some(Update::Disconnected) | None) => {
+                        *connection_generation.write() += 1;
                         daemon_connected.set(false);
                         set_worktree_count(0);
                         if disconnected.is_none() {
@@ -90,6 +94,7 @@ pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
 
     FleetUiState {
         daemon_connected: daemon_connected.into(),
+        connection_generation: connection_generation.into(),
         active_worktree_count: active_worktree_count.into(),
         tickets: tickets.into(),
     }

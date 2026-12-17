@@ -27,3 +27,19 @@ Keep test fixtures in `tests/` because Tailwind scans `src/` for utility classes
 ```sh
 cargo test --manifest-path crates/ui-app/Cargo.toml --no-default-features --locked --offline --lib --tests
 ```
+
+## Creating a ticket
+
+Start the daemon with `--trusted-repo <repo>` and launch Fleet UI from that repository.
+When the daemon is connected, press `n` or click **+ New Ticket**. Choose a harness,
+an execution mode, and the base branch configured in `.fleet/config.toml`. Enter a
+title and task prompt, then click **Create Ticket**. Interactive PTY uses the
+harness's interactive arguments. Headless Full-Auto uses its headless arguments
+with the task prompt substituted for `{prompt}`. A successful submission selects
+the ticket in the board.
+
+If the reply is lost, the modal lists possible board matches as unconfirmed.
+**Check Status** queries the daemon's receipt by key. A confirmed ticket is
+selected and the modal closes. If the receipt is missing or the UI observes a
+disconnect, check the board and choose **Dismiss** or **Create as New Ticket**.
+Creating again uses a fresh request key.

@@ -145,12 +145,12 @@ async fn read_event(
 }
 
 #[cfg(unix)]
-async fn connect(endpoint: &OsStr) -> io::Result<tokio::net::UnixStream> {
+pub(crate) async fn connect(endpoint: &OsStr) -> io::Result<tokio::net::UnixStream> {
     tokio::net::UnixStream::connect(endpoint).await
 }
 
 #[cfg(windows)]
-async fn connect(endpoint: &OsStr) -> io::Result<NamedPipeClient> {
+pub(crate) async fn connect(endpoint: &OsStr) -> io::Result<NamedPipeClient> {
     if !is_local_pipe_path(endpoint) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -175,7 +175,7 @@ async fn connect(endpoint: &OsStr) -> io::Result<NamedPipeClient> {
 
 /// Match the local pipe name rules in `daemon::local_ipc::windows::Listener::bind`.
 #[cfg(any(windows, test))]
-fn is_local_pipe_path(endpoint: &OsStr) -> bool {
+pub(crate) fn is_local_pipe_path(endpoint: &OsStr) -> bool {
     endpoint
         .to_str()
         .and_then(|path| path.strip_prefix(r"\\.\pipe\"))

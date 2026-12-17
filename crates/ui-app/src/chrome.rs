@@ -92,7 +92,7 @@ impl RepositoryLabel {
     }
 }
 
-fn git_output(dir: Option<&Path>, args: &[&str]) -> Option<String> {
+pub(crate) fn git_output(dir: Option<&Path>, args: &[&str]) -> Option<String> {
     let mut command = Command::new("git");
     if let Some(dir) = dir {
         command.current_dir(dir);

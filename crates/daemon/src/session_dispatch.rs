@@ -127,11 +127,22 @@ async fn run_inner(
                 let Some(request) = request else { break Ok(()); };
                 if request.reply.is_closed() { continue; }
                 match &request.request {
+                    ClientRequest::LookupCreateTicket { client_request_key } => {
+                        let response = if is_valid_request_key(client_request_key) {
+                            receipts.get(client_request_key).map_or(
+                                ControlReply::Error { code: RequestError::NotFound },
+                                |(_, reply)| receipt_reply(reply.as_ref()),
+                            )
+                        } else {
+                            ControlReply::Error { code: RequestError::InvalidRequest }
+                        };
+                        let _ = request.reply.send(response);
+                    }
                     ClientRequest::CreateTicket {
                         title, harness_id, base_branch, parent_id, prompt, mode, client_request_key,
                     } => {
                         if let Some(key) = client_request_key {
-                            if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                            if !is_valid_request_key(key) {
                                 let _ = request.reply.send(ControlReply::Error { code: RequestError::InvalidRequest });
                                 continue;
                             }
@@ -139,7 +150,7 @@ async fn run_inner(
                                 let response = if *original != fingerprint(&request.request) {
                                     ControlReply::Error { code: RequestError::InvalidRequest }
                                 } else {
-                                    response.clone().unwrap_or(ControlReply::Error { code: RequestError::Busy })
+                                    receipt_reply(response.as_ref())
                                 };
                                 let _ = request.reply.send(response);
                                 continue;
@@ -259,6 +270,16 @@ async fn run_inner(
         }
     }
     result
+}
+
+fn is_valid_request_key(key: &str) -> bool {
+    (1..=128).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn receipt_reply(reply: Option<&ControlReply>) -> ControlReply {
+    reply.cloned().unwrap_or(ControlReply::Error {
+        code: RequestError::Busy,
+    })
 }
 
 // Serialization of the typed request has a fixed field order and no map-valued fields.
@@ -456,6 +477,8 @@ mod tests {
             .unwrap()
         }
         assert_eq!(send(&endpoint, &request).await["code"], "busy");
+        let lookup = serde_json::json!({"protocol_version":1,"request":"lookup_create_ticket","client_request_key":"key"});
+        assert_eq!(send(&endpoint, &lookup).await["code"], "busy");
         let mut mismatch = request.clone();
         mismatch["prompt"] = "different".into();
         assert_eq!(send(&endpoint, &mismatch).await["code"], "invalid_request");

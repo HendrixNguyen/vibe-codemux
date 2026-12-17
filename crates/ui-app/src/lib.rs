@@ -1,8 +1,10 @@
 pub mod badges;
 pub mod chrome;
+pub mod create_ticket;
 pub mod fleet_state;
 mod ipc;
 pub mod shell;
+pub mod spawn_modal;
 pub mod ticket_board;
 pub mod ticket_navigation;
 pub mod ticket_row;

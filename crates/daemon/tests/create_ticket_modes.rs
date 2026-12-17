@@ -350,3 +350,42 @@ async fn headless_create_ticket_key_reconciles_dropped_reply_and_rejects_mode_mi
     assert_eq!(fixture.request(&mismatch).await, INVALID_REQUEST);
     fixture.assert_git_counts(1);
 }
+
+#[tokio::test]
+async fn lookup_create_ticket_reads_cached_receipt_and_cannot_create_on_fresh_daemon() {
+    let key = "receipt-key";
+    let lookup = ClientRequest::LookupCreateTicket {
+        client_request_key: key.into(),
+    };
+    {
+        let fixture = Fixture::start(&["-p", "{prompt}"]);
+        let admitted = fixture
+            .request(&create_request(
+                CreateTicketMode::Headless,
+                PROMPT,
+                Some(key),
+            ))
+            .await;
+        assert!(matches!(admitted, ControlReply::Ok { ticket_id: Some(_) }));
+        assert_eq!(fixture.request(&lookup).await, admitted);
+        fixture.assert_git_counts(1);
+    }
+    let fixture = Fixture::start(&["-p", "{prompt}"]);
+    assert_eq!(
+        fixture.request(&lookup).await,
+        ControlReply::Error {
+            code: RequestError::NotFound
+        }
+    );
+    for invalid in ["".into(), "spaces are invalid".into(), "x".repeat(129)] {
+        assert_eq!(
+            fixture
+                .request(&ClientRequest::LookupCreateTicket {
+                    client_request_key: invalid,
+                })
+                .await,
+            INVALID_REQUEST
+        );
+    }
+    fixture.assert_git_counts(0);
+}
