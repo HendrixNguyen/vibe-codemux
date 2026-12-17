@@ -5,7 +5,6 @@ pub mod artifact_writer;
 #[cfg(any(unix, windows))]
 pub mod dependency_reuse;
 pub mod diff_watcher;
-mod harness_config;
 mod lifecycle;
 #[cfg(any(unix, windows))]
 pub mod local_ipc;
@@ -21,7 +20,7 @@ pub mod worktree;
 mod worktree_receipt;
 pub mod worktree_recovery;
 
-pub use harness_config::{HarnessConfigError, load_harnesses};
+pub use core_protocol::{HarnessConfigError, default_profiles, load_harnesses};
 pub use lifecycle::{Lifecycle, Shutdown};
 
 #[cfg(test)]

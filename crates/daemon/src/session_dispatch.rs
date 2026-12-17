@@ -1,7 +1,7 @@
 //! Bounded routing for explicitly configured and newly admitted sessions.
 use std::{collections::HashMap, ffi::OsString, future::Future, io, path::PathBuf};
 
-use core_protocol::{ClientRequest, ControlReply, RequestError};
+use core_protocol::{ClientRequest, ControlReply, CreateTicketMode, RequestError};
 use sha2::{Digest, Sha256};
 use tokio::{
     sync::{mpsc, watch},
@@ -11,7 +11,7 @@ use tokio::{
 use crate::{
     admission::TrustedProject,
     local_ipc::{EventPublisher, RoutedRequest, viewport::ViewportRegistry},
-    ticket_session::{AdmissionSnapshotError, TicketSession},
+    ticket_session::{AdmissionSnapshotError, CreateSessionParams, TicketSession},
 };
 
 pub struct DispatchConfig {
@@ -127,9 +127,22 @@ async fn run_inner(
                 let Some(request) = request else { break Ok(()); };
                 if request.reply.is_closed() { continue; }
                 match &request.request {
-                    ClientRequest::CreateTicket { title, harness_id, base_branch, parent_id, prompt, client_request_key } => {
+                    ClientRequest::LookupCreateTicket { client_request_key } => {
+                        let response = if is_valid_request_key(client_request_key) {
+                            receipts.get(client_request_key).map_or(
+                                ControlReply::Error { code: RequestError::NotFound },
+                                |(_, reply)| receipt_reply(reply.as_ref()),
+                            )
+                        } else {
+                            ControlReply::Error { code: RequestError::InvalidRequest }
+                        };
+                        let _ = request.reply.send(response);
+                    }
+                    ClientRequest::CreateTicket {
+                        title, harness_id, base_branch, parent_id, prompt, mode, client_request_key,
+                    } => {
                         if let Some(key) = client_request_key {
-                            if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                            if !is_valid_request_key(key) {
                                 let _ = request.reply.send(ControlReply::Error { code: RequestError::InvalidRequest });
                                 continue;
                             }
@@ -137,7 +150,7 @@ async fn run_inner(
                                 let response = if *original != fingerprint(&request.request) {
                                     ControlReply::Error { code: RequestError::InvalidRequest }
                                 } else {
-                                    response.clone().unwrap_or(ControlReply::Error { code: RequestError::Busy })
+                                    receipt_reply(response.as_ref())
                                 };
                                 let _ = request.reply.send(response);
                                 continue;
@@ -153,6 +166,7 @@ async fn run_inner(
                             || parent_id.is_some()
                             || prompt.len() > 8192
                             || prompt.contains('\0')
+                            || (*mode == CreateTicketMode::Headless && prompt.trim().is_empty())
                         {
                             Some(RequestError::InvalidRequest)
                         } else if let Some(limit) = limit {
@@ -174,6 +188,7 @@ async fn run_inner(
                             let harness = harness_id.clone();
                             let title = title.clone();
                             let prompt = prompt.clone();
+                            let mode = *mode;
                             let root = worktree_root.clone();
                             let ipc_endpoint = ipc_endpoint.clone();
                             let registry = registry.clone();
@@ -186,7 +201,18 @@ async fn run_inner(
                                 let outcome = if key.is_none() && request.reply.is_closed() {
                                     Err(io::Error::new(io::ErrorKind::Interrupted, "admission requester disconnected").into())
                                 } else {
-                                    TicketSession::provision_and_start(&project, &base, &harness, &title, &prompt, Some(&root), (registry, &events, &ipc_endpoint))
+                                    TicketSession::provision_and_start(
+                                        &project,
+                                        CreateSessionParams {
+                                            base: &base,
+                                            harness: &harness,
+                                            title: &title,
+                                            prompt: &prompt,
+                                            mode,
+                                            root: Some(&root),
+                                        },
+                                        (registry, &events, &ipc_endpoint),
+                                    )
                                 };
                                 (request.reply, key, outcome)
                             });
@@ -246,6 +272,16 @@ async fn run_inner(
     result
 }
 
+fn is_valid_request_key(key: &str) -> bool {
+    (1..=128).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn receipt_reply(reply: Option<&ControlReply>) -> ControlReply {
+    reply.cloned().unwrap_or(ControlReply::Error {
+        code: RequestError::Busy,
+    })
+}
+
 // Serialization of the typed request has a fixed field order and no map-valued fields.
 fn fingerprint(request: &ClientRequest) -> [u8; 32] {
     Sha256::digest(serde_json::to_vec(request).expect("typed request serializes")).into()
@@ -297,7 +333,25 @@ fn add(
 
 #[cfg(test)]
 mod tests {
-    use super::has_capacity;
+    use super::{ClientRequest, fingerprint, has_capacity};
+
+    #[test]
+    fn create_ticket_fingerprint_distinguishes_headless_from_interactive() {
+        let mut wire = serde_json::json!({
+            "request": "create_ticket",
+            "title": "Fixture",
+            "harness_id": "codex",
+            "base_branch": "main",
+            "prompt": "Run the tests.",
+            "client_request_key": "test-key"
+        });
+        let hash = |wire| fingerprint(&serde_json::from_value::<ClientRequest>(wire).unwrap());
+        let default = hash(wire.clone());
+        wire["mode"] = "interactive".into();
+        assert_eq!(hash(wire.clone()), default);
+        wire["mode"] = "headless".into();
+        assert_ne!(hash(wire), default);
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -423,6 +477,8 @@ mod tests {
             .unwrap()
         }
         assert_eq!(send(&endpoint, &request).await["code"], "busy");
+        let lookup = serde_json::json!({"protocol_version":1,"request":"lookup_create_ticket","client_request_key":"key"});
+        assert_eq!(send(&endpoint, &lookup).await["code"], "busy");
         let mut mismatch = request.clone();
         mismatch["prompt"] = "different".into();
         assert_eq!(send(&endpoint, &mismatch).await["code"], "invalid_request");

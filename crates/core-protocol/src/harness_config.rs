@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use core_protocol::{CostTier, HarnessProfile};
+use crate::{CostTier, HarnessProfile};
 use serde::Deserialize;
 
 /// A failure to read or parse a harness configuration file.
@@ -86,7 +86,8 @@ pub fn load_harnesses(
     Ok(profiles)
 }
 
-fn default_profiles() -> BTreeMap<String, HarnessProfile> {
+/// Returns the built-in harness profiles before applying any overrides.
+pub fn default_profiles() -> BTreeMap<String, HarnessProfile> {
     use CostTier::{High, Low, Medium};
 
     [

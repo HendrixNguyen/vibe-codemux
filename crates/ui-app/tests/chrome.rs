@@ -261,6 +261,7 @@ fn chrome_bars_match_48px_and_28px_layout() {
             ..
         },
         TemplateNode::Dynamic { .. },
+        TemplateNode::Dynamic { .. },
     ] = *children
     else {
         panic!("expected header and footer around the main workspace");

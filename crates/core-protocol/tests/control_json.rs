@@ -1,6 +1,8 @@
 use std::fmt::Debug;
 
-use core_protocol::{ClientRequest, ControlMessage, PROTOCOL_VERSION, ServerEvent, TriageAction};
+use core_protocol::{
+    ClientRequest, ControlMessage, CreateTicketMode, PROTOCOL_VERSION, ServerEvent, TriageAction,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -40,12 +42,68 @@ fn create_ticket_preserves_parent_and_accepts_a_root_ticket() {
                 harness_id: "codex".into(),
                 base_branch: "main".into(),
                 prompt: "Run the tests and report the result.".into(),
+                mode: CreateTicketMode::Interactive,
                 parent_id: parent_id.map(str::to_owned),
                 client_request_key: None,
             },
             wire.clone(),
         );
     }
+}
+
+#[test]
+fn create_ticket_mode_defaults_to_interactive_and_round_trips_headless() {
+    let default_wire = json!({
+        "protocol_version": 1,
+        "request": "create_ticket",
+        "title": "Run workspace tests",
+        "harness_id": "codex",
+        "base_branch": "main",
+        "prompt": "Run the tests."
+    });
+    let decode = |wire| serde_json::from_value::<ControlMessage<ClientRequest>>(wire);
+    let default = decode(default_wire.clone()).unwrap();
+    assert!(matches!(
+        default.payload,
+        ClientRequest::CreateTicket {
+            mode: CreateTicketMode::Interactive,
+            ..
+        }
+    ));
+
+    let mut wire = default_wire.clone();
+    wire["mode"] = json!("interactive");
+    let interactive = decode(wire.clone()).unwrap();
+    assert_eq!(interactive, default);
+    assert_eq!(serde_json::to_value(interactive).unwrap(), default_wire);
+
+    wire["mode"] = json!("headless");
+    let headless = decode(wire.clone()).unwrap();
+    assert!(matches!(
+        headless.payload,
+        ClientRequest::CreateTicket {
+            mode: CreateTicketMode::Headless,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(headless).unwrap(), wire);
+
+    wire["mode"] = json!("auto");
+    assert!(decode(wire).is_err());
+}
+
+#[test]
+fn lookup_create_ticket_round_trips_receipt_key() {
+    assert_message(
+        ClientRequest::LookupCreateTicket {
+            client_request_key: "receipt-key".into(),
+        },
+        json!({
+            "protocol_version": 1,
+            "request": "lookup_create_ticket",
+            "client_request_key": "receipt-key",
+        }),
+    );
 }
 
 #[test]
