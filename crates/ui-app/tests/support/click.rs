@@ -7,28 +7,48 @@ use dioxus::html::input_data::{MouseButton, MouseButtonSet};
 use dioxus::html::*;
 
 pub fn click(dom: &VirtualDom, element: ElementId) {
-    set_event_converter(Box::new(ClickConverter));
-    let data = PlatformEventData::new(Box::new(()));
+    dispatch(dom, element, "click", (), true);
+}
+
+pub fn dispatch(
+    dom: &VirtualDom,
+    element: ElementId,
+    name: &str,
+    payload: impl Any,
+    bubbles: bool,
+) -> Event<PlatformEventData> {
+    set_event_converter(Box::new(TestEventConverter));
+    let data = PlatformEventData::new(Box::new(payload));
+    let event = Event::new(Rc::new(data), bubbles);
     dom.runtime()
-        .handle_event("click", Event::new(Rc::new(data), true).into_any(), element);
+        .handle_event(name, event.clone().into_any(), element);
+    event
 }
 
 // The headless build does not enable Dioxus's serialized HTML event converter.
-struct ClickConverter;
+struct TestEventConverter;
 
 macro_rules! unused_events {
     ($($convert:ident -> $data:ty),+ $(,)?) => {
         $(
             fn $convert(&self, _: &PlatformEventData) -> $data {
-                unreachable!("only click events are dispatched by this fixture");
+                unreachable!("event is unsupported by this fixture");
             }
         )+
     };
 }
 
-impl HtmlEventConverter for ClickConverter {
+impl HtmlEventConverter for TestEventConverter {
     fn convert_mouse_data(&self, _: &PlatformEventData) -> MouseData {
         MouseData::new(ClickData)
+    }
+
+    fn convert_keyboard_data(&self, data: &PlatformEventData) -> KeyboardData {
+        data.downcast::<Box<dyn Fn() -> KeyboardData>>().unwrap()()
+    }
+
+    fn convert_mounted_data(&self, data: &PlatformEventData) -> MountedData {
+        data.downcast::<Box<dyn Fn() -> MountedData>>().unwrap()()
     }
 
     unused_events! {
@@ -40,9 +60,7 @@ impl HtmlEventConverter for ClickConverter {
         convert_focus_data -> FocusData,
         convert_form_data -> FormData,
         convert_image_data -> ImageData,
-        convert_keyboard_data -> KeyboardData,
         convert_media_data -> MediaData,
-        convert_mounted_data -> MountedData,
         convert_pointer_data -> PointerData,
         convert_resize_data -> ResizeData,
         convert_scroll_data -> ScrollData,

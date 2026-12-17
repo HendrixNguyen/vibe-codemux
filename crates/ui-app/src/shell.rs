@@ -6,6 +6,8 @@ use dioxus::prelude::*;
 use crate::chrome::{InputMode, RepositoryLabel, StatusFooterBar, TopCommandHeader};
 use crate::fleet_state::{control_endpoint, use_fleet_ui_state};
 use crate::ticket_board::TicketBoard;
+use crate::ticket_navigation::{TextInputFocus, handle_navigation_keydown, reconcile_selection};
+use crate::ticket_row::render_ticket_row;
 
 pub const WINDOW_TITLE: &str = "VibeCode-Mux";
 pub const INITIAL_WINDOW_SIZE: (f64, f64) = (1440.0, 900.0);
@@ -41,11 +43,27 @@ pub fn App() -> Element {
     use_context_provider(|| fleet);
     let input_mode = use_signal(InputMode::default);
     use_context_provider(|| input_mode);
+    let text_input_focused = use_signal(|| false);
+    use_context_provider(|| TextInputFocus(text_input_focused));
     let repository = use_hook(RepositoryLabel::current);
+    let mut visible_tickets = use_signal(Vec::<String>::new);
     let mut selected_ticket = use_signal(|| None::<String>);
+    let can_navigate = use_memo(move || !visible_tickets.read().is_empty());
 
     rsx! {
         div { class: "{SHELL_CLASS}",
+            onkeydown: move |event: KeyboardEvent| {
+                let visible = visible_tickets.peek();
+                let current = selected_ticket.peek().clone();
+                handle_navigation_keydown(
+                    &event,
+                    &visible,
+                    current.as_deref(),
+                    selected_ticket,
+                    input_mode(),
+                    text_input_focused(),
+                );
+            },
             TopCommandHeader {
                 repository,
                 connected: (fleet.daemon_connected)(),
@@ -54,14 +72,28 @@ pub fn App() -> Element {
             main {
                 id: "workspace-shell",
                 aria_label: "Fleet workspace",
-                class: "relative flex min-h-0 flex-1",
+                class: "relative flex min-h-0 flex-1 outline-none",
+                tabindex: "-1",
+                onmounted: move |event| {
+                    let element = event.data();
+                    spawn(async move {
+                        let _ = element.set_focus(true).await;
+                    });
+                },
                 TicketBoard {
                     tickets: fleet.tickets,
                     selected_ticket,
                     on_select: move |id| selected_ticket.set(Some(id)),
+                    on_visible_change: move |ids: Vec<String>| {
+                        reconcile_selection(&ids, selected_ticket);
+                        if *visible_tickets.peek() != ids {
+                            visible_tickets.set(ids);
+                        }
+                    },
+                    render_row: Some(Callback::new(render_ticket_row)),
                 }
             }
-            StatusFooterBar { mode: input_mode(), can_navigate: false, can_create: false }
+            StatusFooterBar { mode: input_mode(), can_navigate: can_navigate(), can_create: false }
         }
     }
 }
