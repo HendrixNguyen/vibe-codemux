@@ -33,6 +33,24 @@ impl<T> ControlMessage<T> {
     }
 }
 
+/// Execution mode for a newly created ticket session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreateTicketMode {
+    /// Launch the harness with its interactive arguments.
+    #[default]
+    Interactive,
+    /// Launch the harness with its headless arguments and substitute the prompt.
+    Headless,
+}
+
+impl CreateTicketMode {
+    /// Whether this mode can be omitted from the wire representation.
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Interactive)
+    }
+}
+
 /// Control requests sent to the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case")]
@@ -42,6 +60,8 @@ pub enum ClientRequest {
         harness_id: String,
         base_branch: String,
         prompt: String,
+        #[serde(default, skip_serializing_if = "CreateTicketMode::is_default")]
+        mode: CreateTicketMode,
         #[serde(skip_serializing_if = "Option::is_none")]
         parent_id: Option<String>,
         /// Optional opaque process-local admission reconciliation key.

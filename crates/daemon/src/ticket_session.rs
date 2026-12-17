@@ -1,4 +1,4 @@
-//! Owns the lifetime of one explicitly configured interactive ticket.
+//! Owns the lifetime of one interactive or headless ticket session.
 
 mod hooks;
 mod lanes;
@@ -17,8 +17,8 @@ use crate::local_ipc::viewport::{ViewportInput, ViewportRegistry};
 use crate::local_ipc::{EventPublisher, RoutedRequest};
 use crate::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
 use core_protocol::{
-    ClientRequest, ControlReply, HookEvent, MAX_HOOK_REASON_BYTES, RequestError, ServerEvent,
-    TaskTicket, TicketDiff, TriageAction,
+    ClientRequest, ControlReply, CreateTicketMode, HarnessProfile, HookEvent,
+    MAX_HOOK_REASON_BYTES, RequestError, ServerEvent, TaskTicket, TicketDiff, TriageAction,
 };
 use lanes::Lanes;
 use state_engine::TerminalViewport;
@@ -58,6 +58,15 @@ pub struct SessionOptions {
     pub harness: String,
 }
 
+pub struct CreateSessionParams<'a> {
+    pub base: &'a str,
+    pub harness: &'a str,
+    pub title: &'a str,
+    pub prompt: &'a str,
+    pub mode: CreateTicketMode,
+    pub root: Option<&'a Path>,
+}
+
 pub struct TicketSession {
     ticket: String,
     pty: PtySession,
@@ -80,14 +89,18 @@ impl TicketSession {
     /// Construct a real session under the trusted provisioning rollback guard.
     pub fn provision_and_start(
         project: &crate::admission::TrustedProject,
-        base: &str,
-        harness: &str,
-        title: &str,
-        prompt: &str,
-        root: Option<&Path>,
+        params: CreateSessionParams<'_>,
         launch: (ViewportRegistry, &EventPublisher, &OsStr),
     ) -> Result<crate::admission::Admission<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let (registry, events, ipc_endpoint) = launch;
+        let CreateSessionParams {
+            base,
+            harness,
+            title,
+            prompt,
+            mode,
+            root,
+        } = params;
         let admission = project.provision_and_start(
             base,
             harness,
@@ -114,6 +127,7 @@ impl TicketSession {
                     registry.clone(),
                     ipc_endpoint,
                     Some(prompt),
+                    mode,
                 )?;
                 session.watcher = Some(watcher);
                 session.updates = Some(updates);
@@ -168,7 +182,13 @@ impl TicketSession {
         registry: ViewportRegistry,
         ipc_endpoint: &OsStr,
     ) -> io::Result<Self> {
-        Self::start_with_prompt(options, registry, ipc_endpoint, None)
+        Self::start_with_prompt(
+            options,
+            registry,
+            ipc_endpoint,
+            None,
+            CreateTicketMode::Interactive,
+        )
     }
 
     fn start_with_prompt(
@@ -176,6 +196,7 @@ impl TicketSession {
         registry: ViewportRegistry,
         ipc_endpoint: &OsStr,
         prompt: Option<&str>,
+        mode: CreateTicketMode,
     ) -> io::Result<Self> {
         let workspace = options.workspace.canonicalize()?;
         if !workspace.is_dir() {
@@ -201,20 +222,8 @@ impl TicketSession {
             &options.harness,
             harness.prompt_patterns.as_deref(),
         )?;
-        let mut command = PtyCommand::new(&harness.binary);
-        let hook_config = hooks::configure(
-            &mut command,
-            &options.harness,
-            &harness.interactive_args,
-            ipc_endpoint,
-            &workspace,
-            &options.ticket,
-        )?;
-        command.args(&harness.interactive_args);
-        if let Some(prompt) = prompt {
-            command.env("FLEET_CREATE_PROMPT", prompt);
-        }
-        set_workspace(&mut command, &workspace);
+        let (command, hook_config) =
+            prepare_command(options, &workspace, harness, ipc_endpoint, mode, prompt)?;
         let size = PtySize::default();
         let viewport = registry.register(&options.ticket, size.rows, size.cols)?;
         let (exit, exits) = mpsc::unbounded_channel();
@@ -653,6 +662,66 @@ fn check_shutdown(event: PtyExitEvent) -> io::Result<()> {
     Ok(())
 }
 
+fn resolve_launch_args<'a>(
+    profile: &'a HarnessProfile,
+    mode: CreateTicketMode,
+    prompt: Option<&str>,
+) -> io::Result<(&'a [String], Vec<String>)> {
+    match mode {
+        CreateTicketMode::Interactive => {
+            Ok((&profile.interactive_args, profile.interactive_args.clone()))
+        }
+        CreateTicketMode::Headless => {
+            let template = &profile.headless_args;
+            if template.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "harness does not define headless_args",
+                ));
+            }
+            let prompt = prompt
+                .filter(|prompt| !prompt.trim().is_empty())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "headless mode requires a non-empty prompt",
+                    )
+                })?;
+            let args = template
+                .iter()
+                .map(|arg| arg.replace("{prompt}", prompt))
+                .collect();
+            Ok((template, args))
+        }
+    }
+}
+
+fn prepare_command(
+    options: &SessionOptions,
+    workspace: &Path,
+    profile: &HarnessProfile,
+    ipc_endpoint: &OsStr,
+    mode: CreateTicketMode,
+    prompt: Option<&str>,
+) -> io::Result<(PtyCommand, Option<hooks::HookConfigGuard>)> {
+    let (template_args, launch_args) = resolve_launch_args(profile, mode, prompt)?;
+    let mut command = PtyCommand::new(&profile.binary);
+    let hook_config = hooks::configure(
+        &mut command,
+        &options.harness,
+        template_args,
+        ipc_endpoint,
+        workspace,
+        &options.ticket,
+    )?;
+    command.args(&launch_args);
+    if let Some(prompt) = prompt {
+        command.env("FLEET_CREATE_PROMPT", prompt);
+    }
+    set_workspace(&mut command, workspace);
+    Ok((command, hook_config))
+}
+
 fn set_workspace(command: &mut PtyCommand, workspace: &Path) {
     #[cfg(unix)]
     command.current_dir(workspace);
@@ -660,12 +729,86 @@ fn set_workspace(command: &mut PtyCommand, workspace: &Path) {
     command.cwd(workspace);
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::local_ipc::IpcServer;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[test]
+    fn resolve_interactive_args_without_substituting() {
+        let mut profile = core_protocol::default_profiles().remove("codex").unwrap();
+        profile.interactive_args = vec!["--interactive".into(), "{prompt}".into()];
+        let (template, args) =
+            resolve_launch_args(&profile, CreateTicketMode::Interactive, Some("task")).unwrap();
+        assert_eq!(template, profile.interactive_args);
+        assert_eq!(args, profile.interactive_args);
+    }
+
+    #[test]
+    fn resolve_headless_prompt_once_per_argument() {
+        let mut profile = core_protocol::default_profiles()
+            .remove("claude-code")
+            .unwrap();
+        profile.headless_args.push("--prompt={prompt}".into());
+        let prompt = "  fix \"q\" & $HOME $(id); 'quoted' {prompt}\nline2  ";
+        let (template, args) =
+            resolve_launch_args(&profile, CreateTicketMode::Headless, Some(prompt)).unwrap();
+        assert_eq!(template, ["-p", "{prompt}", "--prompt={prompt}"]);
+        assert_eq!(
+            args,
+            ["-p".to_owned(), prompt.into(), format!("--prompt={prompt}")]
+        );
+    }
+
+    #[test]
+    fn reject_headless_without_args_or_a_nonblank_prompt() {
+        let mut profile = core_protocol::default_profiles().remove("codex").unwrap();
+        for prompt in [None, Some(" \t\n")] {
+            let error =
+                resolve_launch_args(&profile, CreateTicketMode::Headless, prompt).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        profile.headless_args.clear();
+        let error =
+            resolve_launch_args(&profile, CreateTicketMode::Headless, Some("task")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_settings_like_headless_prompt_preserves_managed_claude_hooks() {
+        let workspace = tempfile::tempdir().unwrap();
+        let options = SessionOptions {
+            workspace: workspace.path().into(),
+            ticket: "T-1".into(),
+            harness: "claude-code".into(),
+        };
+        let profiles = core_protocol::default_profiles();
+        for prompt in ["--settings", "--settings=other.json"] {
+            let (command, _) = prepare_command(
+                &options,
+                workspace.path(),
+                &profiles["claude-code"],
+                OsStr::new("endpoint"),
+                CreateTicketMode::Headless,
+                Some(prompt),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            let args: Vec<_> = command.get_args().collect();
+            #[cfg(windows)]
+            let args = &command.get_argv()[1..];
+            assert_eq!(args[0], "--settings");
+            let settings: serde_json::Value =
+                serde_json::from_str(args[1].to_str().unwrap()).unwrap();
+            assert!(settings["hooks"]["PreToolUse"].is_array());
+            assert_eq!(args[2..], ["-p", prompt]);
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn partial_approval_delivery_does_not_resume_or_retry() {
         let dir = tempfile::Builder::new()

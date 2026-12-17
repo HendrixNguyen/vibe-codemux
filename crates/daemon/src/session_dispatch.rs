@@ -1,7 +1,7 @@
 //! Bounded routing for explicitly configured and newly admitted sessions.
 use std::{collections::HashMap, ffi::OsString, future::Future, io, path::PathBuf};
 
-use core_protocol::{ClientRequest, ControlReply, RequestError};
+use core_protocol::{ClientRequest, ControlReply, CreateTicketMode, RequestError};
 use sha2::{Digest, Sha256};
 use tokio::{
     sync::{mpsc, watch},
@@ -11,7 +11,7 @@ use tokio::{
 use crate::{
     admission::TrustedProject,
     local_ipc::{EventPublisher, RoutedRequest, viewport::ViewportRegistry},
-    ticket_session::{AdmissionSnapshotError, TicketSession},
+    ticket_session::{AdmissionSnapshotError, CreateSessionParams, TicketSession},
 };
 
 pub struct DispatchConfig {
@@ -127,7 +127,9 @@ async fn run_inner(
                 let Some(request) = request else { break Ok(()); };
                 if request.reply.is_closed() { continue; }
                 match &request.request {
-                    ClientRequest::CreateTicket { title, harness_id, base_branch, parent_id, prompt, client_request_key } => {
+                    ClientRequest::CreateTicket {
+                        title, harness_id, base_branch, parent_id, prompt, mode, client_request_key,
+                    } => {
                         if let Some(key) = client_request_key {
                             if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_graphic()) {
                                 let _ = request.reply.send(ControlReply::Error { code: RequestError::InvalidRequest });
@@ -153,6 +155,7 @@ async fn run_inner(
                             || parent_id.is_some()
                             || prompt.len() > 8192
                             || prompt.contains('\0')
+                            || (*mode == CreateTicketMode::Headless && prompt.trim().is_empty())
                         {
                             Some(RequestError::InvalidRequest)
                         } else if let Some(limit) = limit {
@@ -174,6 +177,7 @@ async fn run_inner(
                             let harness = harness_id.clone();
                             let title = title.clone();
                             let prompt = prompt.clone();
+                            let mode = *mode;
                             let root = worktree_root.clone();
                             let ipc_endpoint = ipc_endpoint.clone();
                             let registry = registry.clone();
@@ -186,7 +190,18 @@ async fn run_inner(
                                 let outcome = if key.is_none() && request.reply.is_closed() {
                                     Err(io::Error::new(io::ErrorKind::Interrupted, "admission requester disconnected").into())
                                 } else {
-                                    TicketSession::provision_and_start(&project, &base, &harness, &title, &prompt, Some(&root), (registry, &events, &ipc_endpoint))
+                                    TicketSession::provision_and_start(
+                                        &project,
+                                        CreateSessionParams {
+                                            base: &base,
+                                            harness: &harness,
+                                            title: &title,
+                                            prompt: &prompt,
+                                            mode,
+                                            root: Some(&root),
+                                        },
+                                        (registry, &events, &ipc_endpoint),
+                                    )
                                 };
                                 (request.reply, key, outcome)
                             });
@@ -297,7 +312,25 @@ fn add(
 
 #[cfg(test)]
 mod tests {
-    use super::has_capacity;
+    use super::{ClientRequest, fingerprint, has_capacity};
+
+    #[test]
+    fn create_ticket_fingerprint_distinguishes_headless_from_interactive() {
+        let mut wire = serde_json::json!({
+            "request": "create_ticket",
+            "title": "Fixture",
+            "harness_id": "codex",
+            "base_branch": "main",
+            "prompt": "Run the tests.",
+            "client_request_key": "test-key"
+        });
+        let hash = |wire| fingerprint(&serde_json::from_value::<ClientRequest>(wire).unwrap());
+        let default = hash(wire.clone());
+        wire["mode"] = "interactive".into();
+        assert_eq!(hash(wire.clone()), default);
+        wire["mode"] = "headless".into();
+        assert_ne!(hash(wire), default);
+    }
 
     #[cfg(unix)]
     #[tokio::test]
