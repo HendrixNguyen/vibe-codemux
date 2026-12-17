@@ -1,0 +1,189 @@
+use std::path::Path;
+use std::process::Command;
+
+use dioxus::prelude::*;
+
+pub const TOP_HEADER_CLASS: &str =
+    "flex h-12 shrink-0 items-center gap-3 border-b border-zinc-800 bg-zinc-900/90 px-4";
+pub const STATUS_FOOTER_CLASS: &str = "flex h-7 shrink-0 items-center gap-4 border-t border-zinc-800 bg-zinc-900/90 px-4 text-xs text-zinc-400";
+pub const NEW_TICKET_BUTTON_CLASS: &str = "shrink-0 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50";
+pub const CONNECTED_COLOR_CLASS: &str = "text-emerald-300";
+pub const DISCONNECTED_COLOR_CLASS: &str = "text-zinc-400";
+
+pub const CONNECTION_PILL_CLASS: &str =
+    "flex shrink-0 items-center gap-2 rounded-md border border-zinc-800 px-2.5 py-1 text-xs";
+pub const CONNECTION_DOT_CLASS: &str = "h-1.5 w-1.5 rounded-full bg-current";
+pub const WORKTREE_COUNT_CLASS: &str = "border-l border-zinc-800 pl-2 tabular-nums text-zinc-300";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputMode {
+    /// Global navigation (`j`/`k`) and ticket creation (`n`) hotkeys are active.
+    #[default]
+    Normal,
+    /// A modal dialog holds focus and suppresses global board hotkeys.
+    ModalOpen,
+}
+
+impl InputMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal mode",
+            Self::ModalOpen => "Modal open",
+        }
+    }
+}
+
+pub fn footer_hints(
+    mode: InputMode,
+    can_navigate: bool,
+    can_create: bool,
+) -> Vec<(&'static str, &'static str)> {
+    match mode {
+        InputMode::Normal => {
+            let mut hints = Vec::new();
+            if can_navigate {
+                hints.push(("j / k", "Navigate"));
+            }
+            if can_create {
+                hints.push(("n", "New ticket"));
+            }
+            hints
+        }
+        InputMode::ModalOpen => vec![("Esc", "Close")],
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepositoryLabel {
+    name: String,
+    branch: Option<String>,
+}
+
+impl RepositoryLabel {
+    pub fn new(name: impl Into<String>, branch: Option<String>) -> Self {
+        Self {
+            name: name.into(),
+            branch,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
+    pub fn current() -> Option<Self> {
+        Self::resolve(None)
+    }
+
+    pub fn from_dir(dir: &Path) -> Option<Self> {
+        Self::resolve(Some(dir))
+    }
+
+    fn resolve(dir: Option<&Path>) -> Option<Self> {
+        let root = git_output(dir, &["rev-parse", "--show-toplevel"])?;
+        let name = Path::new(&root).file_name()?.to_string_lossy();
+        let branch = git_output(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .or_else(|| git_output(dir, &["rev-parse", "--short", "HEAD"]));
+        Some(Self::new(name, branch))
+    }
+}
+
+fn git_output(dir: Option<&Path>, args: &[&str]) -> Option<String> {
+    let mut command = Command::new("git");
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command.args(args).output().ok()?;
+    let value = String::from_utf8(output.stdout).ok()?;
+    let value = value.trim();
+    (output.status.success() && !value.is_empty()).then(|| value.to_owned())
+}
+
+pub fn worktree_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 worktree".into()
+    } else {
+        format!("{count} worktrees")
+    }
+}
+
+#[component]
+pub fn DaemonConnectionPill(connected: bool, active_worktrees: usize) -> Element {
+    let (label, color) = if connected {
+        ("Daemon connected", CONNECTED_COLOR_CLASS)
+    } else {
+        ("Daemon disconnected", DISCONNECTED_COLOR_CLASS)
+    };
+    rsx! {
+        div { role: "status", class: "{CONNECTION_PILL_CLASS}",
+            span { aria_hidden: "true", class: "{CONNECTION_DOT_CLASS} {color}" }
+            span { class: "{color}", "{label}" }
+            if connected {
+                span { class: "{WORKTREE_COUNT_CLASS}", "{worktree_count_label(active_worktrees)}" }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn TopCommandHeader(
+    repository: Option<RepositoryLabel>,
+    connected: bool,
+    active_worktrees: usize,
+    on_new_ticket: Option<EventHandler<MouseEvent>>,
+) -> Element {
+    let no_repository = "No repository";
+    let button_label = "+ New Ticket";
+    let new_ticket_handler = on_new_ticket.filter(|_| connected);
+    rsx! {
+        header { class: "{TOP_HEADER_CLASS}",
+            div { class: "flex min-w-0 grow items-center gap-2",
+                if let Some(repository) = repository {
+                    span { class: "truncate rounded-md bg-zinc-800 px-2 py-1 text-xs", title: "{repository.name()}", "{repository.name()}" }
+                    if let Some(branch) = repository.branch() {
+                        span { class: "truncate rounded-md bg-zinc-800 px-2 py-1 font-mono text-xs", title: "{branch}", "{branch}" }
+                    }
+                } else {
+                    span { class: "truncate text-xs text-zinc-400", "{no_repository}" }
+                }
+            }
+            DaemonConnectionPill { connected, active_worktrees }
+            button {
+                r#type: "button",
+                class: "{NEW_TICKET_BUTTON_CLASS}",
+                disabled: new_ticket_handler.is_none(),
+                onclick: move |event| {
+                    if let Some(open) = new_ticket_handler {
+                        open.call(event);
+                    }
+                },
+                "{button_label}"
+            }
+        }
+    }
+}
+
+#[component]
+pub fn StatusFooterBar(mode: InputMode, can_navigate: bool, can_create: bool) -> Element {
+    rsx! {
+        footer { class: "{STATUS_FOOTER_CLASS}",
+            span { class: "font-medium text-zinc-300", "{mode.label()}" }
+            for (keys, action) in footer_hints(mode, can_navigate, can_create) {
+                span {
+                    kbd { class: "font-mono", "{keys}" }
+                    " {action}"
+                }
+            }
+        }
+    }
+}

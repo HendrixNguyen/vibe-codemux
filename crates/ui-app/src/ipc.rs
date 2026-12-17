@@ -58,6 +58,7 @@ impl Backoff {
 pub(crate) enum Update {
     Connected,
     Disconnected,
+    ActiveWorktreeCount(usize),
     Ticket(Box<TaskTicket>),
 }
 
@@ -93,14 +94,15 @@ async fn listen(endpoint: &OsStr, updates: &mpsc::Sender<Update>) {
             let mut reader = BufReader::new(stream);
             let mut frame = Vec::new();
             while let Ok(Some(event)) = read_event(&mut reader, &mut frame).await {
-                // Workers may exit without changing lanes. TicketUpdated is
-                // the authoritative payload for UI rows, including on replay.
-                if let ServerEvent::TicketUpdated { ticket } = event
-                    && updates
-                        .send(Update::Ticket(Box::new(ticket)))
-                        .await
-                        .is_err()
-                {
+                let update = match event {
+                    ServerEvent::TicketUpdated { ticket } => Update::Ticket(Box::new(ticket)),
+                    ServerEvent::ActiveWorktreeCount { count } => {
+                        Update::ActiveWorktreeCount(count)
+                    }
+                    // Workers may exit without changing the last ticket snapshot.
+                    ServerEvent::PtyExited { .. } => continue,
+                };
+                if updates.send(update).await.is_err() {
                     return;
                 }
             }

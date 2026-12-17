@@ -1,81 +1,20 @@
 use std::collections::BTreeMap;
 
-use core_protocol::{PtyExitOutcome, TicketDiff, TicketLane, TicketTelemetry};
-use daemon::local_ipc::{EventPublisher, IpcServer, RoutedRequest};
+use core_protocol::{PtyExitOutcome, TicketLane};
+use daemon::local_ipc::EventPublisher;
 use dioxus::prelude::ReadableExt;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::*;
 
-const DEADLINE: Duration = Duration::from_secs(10);
+#[path = "../../tests/support/ipc.rs"]
+mod fixtures;
 
-fn ticket(number: usize, lane: TicketLane) -> TaskTicket {
-    TaskTicket {
-        id: format!("T-{number:03}"),
-        title: format!("Ticket {number}"),
-        harness_id: "codex".into(),
-        branch_name: format!("work/{number}"),
-        parent_id: None,
-        worktree_path: None,
-        lane,
-        diff: TicketDiff {
-            added: 0,
-            removed: 0,
-            files_changed: 0,
-        },
-        telemetry: TicketTelemetry {
-            cost_usd: 0.0,
-            cache_hit_ratio: 0.0,
-        },
-    }
-}
-
-struct TestServer {
-    events: EventPublisher,
-    stop: oneshot::Sender<()>,
-    task: JoinHandle<io::Result<()>>,
-    requests: mpsc::Receiver<RoutedRequest>,
-}
-
-impl TestServer {
-    /// Stop the daemon and check that the subscriber sent no control requests.
-    async fn shutdown(mut self) {
-        self.stop.send(()).unwrap();
-        timeout(DEADLINE, self.task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(
-            self.requests.try_recv().is_err(),
-            "UI subscriber must never send a control request"
-        );
-    }
-}
-
-fn start_server(endpoint: &OsStr, seed: impl FnOnce(&EventPublisher)) -> TestServer {
-    let server = IpcServer::bind(endpoint).unwrap();
-    let events = server.publisher();
-    seed(&events);
-    let (stop, stopped) = oneshot::channel();
-    let (requests_tx, requests) = mpsc::channel(1);
-    let shutdown = async {
-        let _ = stopped.await;
-    };
-    let task = tokio::spawn(server.run_with_requests(shutdown, Some(requests_tx)));
-    TestServer {
-        events,
-        stop,
-        task,
-        requests,
-    }
-}
+use fixtures::{DEADLINE, private_endpoint, start_server, ticket};
 
 async fn next(receiver: &mut mpsc::Receiver<Update>) -> Update {
     timeout(DEADLINE, receiver.recv())
@@ -87,6 +26,10 @@ async fn next(receiver: &mut mpsc::Receiver<Update>) -> Update {
 async fn snapshot(receiver: &mut mpsc::Receiver<Update>) -> BTreeMap<String, TaskTicket> {
     let mut result = BTreeMap::new();
     assert!(matches!(next(receiver).await, Update::Connected));
+    assert!(matches!(
+        next(receiver).await,
+        Update::ActiveWorktreeCount(0)
+    ));
     for _ in 0..65 {
         let Update::Ticket(ticket) = next(receiver).await else {
             panic!("daemon disconnected during replay");
@@ -115,27 +58,6 @@ fn working_ticket(number: usize) -> TaskTicket {
             activity_summary: None,
         },
     )
-}
-
-fn private_endpoint() -> (tempfile::TempDir, OsString) {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("afm27-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    let temp = builder.tempdir().unwrap();
-    #[cfg(unix)]
-    let endpoint = temp.path().join("ipc.sock").into_os_string();
-    #[cfg(windows)]
-    let endpoint: OsString = format!(
-        r"\\.\pipe\afm27-{}-{}",
-        std::process::id(),
-        temp.path().file_name().unwrap().to_string_lossy()
-    )
-    .into();
-    (temp, endpoint)
 }
 
 #[cfg(unix)]

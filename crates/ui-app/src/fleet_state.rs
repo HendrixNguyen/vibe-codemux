@@ -13,6 +13,10 @@ pub struct FleetUiState {
     /// Starts false, turns true on connect, and returns to false on disconnect
     /// or when the subscriber exits.
     pub daemon_connected: ReadSignal<bool>,
+    /// The daemon's count of distinct live worktrees, independent of tickets and filters.
+    /// Starts at zero, resets before each connection's replay, and returns to zero
+    /// on disconnect or subscriber exit. The first replay event supplies the live count.
+    pub active_worktree_count: ReadSignal<usize>,
     /// The latest ticket for each `TaskTicket::id`, in lexicographic ID order.
     /// Each changed `TicketUpdated` payload replaces its entry by ID.
     /// Identical payloads leave the signal untouched.
@@ -35,6 +39,7 @@ pub fn control_endpoint() -> OsString {
 /// command connection and never retry the submission on reconnect.
 pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
     let mut daemon_connected = use_signal(|| false);
+    let mut active_worktree_count = use_signal(|| 0);
     let mut tickets = use_signal(BTreeMap::new);
 
     use_coroutine(move |_: UnboundedReceiver<()>| {
@@ -47,19 +52,32 @@ pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
                     return;
                 }
             };
-            while let Some(update) = updates.recv().await {
-                match update {
-                    Update::Connected => {
+            let mut set_worktree_count = |count| {
+                if *active_worktree_count.peek() != count {
+                    active_worktree_count.set(count);
+                }
+            };
+            loop {
+                match updates.recv().await {
+                    Some(Update::Connected) => {
                         // The wire replays retained tickets without removals.
                         // Start fresh on each connection so expired IDs cannot
                         // linger when the daemon's replay set shrinks.
                         if !tickets.peek().is_empty() {
                             tickets.write().clear();
                         }
+                        set_worktree_count(0);
                         daemon_connected.set(true);
                     }
-                    Update::Disconnected => daemon_connected.set(false),
-                    Update::Ticket(ticket) => {
+                    disconnected @ (Some(Update::Disconnected) | None) => {
+                        daemon_connected.set(false);
+                        set_worktree_count(0);
+                        if disconnected.is_none() {
+                            break;
+                        }
+                    }
+                    Some(Update::ActiveWorktreeCount(count)) => set_worktree_count(count),
+                    Some(Update::Ticket(ticket)) => {
                         let ticket = *ticket;
                         if tickets.peek().get(&ticket.id) != Some(&ticket) {
                             tickets.write().insert(ticket.id.clone(), ticket);
@@ -67,12 +85,12 @@ pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
                     }
                 }
             }
-            daemon_connected.set(false);
         }
     });
 
     FleetUiState {
         daemon_connected: daemon_connected.into(),
+        active_worktree_count: active_worktree_count.into(),
         tickets: tickets.into(),
     }
 }
