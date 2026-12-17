@@ -4,6 +4,8 @@ pub mod fleet_state;
 mod ipc;
 pub mod shell;
 pub mod ticket_board;
+pub mod ticket_navigation;
+pub mod ticket_row;
 
 pub use shell::{
     App, ControlEndpoint, INITIAL_WINDOW_SIZE, MIN_WINDOW_SIZE, SHELL_CLASS, WINDOW_TITLE, styles,

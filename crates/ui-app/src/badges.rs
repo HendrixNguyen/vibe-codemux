@@ -4,6 +4,8 @@ use dioxus::prelude::*;
 pub const BADGE: &str = "inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-medium";
 pub const NEUTRAL: &str = "bg-zinc-700/40 text-zinc-200 border-zinc-600/40";
 pub const FAILED_TEXT: &str = "text-rose-300";
+pub const DIFF_ADDED_TEXT: &str = "text-emerald-300";
+pub const DIFF_REMOVED_TEXT: &str = FAILED_TEXT;
 const PULSE_DOT: &str = "h-2 w-2 rounded-full bg-current motion-safe:animate-pulse";
 const SPIN_RING: &str =
     "h-2.5 w-2.5 rounded-full border border-current border-r-transparent motion-safe:animate-spin";
