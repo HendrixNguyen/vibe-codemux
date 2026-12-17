@@ -5,6 +5,7 @@ use dioxus::prelude::*;
 
 use crate::chrome::{InputMode, RepositoryLabel, StatusFooterBar, TopCommandHeader};
 use crate::fleet_state::{control_endpoint, use_fleet_ui_state};
+use crate::ticket_board::TicketBoard;
 
 pub const WINDOW_TITLE: &str = "VibeCode-Mux";
 pub const INITIAL_WINDOW_SIZE: (f64, f64) = (1440.0, 900.0);
@@ -41,6 +42,7 @@ pub fn App() -> Element {
     let input_mode = use_signal(InputMode::default);
     use_context_provider(|| input_mode);
     let repository = use_hook(RepositoryLabel::current);
+    let mut selected_ticket = use_signal(|| None::<String>);
 
     rsx! {
         div { class: "{SHELL_CLASS}",
@@ -53,7 +55,11 @@ pub fn App() -> Element {
                 id: "workspace-shell",
                 aria_label: "Fleet workspace",
                 class: "relative flex min-h-0 flex-1",
-                h1 { class: "px-4 py-3 text-sm font-semibold", "{WINDOW_TITLE}" }
+                TicketBoard {
+                    tickets: fleet.tickets,
+                    selected_ticket,
+                    on_select: move |id| selected_ticket.set(Some(id)),
+                }
             }
             StatusFooterBar { mode: input_mode(), can_navigate: false, can_create: false }
         }

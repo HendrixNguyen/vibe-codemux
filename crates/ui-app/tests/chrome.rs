@@ -25,7 +25,7 @@ use ui_app::chrome::{
     worktree_count_label,
 };
 use ui_app::fleet_state::FleetUiState;
-use ui_app::{App, ControlEndpoint, WINDOW_TITLE};
+use ui_app::{App, ControlEndpoint};
 
 use fixtures::{DEADLINE, private_endpoint, start_server, ticket};
 use support::render;
@@ -255,13 +255,17 @@ fn chrome_bars_match_48px_and_28px_layout() {
     let [
         TemplateNode::Dynamic { .. },
         TemplateNode::Element {
-            tag: "main", attrs, ..
+            tag: "main",
+            attrs,
+            children: main_children,
+            ..
         },
         TemplateNode::Dynamic { .. },
     ] = *children
     else {
         panic!("expected header and footer around the main workspace");
     };
+    assert!(matches!(*main_children, [TemplateNode::Dynamic { .. }]));
     assert!(attrs.iter().any(|attr| matches!(
         attr,
         TemplateAttribute::Static {
@@ -274,7 +278,7 @@ fn chrome_bars_match_48px_and_28px_layout() {
         edits
             .iter()
             .filter_map(text_edit)
-            .any(|text| text == WINDOW_TITLE)
+            .any(|text| text.trim() == "Needs You")
     );
 
     for (class, height, border) in [
