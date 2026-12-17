@@ -1,3 +1,5 @@
+#[path = "support/css.rs"]
+mod css;
 mod support;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -5,15 +7,14 @@ use dioxus::core::VirtualDom;
 use ui_app::badges::{BADGE, Indicator, LaneBadgeKind, NEUTRAL, harness_style};
 use ui_app::{App, INITIAL_WINDOW_SIZE, MIN_WINDOW_SIZE, SHELL_CLASS, WINDOW_TITLE, styles};
 
+use css::FLEET_CSS;
 use support::render;
-
-const FLEET_CSS: &str = include_str!("../assets/fleet.css");
 
 #[test]
 fn app_shell_renders_dark_canvas_and_title() {
     let (classes, texts) = render(VirtualDom::new(App));
-    assert_eq!(classes, [SHELL_CLASS]);
-    assert_eq!(texts, ["VibeCode-Mux"]);
+    assert_eq!(classes.first().map(String::as_str), Some(SHELL_CLASS));
+    assert!(texts.iter().any(|text| text == "VibeCode-Mux"));
 
     for token in [
         "bg-zinc-950",
@@ -78,18 +79,7 @@ fn fleet_css_covers_every_token_class() {
         .chain(harness_colors)
         .flat_map(str::split_whitespace)
     {
-        let mut selector = String::from(".");
-        for character in class.chars() {
-            if matches!(character, '/' | ':' | '.' | '[' | ']') {
-                selector.push('\\');
-            }
-            selector.push(character);
-        }
-        selector.push('{');
-        assert!(
-            FLEET_CSS.contains(&selector),
-            "missing selector for {class}"
-        );
+        css::assert_class(class);
     }
 
     assert!(FLEET_CSS.contains("color-scheme:dark"));

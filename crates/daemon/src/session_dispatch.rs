@@ -429,12 +429,19 @@ mod tests {
         release_tx.send(()).unwrap();
         // Wait for the worker's published ticket, not a guessed admission duration.
         let mut subscriber = BufReader::new(UnixStream::connect(&endpoint).await.unwrap());
-        let mut line = String::new();
-        timeout(Duration::from_secs(5), subscriber.read_line(&mut line))
-            .await
-            .unwrap()
-            .unwrap();
-        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let event = timeout(Duration::from_secs(5), async {
+            let mut line = String::new();
+            loop {
+                assert_ne!(subscriber.read_line(&mut line).await.unwrap(), 0);
+                let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if event["event"] == "ticket_updated" {
+                    return event;
+                }
+                line.clear();
+            }
+        })
+        .await
+        .expect("ticket update");
         let id = event["ticket"]["id"].as_str().unwrap();
         let reply = send(&endpoint, &request).await;
         assert_eq!(reply["response"], "ok");

@@ -141,6 +141,14 @@ fn ticket_updated_keeps_the_spec_event_shape_and_adds_version() {
 }
 
 #[test]
+fn active_worktree_count_event_round_trips() {
+    assert_message(
+        ServerEvent::ActiveWorktreeCount { count: 3 },
+        json!({"protocol_version": 1, "event": "active_worktree_count", "count": 3}),
+    );
+}
+
+#[test]
 fn received_version_is_preserved_for_the_caller() {
     let wire = json!({
         "protocol_version": PROTOCOL_VERSION + 1,

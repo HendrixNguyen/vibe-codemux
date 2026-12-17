@@ -1,6 +1,9 @@
 pub mod badges;
+pub mod chrome;
 pub mod fleet_state;
 mod ipc;
 pub mod shell;
 
-pub use shell::{App, INITIAL_WINDOW_SIZE, MIN_WINDOW_SIZE, SHELL_CLASS, WINDOW_TITLE, styles};
+pub use shell::{
+    App, ControlEndpoint, INITIAL_WINDOW_SIZE, MIN_WINDOW_SIZE, SHELL_CLASS, WINDOW_TITLE, styles,
+};

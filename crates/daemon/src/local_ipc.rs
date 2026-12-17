@@ -1,12 +1,13 @@
 //! Local AFM-3 control stream. Subscribers keep their write side open and send
-//! no data. Events are compact LF-terminated JSON. Tracked sessions send the
-//! latest state for active tickets and the 64 most recently completed tickets
-//! to new subscribers, including recovered snapshots. Other events are not
-//! replayed. With a request handler enabled, an inbound line switches that
+//! no data. Events are compact LF-terminated JSON. Subscribers first receive
+//! the number of distinct live worktrees, followed by the latest state for
+//! active tickets and the 64 most recently completed tickets, including recovered
+//! snapshots. The daemon broadcasts the count again whenever it changes.
+//! With a request handler enabled, an inbound line switches that
 //! connection to handling one command and returning a reply before closing.
 //! A queued event may arrive first, so command clients match the reply tag.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io::{self, Write};
@@ -198,10 +199,14 @@ impl EventPublisher {
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        (
-            self.frames.subscribe(),
-            current.frames.values().cloned().collect(),
-        )
+        let count = encode(ServerEvent::ActiveWorktreeCount {
+            count: current.active_worktree_count(),
+        })
+        .expect("worktree count fits in an IPC frame");
+        let initial = std::iter::once(count)
+            .chain(current.frames.values().cloned())
+            .collect();
+        (self.frames.subscribe(), initial)
     }
 
     /// Associate an operator-selected or provisioned workspace with a live session.
@@ -214,7 +219,17 @@ impl EventPublisher {
         // record on disk, but do not replay stale metadata to new subscribers.
         current.frames.remove(id);
         current.completed.retain(|old| old != id);
-        current.worktrees.insert(id.to_owned(), workspace);
+        if let Some(count) = current.change_worktrees(|worktrees| {
+            worktrees.insert(id.to_owned(), workspace);
+        }) {
+            self.broadcast_worktree_count(count)
+                .expect("worktree count fits in an IPC frame");
+        }
+    }
+
+    fn broadcast_worktree_count(&self, count: usize) -> io::Result<()> {
+        self.publish(ServerEvent::ActiveWorktreeCount { count })?;
+        Ok(())
     }
 
     /// Save admission metadata before the dispatcher exposes the route or receipt.
@@ -278,7 +293,11 @@ impl EventPublisher {
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        current.worktrees.remove(id);
+        if let Some(count) = current.change_worktrees(|worktrees| {
+            worktrees.remove(id);
+        }) {
+            self.broadcast_worktree_count(count)?;
+        }
         if !current.frames.contains_key(id) {
             return Ok(());
         }
@@ -311,6 +330,20 @@ impl EventPublisher {
 }
 
 impl Snapshots {
+    fn active_worktree_count(&self) -> usize {
+        self.worktrees.values().collect::<BTreeSet<_>>().len()
+    }
+
+    fn change_worktrees(
+        &mut self,
+        change: impl FnOnce(&mut BTreeMap<String, PathBuf>),
+    ) -> Option<usize> {
+        let before = self.active_worktree_count();
+        change(&mut self.worktrees);
+        let after = self.active_worktree_count();
+        (after != before).then_some(after)
+    }
+
     fn update(&mut self, mut ticket: TaskTicket) -> io::Result<EventFrame> {
         let worktree = self
             .worktrees
@@ -598,6 +631,64 @@ mod tests {
         );
     }
 
+    fn assert_worktree_count_frame(frame: &[u8], count: usize) {
+        let message: ControlMessage<ServerEvent> = serde_json::from_slice(frame).unwrap();
+        assert_eq!(
+            message,
+            ControlMessage::new(ServerEvent::ActiveWorktreeCount { count })
+        );
+    }
+
+    #[test]
+    fn active_worktree_count_deduplicates_paths_and_pushes_transitions() {
+        let publisher = test_publisher();
+        let (mut live, mut initial) = publisher.subscribe();
+        assert_worktree_count_frame(&initial.pop_front().unwrap(), 0);
+
+        let mut expect_count = |count, changed| {
+            if changed {
+                assert_worktree_count_frame(&live.try_recv().unwrap(), count);
+            }
+            assert!(matches!(
+                live.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+            let (_, mut initial) = publisher.subscribe();
+            assert_worktree_count_frame(&initial.pop_front().unwrap(), count);
+        };
+
+        publisher.register_ticket_workspace("a", PathBuf::from("shared"));
+        expect_count(1, true);
+        publisher.register_ticket_workspace("b", PathBuf::from("shared"));
+        expect_count(1, false);
+        publisher.register_ticket_workspace("c", PathBuf::from("distinct"));
+        expect_count(2, true);
+
+        publisher.complete_ticket("c").unwrap();
+        expect_count(1, true);
+        publisher.complete_ticket("a").unwrap();
+        expect_count(1, false);
+        publisher.complete_ticket("b").unwrap();
+        expect_count(0, true);
+    }
+
+    #[test]
+    fn complete_ticket_without_registered_worktree_does_not_broadcast_count() {
+        let publisher = test_publisher();
+        let ServerEvent::TicketUpdated { ticket } = event("stopped") else {
+            unreachable!();
+        };
+        let id = ticket.id.clone();
+        publisher.publish_current_ticket(ticket).unwrap();
+        let (mut live, _) = publisher.subscribe();
+
+        publisher.complete_ticket(&id).unwrap();
+        assert!(matches!(
+            live.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
     #[test]
     fn failed_ticket_updates_only_its_own_snapshot() {
         let publisher = test_publisher();
@@ -613,7 +704,8 @@ mod tests {
         }
         publisher.fail_ticket("failed").unwrap();
         publisher.complete_ticket("failed").unwrap();
-        let (_, frames) = publisher.subscribe();
+        let (_, mut frames) = publisher.subscribe();
+        assert_worktree_count_frame(&frames.pop_front().unwrap(), 0);
         let tickets: std::collections::HashMap<_, _> = frames
             .iter()
             .map(|frame| {
@@ -650,7 +742,8 @@ mod tests {
             publisher.publish_current_ticket(ticket(&id)).unwrap();
             publisher.complete_ticket(&id).unwrap();
         }
-        let (_, frames) = publisher.subscribe();
+        let (_, mut frames) = publisher.subscribe();
+        assert_worktree_count_frame(&frames.pop_front().unwrap(), 0);
         let ids: Vec<_> = frames
             .iter()
             .map(|frame| {

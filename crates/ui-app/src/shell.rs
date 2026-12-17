@@ -1,11 +1,19 @@
+use std::ffi::OsString;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dioxus::prelude::*;
+
+use crate::chrome::{InputMode, RepositoryLabel, StatusFooterBar, TopCommandHeader};
+use crate::fleet_state::{control_endpoint, use_fleet_ui_state};
 
 pub const WINDOW_TITLE: &str = "VibeCode-Mux";
 pub const INITIAL_WINDOW_SIZE: (f64, f64) = (1440.0, 900.0);
 pub const MIN_WINDOW_SIZE: (f64, f64) = (1024.0, 640.0);
 pub const SHELL_CLASS: &str =
     "flex h-screen flex-col overflow-hidden bg-zinc-950 font-sans text-sm text-zinc-100";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControlEndpoint(pub OsString);
 
 pub fn styles() -> String {
     let inter = STANDARD.encode(include_bytes!("../assets/fonts/inter.woff2"));
@@ -25,16 +33,29 @@ pub fn styles() -> String {
 
 #[component]
 pub fn App() -> Element {
+    let endpoint = try_use_context::<ControlEndpoint>()
+        .map(|endpoint| endpoint.0)
+        .unwrap_or_else(control_endpoint);
+    let fleet = use_fleet_ui_state(endpoint);
+    use_context_provider(|| fleet);
+    let input_mode = use_signal(InputMode::default);
+    use_context_provider(|| input_mode);
+    let repository = use_hook(RepositoryLabel::current);
+
     rsx! {
         div { class: "{SHELL_CLASS}",
-            // AFM-28: TopCommandHeader
+            TopCommandHeader {
+                repository,
+                connected: (fleet.daemon_connected)(),
+                active_worktrees: (fleet.active_worktree_count)(),
+            }
             main {
                 id: "workspace-shell",
                 aria_label: "Fleet workspace",
                 class: "relative flex min-h-0 flex-1",
                 h1 { class: "px-4 py-3 text-sm font-semibold", "{WINDOW_TITLE}" }
             }
-            // AFM-28: StatusFooterBar
+            StatusFooterBar { mode: input_mode(), can_navigate: false, can_create: false }
         }
     }
 }
