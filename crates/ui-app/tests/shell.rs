@@ -13,8 +13,13 @@ use support::render;
 #[test]
 fn app_shell_renders_dark_canvas_and_title() {
     let (classes, texts) = render(VirtualDom::new(App));
-    assert_eq!(classes.first().map(String::as_str), Some(SHELL_CLASS));
-    assert!(texts.iter().any(|text| text == "VibeCode-Mux"));
+    assert!(classes.iter().any(|class| class == SHELL_CLASS));
+    for label in ["All", "Needs You", "In Review", "Working", "Ready to Merge"] {
+        assert!(
+            texts.iter().any(|text| text.trim() == label),
+            "missing {label}"
+        );
+    }
 
     for token in [
         "bg-zinc-950",

@@ -8,3 +8,20 @@
     color-scheme: dark;
   }
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  .ticket-lane-item {
+    animation: ticket-lane-enter 160ms ease-out;
+  }
+}
+
+@keyframes ticket-lane-enter {
+  from {
+    opacity: 0.5;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
