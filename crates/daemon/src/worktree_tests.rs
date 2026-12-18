@@ -1,9 +1,21 @@
-use std::{fs, io, path::PathBuf, process::Command, sync::Barrier, thread};
+use std::{
+    error::Error,
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Barrier,
+    thread,
+};
 
+use core_protocol::{ControlReply, RequestError};
 use git2::{BranchType, Oid, Repository, Signature};
 use tempfile::TempDir;
 
-use crate::worktree::{Stage, provision, provision_with};
+use crate::{
+    admission::{HarnessUnavailableError, TrustedProject},
+    session_dispatch::admission_failure,
+    worktree::{ProvisionError, Stage, provision, provision_and_then, provision_with},
+};
 
 const ID: &str = "T-104";
 const SLUG: &str = "isolate";
@@ -51,6 +63,40 @@ impl Fixture {
         }
     }
 
+    fn configure_harness_binaries(&mut self, primary: &Path, base: &Path) {
+        fs::write(
+            self.checkout.join(".fleet/harnesses.toml"),
+            harness_config(primary),
+        )
+        .unwrap();
+
+        let parent = self.repo.find_commit(self.base).unwrap();
+        let base_tree = parent.tree().unwrap();
+        let mut tree = self.repo.treebuilder(Some(&base_tree)).unwrap();
+        let mut fleet = self.repo.treebuilder(None).unwrap();
+        fleet
+            .insert(
+                "harnesses.toml",
+                self.repo.blob(harness_config(base).as_bytes()).unwrap(),
+                0o100644,
+            )
+            .unwrap();
+        tree.insert(".fleet", fleet.write().unwrap(), 0o040000)
+            .unwrap();
+        let sig = Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        self.base = self
+            .repo
+            .commit(
+                Some("refs/heads/release/stable"),
+                &sig,
+                &sig,
+                "Configure fixture harness",
+                &self.repo.find_tree(tree.write().unwrap()).unwrap(),
+                &[&parent],
+            )
+            .unwrap();
+    }
+
     fn assert_primary_unchanged(&self) {
         let head = self.repo.head().unwrap();
         assert_eq!(head.name().unwrap(), "refs/heads/main");
@@ -81,6 +127,13 @@ impl Fixture {
     }
 }
 
+fn harness_config(binary: &Path) -> String {
+    let binary = serde_json::json!(binary.to_str().unwrap());
+    format!(
+        "[harnesses.codex]\nbinary = {binary}\ninteractive_args = []\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+    )
+}
+
 fn commit_file(repo: &Repository, contents: &str) -> Oid {
     let mut builder = repo.treebuilder(None).unwrap();
     builder
@@ -107,8 +160,9 @@ fn commit_file(repo: &Repository, contents: &str) -> Oid {
 
 #[test]
 fn trusted_admission_rolls_back_failed_start_without_touching_existing_state() {
-    use crate::admission::TrustedProject;
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    let installed = std::env::current_exe().unwrap();
+    f.configure_harness_binaries(&installed, &installed);
     let existing = provision(&f.checkout, ID, SLUG, Some(&f.root)).unwrap();
     fs::write(existing.path.join("keep"), "existing").unwrap();
     let project = TrustedProject::new(&f.checkout).unwrap();
@@ -118,7 +172,7 @@ fn trusted_admission_rolls_back_failed_start_without_touching_existing_state() {
         "codex",
         "new",
         Some(&f.root),
-        |ticket, _, wt| {
+        |ticket, _, wt, _| {
             assert!(wt.path.join("file").exists());
             attempted = Some((ticket.to_owned(), wt.branch.clone(), wt.path.clone()));
             Err::<(), _>(io::Error::other("injected startup failure").into())
@@ -146,8 +200,9 @@ fn trusted_admission_rolls_back_failed_start_without_touching_existing_state() {
 
 #[test]
 fn trusted_admission_validates_and_retains_success() {
-    use crate::admission::TrustedProject;
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    let installed = std::env::current_exe().unwrap();
+    f.configure_harness_binaries(&installed, &installed);
     let project = TrustedProject::new(&f.checkout).unwrap();
     for (base, harness) in [("main", "codex"), ("release/stable", "not-a-harness")] {
         let result = project.provision_and_start(
@@ -155,11 +210,16 @@ fn trusted_admission_validates_and_retains_success() {
             harness,
             "new",
             Some(&f.root),
-            |_, _, _| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            |_, _, _, _| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 panic!("must not start")
             },
         );
-        assert!(result.is_err());
+        assert_eq!(
+            admission_failure(result.err().unwrap().as_ref()),
+            ControlReply::Error {
+                code: RequestError::InvalidRequest
+            }
+        );
     }
     let admission = project
         .provision_and_start(
@@ -167,8 +227,12 @@ fn trusted_admission_validates_and_retains_success() {
             "codex",
             "new",
             Some(&f.root),
-            |ticket, harness, wt| {
+            |ticket, harness, wt, resolved| {
                 assert!(wt.path.exists());
+                assert_eq!(
+                    resolved.executable.canonicalize().unwrap(),
+                    installed.canonicalize().unwrap()
+                );
                 Ok((ticket.to_owned(), harness.to_owned()))
             },
         )
@@ -181,6 +245,102 @@ fn trusted_admission_validates_and_retains_success() {
             .find_branch(&admission.worktree.branch, BranchType::Local)
             .is_ok()
     );
+}
+
+fn reject_before_start(f: &Fixture) -> Box<dyn Error + Send + Sync> {
+    TrustedProject::new(&f.checkout)
+        .unwrap()
+        .provision_and_start::<()>(
+            "release/stable",
+            "codex",
+            "new",
+            Some(&f.root),
+            |_, _, _, _| panic!("must not start an unavailable harness"),
+        )
+        .err()
+        .expect("admission must reject the harness")
+}
+
+#[test]
+fn missing_harness_is_rejected_before_provisioning() {
+    let mut f = Fixture::new();
+    let missing = f._temp.path().join("private").join("missing.exe");
+    f.configure_harness_binaries(&missing, &std::env::current_exe().unwrap());
+
+    let error = reject_before_start(&f);
+    assert!(error.is::<HarnessUnavailableError>());
+    assert_eq!(error.to_string(), "harness 'codex' CLI is unavailable");
+    assert_eq!(
+        admission_failure(error.as_ref()),
+        ControlReply::Error {
+            code: RequestError::HarnessUnavailable
+        }
+    );
+    assert!(!f.root.exists());
+    assert!(f.repo.worktrees().unwrap().is_empty());
+    assert_eq!(f.repo.branches(Some(BranchType::Local)).unwrap().count(), 2);
+    f.assert_primary_unchanged();
+
+    fs::write(
+        f.checkout.join(".fleet/harnesses.toml"),
+        harness_config(Path::new("   ")),
+    )
+    .unwrap();
+    let error = reject_before_start(&f);
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        admission_failure(error.as_ref()),
+        ControlReply::Error {
+            code: RequestError::InvalidRequest
+        }
+    );
+}
+
+#[test]
+fn missing_harness_in_base_checkout_rolls_back_only_the_new_worktree() {
+    let mut f = Fixture::new();
+    let installed = Path::new("./tools/checkout-only.exe");
+    let path = f.checkout.join(installed);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    f.configure_harness_binaries(installed, Path::new("./tools/missing-in-base.exe"));
+    let existing = provision(&f.checkout, ID, SLUG, Some(&f.root)).unwrap();
+    fs::write(existing.path.join("keep"), "existing").unwrap();
+
+    let error = reject_before_start(&f);
+    let provision = error.downcast_ref::<ProvisionError>().unwrap();
+    assert!(provision.source().unwrap().is::<HarnessUnavailableError>());
+    assert!(provision.cleanup_failures().is_empty());
+    assert_eq!(
+        admission_failure(error.as_ref()),
+        ControlReply::Error {
+            code: RequestError::HarnessUnavailable
+        }
+    );
+    let names = f.repo.worktrees().unwrap();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names.get(0).unwrap().unwrap(), ID);
+    assert_eq!(f.repo.branches(Some(BranchType::Local)).unwrap().count(), 3);
+    assert!(f.repo.find_branch(BRANCH, BranchType::Local).is_ok());
+    assert_eq!(
+        fs::read_dir(existing.path.parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(existing.path.join("keep")).unwrap(),
+        "existing"
+    );
+    f.assert_primary_unchanged();
 }
 
 #[test]
@@ -598,32 +758,30 @@ fn rolls_back_after_branch_and_after_metadata_acquisition() {
 #[test]
 fn reports_cleanup_failure_without_losing_the_original_error() {
     let fixture = Fixture::new();
-    let error = provision_with(
+    let error = provision_and_then::<()>(
         &fixture.checkout,
         ID,
         SLUG,
         Some(&fixture.root),
-        |stage, _| {
-            if stage == Stage::Branch {
-                let mut reference = fixture
-                    .repo
-                    .find_reference("refs/heads/fleet/t-104-isolate")
-                    .unwrap();
-                reference
-                    .set_target(fixture.main, "changed during provision")
-                    .unwrap();
-                return Err(io::Error::other("fixture failure"));
-            }
-            Ok(())
+        "release/stable",
+        |worktree| {
+            fixture
+                .repo
+                .find_reference(&format!("refs/heads/{}", worktree.branch))
+                .unwrap()
+                .set_target(fixture.main, "changed during provision")
+                .unwrap();
+            Err(HarnessUnavailableError::new("codex").into())
         },
     )
     .unwrap_err();
-    assert!(error.to_string().contains("fixture failure"));
+    assert!(error.source().unwrap().is::<HarnessUnavailableError>());
     assert_eq!(error.cleanup_failures().len(), 1);
-    let reply = crate::session_dispatch::admission_failure(&error);
     assert_eq!(
-        serde_json::to_value(reply).unwrap(),
-        serde_json::json!({"response": "error", "code": "admission_cleanup_failed"})
+        admission_failure(&error),
+        ControlReply::Error {
+            code: RequestError::AdmissionCleanupFailed
+        }
     );
     assert_eq!(
         fixture

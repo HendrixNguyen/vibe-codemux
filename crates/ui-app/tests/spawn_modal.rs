@@ -33,15 +33,17 @@ use tokio::{
 };
 use ui_app::{
     App, ControlEndpoint,
+    badges::FAILED_TEXT,
     chrome::{InputMode, NEW_TICKET_BUTTON_CLASS},
     create_ticket::{
-        CreateTicketError, CreateTicketOutcome, generate_client_request_key, send_create_ticket,
-        send_create_ticket_with_timeout,
+        CreateTicketError, CreateTicketOutcome, format_request_error, generate_client_request_key,
+        send_create_ticket, send_create_ticket_with_timeout,
     },
     fleet_state::FleetUiState,
     spawn_modal::{
         MODAL_BACKDROP_CLASS, MODAL_CANCEL_CLASS, MODAL_INPUT_CLASS, MODAL_PANEL_CLASS,
-        MODAL_SUBMIT_CLASS, ModalKeyAction, SpawnContext, SpawnFormDraft, evaluate_modal_key,
+        MODAL_SUBMIT_CLASS, MODAL_WARNING_CLASS, ModalKeyAction, SpawnContext, SpawnFormDraft,
+        evaluate_modal_key,
     },
 };
 
@@ -196,6 +198,52 @@ fn spawn_context_hydrates_harnesses_branches_and_validates_form() {
     assert_eq!(SpawnContext::from_dirs(None, None).base_branches, ["main"]);
 }
 
+fn with_all_harnesses_available(mut context: SpawnContext) -> SpawnContext {
+    for available in context.available_harnesses.values_mut() {
+        *available = true;
+    }
+    context
+}
+
+#[test]
+fn spawn_context_detects_checkout_relative_harness() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join(".fleet")).unwrap();
+    fs::create_dir_all(repo.join("tools")).unwrap();
+    let executable = repo.join("tools/afm101-harness.exe");
+    fs::write(&executable, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(
+        repo.join(".fleet/harnesses.toml"),
+        harness_config("codex", "./tools/afm101-harness.exe", &[], &[]),
+    )
+    .unwrap();
+    assert!(SpawnContext::from_dirs(Some(temp.path()), Some(&repo)).is_harness_available("codex"));
+    fs::remove_file(executable).unwrap();
+    assert!(!SpawnContext::from_dirs(Some(temp.path()), Some(&repo)).is_harness_available("codex"));
+}
+
+#[test]
+fn spawn_draft_prefers_the_first_installed_harness_and_falls_back() {
+    let mut context = SpawnContext::from_dirs(None, None);
+    context
+        .available_harnesses
+        .values_mut()
+        .for_each(|available| *available = false);
+    assert_eq!(
+        SpawnFormDraft::for_context(&context).harness_id,
+        "claude-code"
+    );
+    context.available_harnesses.insert("codex".into(), true);
+    context.available_harnesses.insert("opencode".into(), true);
+    assert_eq!(SpawnFormDraft::for_context(&context).harness_id, "codex");
+}
+
 fn attribute<'a>(edit: &'a Mutation, attribute: &str) -> Option<(ElementId, &'a str)> {
     if let Mutation::SetAttribute {
         name,
@@ -228,6 +276,14 @@ fn has_text(edits: &[Mutation], expected: &str) -> bool {
             value == expected
         }
         _ => false,
+    })
+}
+
+fn removes_node(edits: &[Mutation], node: ElementId) -> bool {
+    edits.iter().any(|edit| {
+        matches!(edit,
+            Mutation::Remove { id } | Mutation::ReplaceWith { id, .. } if *id == node
+        )
     })
 }
 
@@ -362,7 +418,8 @@ impl MountedApp {
 async fn n_hotkey_and_button_open_modal_and_typing_n_inserts_text_only() {
     let (_temp, endpoint) = private_endpoint();
     let server = start_server(&endpoint, |_| {});
-    let mut app = MountedApp::new(&endpoint, SpawnContext::from_dirs(None, None));
+    let context = with_all_harnesses_available(SpawnContext::from_dirs(None, None));
+    let mut app = MountedApp::new(&endpoint, context);
     let connected = app.until(|app, _| *app.fleet.daemon_connected.peek()).await;
     assert!(has_text(&connected, "n"));
     assert!(has_text(&connected, " New ticket"));
@@ -773,6 +830,131 @@ async fn accept_subscription(wire: &mut Wire, app: &mut MountedApp) -> WireStrea
     subscriber.unwrap()
 }
 
+#[tokio::test]
+async fn unavailable_harness_warns_and_blocks_submit_until_an_installed_harness_is_selected() {
+    let (_temp, endpoint) = private_endpoint();
+    let mut context = with_all_harnesses_available(SpawnContext::from_dirs(None, None));
+    context
+        .available_harnesses
+        .insert("claude-code".into(), false);
+    let mut wire = Wire::bind(&endpoint);
+    let mut app = MountedApp::new(&endpoint, context);
+    let _subscriber = accept_subscription(&mut wire, &mut app).await;
+    let form = app.open(false);
+    let harness = listener(&form, "change", 0);
+    let codex = form
+        .iter()
+        .find_map(|edit| match attribute(edit, "value") {
+            Some((id, "codex")) => Some(id),
+            _ => None,
+        })
+        .expect("Codex option rendered");
+    assert!(form.iter().any(|edit| matches!(
+        edit, Mutation::SetAttribute { name: "selected", id, value: AttributeValue::Bool(true), .. }
+            if *id == codex
+    )));
+    assert!(has_text(&form, "Claude Code (Not installed)"));
+    assert!(has_text(&form, "Codex CLI"));
+    let submit = recovery_button(&form);
+    let disabled_is = |edits: &[Mutation], expected| {
+        edits.iter().any(|edit| matches!(edit,
+            Mutation::SetAttribute { name: "disabled", id, value: AttributeValue::Bool(disabled), .. }
+                if *id == submit && *disabled == expected
+        ))
+    };
+
+    app.fill(&form, "claude-code", "Ticket 1", false);
+    let edits = app.dom.render_immediate_to_vec().edits;
+    assert!(has_text(
+        &edits,
+        "The CLI configured for Claude Code (claude) was not found. Install it or choose another harness."
+    ));
+    let warning = edits
+        .iter()
+        .find_map(|edit| match attribute(edit, "class") {
+            Some((id, MODAL_WARNING_CLASS)) => Some(id),
+            _ => None,
+        })
+        .expect("warning banner rendered");
+    assert!(disabled_is(&edits, true));
+    app.submit(&form);
+    let edits = app.dom.render_immediate_to_vec().edits;
+    assert!(has_text(
+        &edits,
+        "The selected harness CLI is not installed. Install it or choose another harness."
+    ));
+    wire.assert_quiet(&mut app).await;
+
+    app.field(harness, "change", "codex");
+    let edits = app.dom.render_immediate_to_vec().edits;
+    assert!(
+        removes_node(&edits, warning),
+        "warning should be removed: {edits:?}"
+    );
+    assert!(disabled_is(&edits, false));
+    app.submit(&form);
+    app.dom.render_immediate_to_vec();
+    let (_command, actual) = wire.request().await;
+    assert_eq!(actual, request(create_key(actual.clone())));
+}
+
+#[tokio::test]
+async fn harness_switch_clears_missing_cli_rejection_but_preserves_other_daemon_errors() {
+    const MESSAGE: &str = "The selected harness CLI is not installed or could not be found on PATH. Install it or choose another harness.";
+    assert_eq!(
+        format_request_error(RequestError::HarnessUnavailable),
+        MESSAGE
+    );
+    for (code, clears_on_switch) in [
+        (RequestError::HarnessUnavailable, true),
+        (RequestError::Busy, false),
+    ] {
+        let mut fixture = RecoveryFixture::connected().await;
+        let form = fixture.app.open(false);
+        let harness = listener(&form, "change", 0);
+        fixture.app.fill(&form, "codex", "Ticket 1", false);
+        let (command, original) = fixture.submit_create(&form).await;
+        reply(command, ControlReply::Error { code }).await;
+        let message = format_request_error(code);
+        let edits = fixture.app.until(|_, edits| has_text(edits, message)).await;
+        let alert = edits
+            .iter()
+            .find_map(|edit| match attribute(edit, "class") {
+                Some((id, FAILED_TEXT)) => Some(id),
+                _ => None,
+            })
+            .expect("daemon rejection rendered as an alert");
+        assert_eq!(*fixture.app.mode.peek(), InputMode::ModalOpen);
+
+        fixture.app.field(harness, "change", "codex");
+        assert!(!removes_node(
+            &fixture.app.dom.render_immediate_to_vec().edits,
+            alert
+        ));
+        fixture.app.field(harness, "change", "claude-code");
+        let edits = fixture.app.dom.render_immediate_to_vec().edits;
+        assert_eq!(removes_node(&edits, alert), clears_on_switch, "{code:?}");
+        fixture.wire.assert_quiet(&mut fixture.app).await;
+
+        let (command, retry) = fixture.submit_create(&form).await;
+        assert!(
+            matches!(&retry, ClientRequest::CreateTicket { harness_id, .. } if harness_id == "claude-code")
+        );
+        assert_ne!(create_key(original), create_key(retry));
+        reply(
+            command,
+            ControlReply::Ok {
+                ticket_id: Some("T-001".into()),
+            },
+        )
+        .await;
+        fixture
+            .app
+            .until(|app, _| *app.mode.peek() == InputMode::Normal)
+            .await;
+    }
+}
+
 fn recovery_button(edits: &[Mutation]) -> ElementId {
     edits
         .iter()
@@ -817,6 +999,7 @@ struct LostCreate {
     key: String,
     check_status: ElementId,
     form: ElementId,
+    harness: ElementId,
 }
 
 struct RecoveryFixture {
@@ -831,7 +1014,8 @@ impl RecoveryFixture {
     async fn connected() -> Self {
         let (temp, endpoint) = private_endpoint();
         let mut wire = Wire::bind(&endpoint);
-        let mut app = MountedApp::new(&endpoint, SpawnContext::from_dirs(None, None));
+        let context = with_all_harnesses_available(SpawnContext::from_dirs(None, None));
+        let mut app = MountedApp::new(&endpoint, context);
         let subscriber = accept_subscription(&mut wire, &mut app).await;
         let mut fixture = Self {
             _temp: temp,
@@ -863,13 +1047,17 @@ impl RecoveryFixture {
             .await;
     }
 
+    async fn submit_create(&mut self, form: &[Mutation]) -> (WireStream, ClientRequest) {
+        self.app.submit(form);
+        self.app.dom.render_immediate_to_vec();
+        self.wire.request().await
+    }
+
     async fn lose_create_reply(&mut self) -> LostCreate {
         let form = self.app.open(false);
         self.app.fill(&form, "codex", "Ticket 1", true);
         self.app.submit(&form);
-        self.app.submit(&form);
-        self.app.dom.render_immediate_to_vec();
-        let (command, original) = self.wire.request().await;
+        let (command, original) = self.submit_create(&form).await;
         drop(command);
         let edits = self
             .app
@@ -880,6 +1068,7 @@ impl RecoveryFixture {
             key: create_key(original),
             check_status: recovery_button(&edits),
             form: listener(&form, "submit", 0),
+            harness: listener(&form, "change", 0),
         }
     }
 
@@ -1000,6 +1189,7 @@ async fn lookup_timeout_preserves_pending_key_and_blocks_duplicate_creation() {
         key,
         check_status,
         form,
+        harness,
     } = fixture.lose_create_reply().await;
     let lookup = fixture.check_status(check_status, key.clone()).await;
     reply(
@@ -1019,7 +1209,8 @@ async fn lookup_timeout_preserves_pending_key_and_blocks_duplicate_creation() {
     ));
     assert_eq!(*fixture.app.mode.peek(), InputMode::ModalOpen);
 
-    // A form submit event cannot bypass the recovery actions.
+    // Even synthetic events on the disabled form cannot bypass receipt recovery.
+    fixture.app.field(harness, "change", "claude-code");
     fixture.app.field(form, "submit", "");
     fixture.wire.assert_quiet(&mut fixture.app).await;
 
@@ -1096,6 +1287,7 @@ fn fleet_css_covers_spawn_modal_classes() {
         MODAL_INPUT_CLASS,
         MODAL_SUBMIT_CLASS,
         MODAL_CANCEL_CLASS,
+        MODAL_WARNING_CLASS,
     ]
     .into_iter()
     .flat_map(str::split_whitespace)

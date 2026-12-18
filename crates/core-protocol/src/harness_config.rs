@@ -1,6 +1,8 @@
 use std::{
     collections::BTreeMap,
+    env,
     error::Error,
+    ffi::OsStr,
     fmt, fs, io,
     path::{Path, PathBuf},
 };
@@ -86,6 +88,166 @@ pub fn load_harnesses(
     Ok(profiles)
 }
 
+/// Find the absolute path of a regular executable using the supplied environment.
+/// Explicit relative paths are anchored to `workspace`. Bare names search PATH,
+/// ignoring empty entries; relative PATH entries use the process working directory.
+pub fn resolve_executable_with(
+    binary: &str,
+    workspace: &Path,
+    path_env: Option<&OsStr>,
+    pathext_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if binary.trim().is_empty() || binary.contains('\0') {
+        return None;
+    }
+    let path = Path::new(binary);
+    let explicit = binary.contains('/');
+    #[cfg(windows)]
+    let explicit = explicit
+        || binary.contains('\\')
+        || matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        );
+
+    #[cfg(windows)]
+    let pathext = parse_pathext(pathext_env);
+    #[cfg(windows)]
+    let check = |candidate: &Path| check_windows_executable(candidate, &pathext);
+    #[cfg(unix)]
+    let _ = pathext_env;
+    #[cfg(unix)]
+    let check = |candidate: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(candidate)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .then(|| candidate.to_owned())
+    };
+
+    if explicit {
+        return check(&explicit_executable_path(workspace, path)?);
+    }
+    env::split_paths(path_env?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| check(&std::path::absolute(dir.join(path)).ok()?))
+}
+
+fn explicit_executable_path(workspace: &Path, path: &Path) -> Option<PathBuf> {
+    if path.is_absolute() {
+        return std::path::absolute(path).ok();
+    }
+    let workspace = std::path::absolute(workspace).ok()?;
+    #[cfg(windows)]
+    let path = workspace_relative_path(&workspace, path)?;
+    std::path::absolute(workspace.join(path)).ok()
+}
+
+#[cfg(windows)]
+fn workspace_relative_path<'a>(workspace: &Path, path: &'a Path) -> Option<&'a Path> {
+    use std::path::{Component, Prefix};
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Some(path);
+    };
+    // Joining C:tool as-is would discard the workspace and use the process's
+    // per-drive working directory. Anchor it only when the workspace is on C:.
+    let Prefix::Disk(drive) = prefix.kind() else {
+        return None;
+    };
+    let Some(Component::Prefix(base)) = workspace.components().next() else {
+        return None;
+    };
+    match base.kind() {
+        Prefix::Disk(base) | Prefix::VerbatimDisk(base) if base == drive => {
+            Some(components.as_path())
+        }
+        _ => None,
+    }
+}
+
+/// Find a configured executable using this process's PATH and PATHEXT.
+pub fn resolve_executable(binary: &str, workspace: &Path) -> Option<PathBuf> {
+    resolve_executable_with(
+        binary,
+        workspace,
+        env::var_os("PATH").as_deref(),
+        env::var_os("PATHEXT").as_deref(),
+    )
+}
+
+/// Check every configured profile using the supplied environment values.
+pub fn detect_harness_availability_with(
+    profiles: &BTreeMap<String, HarnessProfile>,
+    workspace: &Path,
+    path_env: Option<&OsStr>,
+    pathext_env: Option<&OsStr>,
+) -> BTreeMap<String, bool> {
+    profiles
+        .iter()
+        .map(|(id, profile)| {
+            let available =
+                resolve_executable_with(&profile.binary, workspace, path_env, pathext_env)
+                    .is_some();
+            (id.clone(), available)
+        })
+        .collect()
+}
+
+/// Check every configured profile using this process's environment.
+pub fn detect_harness_availability(
+    profiles: &BTreeMap<String, HarnessProfile>,
+    workspace: &Path,
+) -> BTreeMap<String, bool> {
+    detect_harness_availability_with(
+        profiles,
+        workspace,
+        env::var_os("PATH").as_deref(),
+        env::var_os("PATHEXT").as_deref(),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn parse_pathext(pathext_env: Option<&OsStr>) -> Vec<String> {
+    let value = pathext_env.unwrap_or_default().to_string_lossy();
+    let extensions: Vec<_> = value
+        .split(';')
+        .map(str::trim_ascii)
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| {
+            if extension.starts_with('.') {
+                extension.to_owned()
+            } else {
+                format!(".{extension}")
+            }
+        })
+        .collect();
+    if extensions.is_empty() {
+        [".COM", ".EXE", ".BAT", ".CMD"].map(str::to_owned).into()
+    } else {
+        extensions
+    }
+}
+
+#[cfg(windows)]
+fn check_windows_executable(candidate: &Path, pathext: &[String]) -> Option<PathBuf> {
+    let is_file = |path: &Path| fs::metadata(path).is_ok_and(|meta| meta.is_file());
+    if let Some(ext) = candidate.extension().and_then(OsStr::to_str)
+        && pathext
+            .iter()
+            .any(|allowed| allowed[1..].eq_ignore_ascii_case(ext))
+        && is_file(candidate)
+    {
+        return Some(candidate.to_owned());
+    }
+    pathext.iter().find_map(|ext| {
+        let mut path = candidate.as_os_str().to_os_string();
+        path.push(ext);
+        let path = PathBuf::from(path);
+        is_file(&path).then_some(path)
+    })
+}
+
 /// Returns the built-in harness profiles before applying any overrides.
 pub fn default_profiles() -> BTreeMap<String, HarnessProfile> {
     use CostTier::{High, Low, Medium};
@@ -152,4 +314,24 @@ pub fn default_profiles() -> BTreeMap<String, HarnessProfile> {
         },
     )
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pathext_defaults_when_unset_or_empty() {
+        for value in [None, Some(OsStr::new("")), Some(OsStr::new(" ; ; "))] {
+            assert_eq!(parse_pathext(value), [".COM", ".EXE", ".BAT", ".CMD"]);
+        }
+    }
+
+    #[test]
+    fn pathext_trims_entries_and_normalizes_missing_dots() {
+        assert_eq!(
+            parse_pathext(Some(OsStr::new(" .eXe ;; cmd;\t.BAT "))),
+            [".eXe", ".cmd", ".BAT"]
+        );
+    }
 }

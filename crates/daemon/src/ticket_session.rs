@@ -3,7 +3,6 @@
 mod hooks;
 mod lanes;
 
-use std::env;
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
@@ -11,8 +10,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::admission::{HarnessUnavailableError, ResolvedHarness, resolve_harness};
 use crate::diff_watcher::{DiffStats, Registration, Watcher};
-use crate::load_harnesses;
 use crate::local_ipc::viewport::{ViewportInput, ViewportRegistry};
 use crate::local_ipc::{EventPublisher, RoutedRequest};
 use crate::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
@@ -106,7 +105,7 @@ impl TicketSession {
             harness,
             "ticket",
             root,
-            |ticket, harness, worktree| {
+            |ticket, harness, worktree, resolved| {
                 let options = SessionOptions {
                     workspace: worktree.path.clone(),
                     ticket: ticket.to_owned(),
@@ -124,6 +123,8 @@ impl TicketSession {
                 })?;
                 let mut session = Self::start_with_prompt(
                     &options,
+                    &worktree.path,
+                    &resolved,
                     registry.clone(),
                     ipc_endpoint,
                     Some(prompt),
@@ -182,8 +183,23 @@ impl TicketSession {
         registry: ViewportRegistry,
         ipc_endpoint: &OsStr,
     ) -> io::Result<Self> {
+        let workspace = options.workspace.canonicalize()?;
+        if !workspace.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        let resolved = resolve_harness(&workspace, &options.harness).map_err(|error| {
+            match error.downcast::<io::Error>() {
+                Ok(error) => *error,
+                Err(error) if error.is::<HarnessUnavailableError>() => {
+                    io::Error::new(io::ErrorKind::NotFound, error)
+                }
+                Err(error) => io::Error::other(error),
+            }
+        })?;
         Self::start_with_prompt(
             options,
+            &workspace,
+            &resolved,
             registry,
             ipc_endpoint,
             None,
@@ -193,37 +209,21 @@ impl TicketSession {
 
     fn start_with_prompt(
         options: &SessionOptions,
+        workspace: &Path,
+        harness: &ResolvedHarness,
         registry: ViewportRegistry,
         ipc_endpoint: &OsStr,
         prompt: Option<&str>,
         mode: CreateTicketMode,
     ) -> io::Result<Self> {
-        let workspace = options.workspace.canonicalize()?;
-        if !workspace.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        let home = env::home_dir().ok_or_else(|| io::Error::other("home directory unavailable"))?;
-        let profiles = load_harnesses(&home, &workspace).map_err(io::Error::other)?;
-        let harness = profiles.get(&options.harness).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("unknown harness {:?}", options.harness),
-            )
-        })?;
-        if harness.binary.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "empty harness binary",
-            ));
-        }
         let lanes = Lanes::load(
-            &workspace,
+            workspace,
             &options.ticket,
             &options.harness,
-            harness.prompt_patterns.as_deref(),
+            harness.profile.prompt_patterns.as_deref(),
         )?;
         let (command, hook_config) =
-            prepare_command(options, &workspace, harness, ipc_endpoint, mode, prompt)?;
+            prepare_command(options, workspace, harness, ipc_endpoint, mode, prompt)?;
         let size = PtySize::default();
         let viewport = registry.register(&options.ticket, size.rows, size.cols)?;
         let (exit, exits) = mpsc::unbounded_channel();
@@ -699,13 +699,15 @@ fn resolve_launch_args<'a>(
 fn prepare_command(
     options: &SessionOptions,
     workspace: &Path,
-    profile: &HarnessProfile,
+    harness: &ResolvedHarness,
     ipc_endpoint: &OsStr,
     mode: CreateTicketMode,
     prompt: Option<&str>,
 ) -> io::Result<(PtyCommand, Option<hooks::HookConfigGuard>)> {
-    let (template_args, launch_args) = resolve_launch_args(profile, mode, prompt)?;
-    let mut command = PtyCommand::new(&profile.binary);
+    let (template_args, launch_args) = resolve_launch_args(&harness.profile, mode, prompt)?;
+    // An absolute filename with its extension keeps ConPTY from looking up
+    // the original token again and replacing a suffix such as .tool.
+    let mut command = PtyCommand::new(&harness.executable);
     let hook_config = hooks::configure(
         &mut command,
         &options.harness,
@@ -785,21 +787,30 @@ mod tests {
             ticket: "T-1".into(),
             harness: "claude-code".into(),
         };
-        let profiles = core_protocol::default_profiles();
+        let harness = ResolvedHarness {
+            profile: core_protocol::default_profiles()
+                .remove("claude-code")
+                .unwrap(),
+            executable: workspace.path().join("custom.cli.exe"),
+        };
         for prompt in ["--settings", "--settings=other.json"] {
             let (command, _) = prepare_command(
                 &options,
                 workspace.path(),
-                &profiles["claude-code"],
+                &harness,
                 OsStr::new("endpoint"),
                 CreateTicketMode::Headless,
                 Some(prompt),
             )
             .unwrap();
             #[cfg(unix)]
-            let args: Vec<_> = command.get_args().collect();
+            let (program, args) = (
+                command.get_program(),
+                command.get_args().collect::<Vec<_>>(),
+            );
             #[cfg(windows)]
-            let args = &command.get_argv()[1..];
+            let (program, args) = (command.get_argv()[0].as_os_str(), &command.get_argv()[1..]);
+            assert_eq!(program, harness.executable.as_os_str());
             assert_eq!(args[0], "--settings");
             let settings: serde_json::Value =
                 serde_json::from_str(args[1].to_str().unwrap()).unwrap();

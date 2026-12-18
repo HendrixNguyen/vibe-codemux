@@ -1,7 +1,8 @@
 use std::fmt::Debug;
 
 use core_protocol::{
-    ClientRequest, ControlMessage, CreateTicketMode, PROTOCOL_VERSION, ServerEvent, TriageAction,
+    ClientRequest, ControlMessage, ControlReply, CreateTicketMode, PROTOCOL_VERSION, RequestError,
+    ServerEvent, TriageAction,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -90,6 +91,20 @@ fn create_ticket_mode_defaults_to_interactive_and_round_trips_headless() {
 
     wire["mode"] = json!("auto");
     assert!(decode(wire).is_err());
+}
+
+#[test]
+fn harness_unavailable_round_trips_as_a_v1_error() {
+    assert_message(
+        ControlReply::Error {
+            code: RequestError::HarnessUnavailable,
+        },
+        json!({
+            "protocol_version": 1,
+            "response": "error",
+            "code": "harness_unavailable",
+        }),
+    );
 }
 
 #[test]
