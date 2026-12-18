@@ -220,6 +220,9 @@ pub fn format_request_error(error: RequestError) -> &'static str {
         RequestError::NotFound => "The daemon could not find the requested resource.",
         RequestError::Busy => "The daemon is busy. Try again after the current admission finishes.",
         RequestError::SessionIo => "The daemon could not start the ticket session.",
+        RequestError::HarnessUnavailable => {
+            "The selected harness CLI is not installed or could not be found on PATH. Install it or choose another harness."
+        }
         RequestError::AdmissionCleanupFailed => {
             "Creation failed and the daemon could not roll back all resources. Check the worktrees before trying again."
         }
