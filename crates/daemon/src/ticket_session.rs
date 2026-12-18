@@ -1,6 +1,6 @@
 //! Owns the lifetime of one interactive or headless ticket session.
 
-mod hooks;
+pub mod hooks;
 mod lanes;
 
 use std::env;
@@ -112,6 +112,8 @@ impl TicketSession {
                     ticket: ticket.to_owned(),
                     harness: harness.to_owned(),
                 };
+                let prepared =
+                    PreparedSession::prepare(&options, ipc_endpoint, Some(prompt), mode)?;
                 // Attach and scan before launching: a registration failure is still
                 // inside the worktree rollback transaction and owns no child.
                 let mut watcher = Watcher::new();
@@ -121,14 +123,9 @@ impl TicketSession {
                     worktree: worktree.path.clone(),
                     branch: worktree.branch.clone(),
                     base_branch: base.to_owned(),
+                    managed_hook: prepared.hook_filter(),
                 })?;
-                let mut session = Self::start_with_prompt(
-                    &options,
-                    registry.clone(),
-                    ipc_endpoint,
-                    Some(prompt),
-                    mode,
-                )?;
+                let mut session = prepared.spawn(registry.clone())?;
                 session.watcher = Some(watcher);
                 session.updates = Some(updates);
                 let initial =
@@ -182,77 +179,17 @@ impl TicketSession {
         registry: ViewportRegistry,
         ipc_endpoint: &OsStr,
     ) -> io::Result<Self> {
-        Self::start_with_prompt(
-            options,
-            registry,
-            ipc_endpoint,
-            None,
-            CreateTicketMode::Interactive,
-        )
+        PreparedSession::prepare(options, ipc_endpoint, None, CreateTicketMode::Interactive)?
+            .spawn(registry)
     }
 
-    fn start_with_prompt(
-        options: &SessionOptions,
-        registry: ViewportRegistry,
-        ipc_endpoint: &OsStr,
-        prompt: Option<&str>,
-        mode: CreateTicketMode,
-    ) -> io::Result<Self> {
-        let workspace = options.workspace.canonicalize()?;
-        if !workspace.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
+    pub async fn watch(&mut self, mut record: Registration, harness: &str) -> io::Result<()> {
+        if record.managed_hook.is_none() {
+            record.managed_hook = self
+                ._hook_config
+                .as_ref()
+                .map(hooks::HookConfigGuard::diff_filter);
         }
-        let home = env::home_dir().ok_or_else(|| io::Error::other("home directory unavailable"))?;
-        let profiles = load_harnesses(&home, &workspace).map_err(io::Error::other)?;
-        let harness = profiles.get(&options.harness).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("unknown harness {:?}", options.harness),
-            )
-        })?;
-        if harness.binary.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "empty harness binary",
-            ));
-        }
-        let lanes = Lanes::load(
-            &workspace,
-            &options.ticket,
-            &options.harness,
-            harness.prompt_patterns.as_deref(),
-        )?;
-        let (command, hook_config) =
-            prepare_command(options, &workspace, harness, ipc_endpoint, mode, prompt)?;
-        let size = PtySize::default();
-        let viewport = registry.register(&options.ticket, size.rows, size.cols)?;
-        let (exit, exits) = mpsc::unbounded_channel();
-        match PtySession::spawn(&options.ticket, command, size, exit) {
-            Ok(pty) => Ok(Self {
-                ticket: options.ticket.clone(),
-                pty,
-                registry,
-                viewport,
-                exits,
-                exit: None,
-                lanes,
-                watched_ticket: None,
-                watcher: None,
-                updates: None,
-                _hook_config: hook_config,
-                #[cfg(test)]
-                fail_after_prefix: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(test)]
-                write_calls: std::sync::atomic::AtomicUsize::new(0),
-            }),
-            Err(error) => {
-                registry.retire(&options.ticket, &viewport)?;
-                Err(error)
-            }
-        }
-    }
-
-    pub async fn watch(&mut self, record: Registration, harness: &str) -> io::Result<()> {
         let branch = record.branch.clone();
         let (watcher, updates) = tokio::task::spawn_blocking(move || {
             let mut watcher = Watcher::new();
@@ -652,6 +589,96 @@ impl TicketSession {
             .await
             .map_err(|_| RequestError::SessionIo)?
             .map_err(|_| RequestError::SessionIo)
+    }
+}
+
+struct PreparedSession {
+    ticket: String,
+    command: PtyCommand,
+    lanes: Option<Lanes>,
+    hook_config: Option<hooks::HookConfigGuard>,
+}
+
+impl PreparedSession {
+    fn prepare(
+        options: &SessionOptions,
+        ipc_endpoint: &OsStr,
+        prompt: Option<&str>,
+        mode: CreateTicketMode,
+    ) -> io::Result<Self> {
+        let workspace = options.workspace.canonicalize()?;
+        if !workspace.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        let home = env::home_dir().ok_or_else(|| io::Error::other("home directory unavailable"))?;
+        let profiles = load_harnesses(&home, &workspace).map_err(io::Error::other)?;
+        let harness = profiles.get(&options.harness).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown harness {:?}", options.harness),
+            )
+        })?;
+        if harness.binary.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty harness binary",
+            ));
+        }
+        let lanes = Lanes::load(
+            &workspace,
+            &options.ticket,
+            &options.harness,
+            harness.prompt_patterns.as_deref(),
+        )?;
+        let (command, hook_config) =
+            prepare_command(options, &workspace, harness, ipc_endpoint, mode, prompt)?;
+        Ok(Self {
+            ticket: options.ticket.clone(),
+            command,
+            lanes,
+            hook_config,
+        })
+    }
+
+    fn hook_filter(&self) -> Option<hooks::ManagedHookFilter> {
+        self.hook_config
+            .as_ref()
+            .map(hooks::HookConfigGuard::diff_filter)
+    }
+
+    fn spawn(self, registry: ViewportRegistry) -> io::Result<TicketSession> {
+        let Self {
+            ticket,
+            command,
+            lanes,
+            hook_config,
+        } = self;
+        let size = PtySize::default();
+        let viewport = registry.register(&ticket, size.rows, size.cols)?;
+        let (exit, exits) = mpsc::unbounded_channel();
+        match PtySession::spawn(&ticket, command, size, exit) {
+            Ok(pty) => Ok(TicketSession {
+                ticket,
+                pty,
+                registry,
+                viewport,
+                exits,
+                exit: None,
+                lanes,
+                watched_ticket: None,
+                watcher: None,
+                updates: None,
+                _hook_config: hook_config,
+                #[cfg(test)]
+                fail_after_prefix: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                write_calls: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            Err(error) => {
+                registry.retire(&ticket, &viewport)?;
+                Err(error)
+            }
+        }
     }
 }
 
