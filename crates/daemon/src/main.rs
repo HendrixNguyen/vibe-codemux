@@ -423,6 +423,7 @@ fn serve(options: &Options) -> io::Result<()> {
                     worktree: record.worktree.clone(),
                     branch: record.branch.clone(),
                     base_branch: record.base_branch.clone(),
+                    managed_hook: None,
                 };
                 if let Err(error) = runtime.block_on(session.watch(registration, &config.harness)) {
                     let cleanup = runtime.block_on(session.cancel());

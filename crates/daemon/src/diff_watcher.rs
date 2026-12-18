@@ -4,7 +4,7 @@ use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _}
 use std::{
     collections::{HashMap, HashSet},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -14,6 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+
+#[cfg(any(unix, windows))]
+mod clean_filter;
+
+#[cfg(any(unix, windows))]
+pub use crate::ticket_session::hooks::ManagedHookFilter;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiffStats {
@@ -30,9 +36,37 @@ pub struct Registration {
     pub worktree: PathBuf,
     pub branch: String,
     pub base_branch: String,
+    #[cfg(any(unix, windows))]
+    pub managed_hook: Option<ManagedHookFilter>,
 }
 impl Registration {
     pub fn scan(&self) -> io::Result<DiffStats> {
+        let (primary, repo) = self.open_repositories()?;
+        let base = primary
+            .find_reference(&format!("refs/heads/{}", self.base_branch))
+            .map_err(io::Error::other)?;
+        let tree = base.peel_to_tree().map_err(io::Error::other)?;
+        let mut options = DiffOptions::new();
+        options
+            .include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .show_untracked_content(true);
+        let net = repo
+            .diff_tree_to_workdir(Some(&tree), Some(&mut options))
+            .map_err(io::Error::other)?;
+
+        let mut stats = DiffStats::default();
+        let mut seen = HashSet::new();
+        for (index, delta) in net.deltas().enumerate() {
+            let path = delta_path(&delta);
+            seen.extend(path.map(Path::to_owned));
+            self.add_delta_stats(&repo, &net, index, &delta, path, &mut stats)?;
+        }
+        self.add_ignored_tracked_additions(&repo, &tree, &seen, &mut stats)?;
+        Ok(stats)
+    }
+
+    fn open_repositories(&self) -> io::Result<(Repository, Repository)> {
         let primary = Repository::open(&self.primary_repo).map_err(io::Error::other)?;
         let repo = Repository::open(&self.worktree).map_err(io::Error::other)?;
         if self.primary_repo.canonicalize()?
@@ -55,81 +89,142 @@ impl Registration {
         {
             return Err(io::Error::other("worktree identity or branch changed"));
         }
-        let base = primary
-            .find_reference(&format!("refs/heads/{}", self.base_branch))
-            .map_err(io::Error::other)?;
-        let tree = base.peel_to_tree().map_err(io::Error::other)?;
-        let mut options = DiffOptions::new();
-        options
-            .include_untracked(true)
-            .recurse_untracked_dirs(true)
-            .show_untracked_content(true);
-        let net = repo
-            .diff_tree_to_workdir(Some(&tree), Some(&mut options))
-            .map_err(io::Error::other)?;
-        let seen: HashSet<_> = net
-            .deltas()
-            .filter_map(|delta| {
-                delta
-                    .new_file()
-                    .path()
-                    .or_else(|| delta.old_file().path())
-                    .map(|path| path.to_owned())
-            })
-            .collect();
+        Ok((primary, repo))
+    }
 
-        // The net diff deliberately ignores index deltas like a staged deletion
-        // followed by recreation. Its directory walk also omits ignored names
-        // absent from the base tree, even if they are currently tracked. Add
-        // only those missing tracked additions from a second, index-aware diff.
-        // Do not disable the ignore rules or descend through ignored caches.
+    fn add_ignored_tracked_additions(
+        &self,
+        repo: &Repository,
+        tree: &git2::Tree<'_>,
+        seen: &HashSet<PathBuf>,
+        stats: &mut DiffStats,
+    ) -> io::Result<()> {
+        // The net diff ignores index-only changes. The index-aware diff also
+        // finds tracked additions under ignored names absent from the base.
         let known = repo
-            .diff_tree_to_workdir_with_index(Some(&tree), None)
+            .diff_tree_to_workdir_with_index(Some(tree), None)
             .map_err(io::Error::other)?;
-        let mut stats = DiffStats::default();
-        add_stats(&net, &mut stats)?;
-        for (idx, delta) in known
+        for (index, delta) in known
             .deltas()
             .enumerate()
             .filter(|(_, delta)| delta.status() == git2::Delta::Added)
         {
-            let file = delta.new_file();
-            let Some(path) = file.path().filter(|path| !seen.contains(*path)) else {
+            let Some(path) = delta_path(&delta).filter(|path| !seen.contains(*path)) else {
                 continue;
             };
             match self.worktree.join(path).symlink_metadata() {
-                Ok(_) => (),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Ok(_) => self.add_delta_stats(repo, &known, index, &delta, Some(path), stats)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                 Err(error) => return Err(error),
             }
-            stats.files_changed += 1;
-            // Parse hunks only for this missing entry, not for all index deltas.
-            if let Some(patch) = git2::Patch::from_diff(&known, idx).map_err(io::Error::other)? {
-                let (_, added, removed) = patch.line_stats().map_err(io::Error::other)?;
-                stats.added += added as u64;
-                stats.removed += removed as u64;
-            }
         }
-        Ok(stats)
+        Ok(())
+    }
+
+    fn add_delta_stats(
+        &self,
+        #[cfg_attr(not(any(unix, windows)), allow(unused_variables))] repo: &Repository,
+        diff: &git2::Diff<'_>,
+        index: usize,
+        #[cfg_attr(not(any(unix, windows)), allow(unused_variables))] delta: &git2::DiffDelta<'_>,
+        #[cfg_attr(not(any(unix, windows)), allow(unused_variables))] path: Option<&Path>,
+        stats: &mut DiffStats,
+    ) -> io::Result<()> {
+        #[cfg(any(unix, windows))]
+        if let Some(filter) = &self.managed_hook
+            && path.is_some_and(|path| filter.matches_path(path))
+            && add_managed_hook_stats(repo, &self.worktree, filter, delta, stats)?
+        {
+            return Ok(());
+        }
+        stats.files_changed += 1;
+        if let Some(patch) = git2::Patch::from_diff(diff, index).map_err(io::Error::other)? {
+            add_patch_stats(&patch, stats)?;
+        }
+        Ok(())
     }
 }
 
-fn add_stats(diff: &git2::Diff<'_>, stats: &mut DiffStats) -> io::Result<()> {
-    stats.files_changed += diff.deltas().count() as u64;
-    diff.foreach(
-        &mut |_, _| true,
-        None,
-        None,
-        Some(&mut |_, _, line| {
-            match line.origin() {
-                '+' => stats.added += 1,
-                '-' => stats.removed += 1,
-                _ => {}
-            }
-            true
-        }),
-    )
-    .map_err(io::Error::other)
+fn delta_path<'diff>(delta: &git2::DiffDelta<'diff>) -> Option<&'diff Path> {
+    delta.new_file().path().or_else(|| delta.old_file().path())
+}
+
+fn add_patch_stats(patch: &git2::Patch<'_>, stats: &mut DiffStats) -> io::Result<()> {
+    let (_, added, removed) = patch.line_stats().map_err(io::Error::other)?;
+    stats.added += added as u64;
+    stats.removed += removed as u64;
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn add_managed_hook_stats(
+    repo: &Repository,
+    worktree: &Path,
+    filter: &ManagedHookFilter,
+    delta: &git2::DiffDelta<'_>,
+    stats: &mut DiffStats,
+) -> io::Result<bool> {
+    use git2::FileMode::{Blob, BlobExecutable, Unreadable};
+
+    let relative = filter.relative_path();
+    let old_mode = delta.old_file().mode();
+    let new_mode = delta.new_file().mode();
+    let base = match old_mode {
+        Blob | BlobExecutable => Some(
+            repo.find_blob(delta.old_file().id())
+                .map_err(io::Error::other)?,
+        ),
+        Unreadable => None,
+        _ => return Ok(false),
+    };
+    let path = worktree.join(relative);
+    let current = match path.symlink_metadata() {
+        Ok(metadata)
+            if metadata.is_file()
+                && matches!(new_mode, Blob | BlobExecutable)
+                && path.parent().is_some_and(|parent| {
+                    parent
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.is_dir())
+                }) =>
+        {
+            filter.strip_bytes(&std::fs::read(path)?)
+        }
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let current = current
+        .map(|bytes| clean_filter::apply(repo, relative, bytes))
+        .transpose()
+        .map_err(io::Error::other)?;
+    let old = base.as_ref().map(git2::Blob::content);
+    let new = current.as_deref();
+    // Libgit2 already accounts for core.filemode in the delta's mode fields.
+    if old != new || (new.is_some() && old_mode != new_mode) {
+        stats.files_changed += 1;
+    }
+    if old != new {
+        let attribute = repo
+            .get_attr(relative, "diff", git2::AttrCheckFlags::FILE_THEN_INDEX)
+            .map_err(io::Error::other)?;
+        let mut options = DiffOptions::new();
+        let options = match git2::AttrValue::from_string(attribute) {
+            git2::AttrValue::False => return Ok(true),
+            git2::AttrValue::True => Some(options.force_text(true)),
+            _ => None,
+        };
+        let patch = git2::Patch::from_buffers(
+            old.unwrap_or_default(),
+            old.map(|_| relative),
+            new.unwrap_or_default(),
+            new.map(|_| relative),
+            options,
+        )
+        .map_err(io::Error::other)?;
+        add_patch_stats(&patch, stats)?;
+    }
+    Ok(true)
 }
 
 const QUIET: Duration = Duration::from_millis(300);
