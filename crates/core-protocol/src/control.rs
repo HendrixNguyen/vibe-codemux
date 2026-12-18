@@ -166,6 +166,8 @@ pub enum RequestError {
     NotFound,
     Busy,
     SessionIo,
+    /// The selected harness executable was not found at admission.
+    HarnessUnavailable,
     /// Admission failed and at least one owned resource could not be rolled back.
     AdmissionCleanupFailed,
 }
