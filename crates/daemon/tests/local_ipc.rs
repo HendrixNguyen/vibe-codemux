@@ -61,34 +61,100 @@ fn daemon_command(endpoint: &Endpoint, state: &std::path::Path) -> std::process:
     command
 }
 
+const DOTTED_HARNESS_PATH: &str = "tools/my.tool.exe";
+
+fn write_dotted_harness_fixture(workspace: &std::path::Path, cwd: &std::path::Path) {
+    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
+    std::fs::create_dir_all(workspace.join("tools")).unwrap();
+    std::fs::create_dir_all(cwd.join("tools")).unwrap();
+    #[cfg(unix)]
+    let (binary, args) = {
+        let path = workspace.join(DOTTED_HARNESS_PATH);
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nprintf '%s' \"$FLEET_CREATE_PROMPT\" > received-prompt\nprintf '%s' \"$0\" > harness-location\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (DOTTED_HARNESS_PATH, "[]")
+    };
+    #[cfg(windows)]
+    let (binary, args) = {
+        let fixture = std::env::current_exe().unwrap();
+        std::fs::copy(&fixture, workspace.join(DOTTED_HARNESS_PATH)).unwrap();
+        // A suffix-replacing lookup can select this competing binary from PATH.
+        std::fs::copy(&fixture, cwd.join("tools/my.exe")).unwrap();
+        (
+            "tools/my.tool",
+            "['--ignored', '--exact', 'create_prompt_fixture']",
+        )
+    };
+    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
+        "[harnesses.fixture]\nbinary = './{binary}'\ninteractive_args = {args}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+    )).unwrap();
+}
+
+fn dotted_harness_daemon_command(
+    endpoint: &Endpoint,
+    state: &std::path::Path,
+    cwd: &std::path::Path,
+) -> std::process::Command {
+    let mut command = daemon_command(endpoint, state);
+    command.current_dir(cwd);
+    #[cfg(windows)]
+    {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(cwd.to_path_buf()).chain(std::env::split_paths(&path)),
+        )
+        .unwrap();
+        command.env("PATH", path).env("PATHEXT", ".EXE");
+    }
+    command
+}
+
+async fn assert_dotted_harness_launched_in_worktree(worktree: &std::path::Path) {
+    let marker = worktree.join("harness-location");
+    let executable = timeout(DEADLINE, async {
+        loop {
+            if let Ok(executable) = std::fs::read_to_string(&marker)
+                && let Ok(path) = std::fs::canonicalize(executable)
+            {
+                break path;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        executable,
+        worktree.join(DOTTED_HARNESS_PATH).canonicalize().unwrap()
+    );
+}
+
 #[tokio::test]
 async fn create_ticket_on_normal_daemon_returns_success() {
     let endpoint = Endpoint::private();
     let root = endpoint._directory.path();
     let state = root.join("state");
     let workspace = root.join("project");
-    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
-    #[cfg(unix)]
-    let (binary, args) = (
-        serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap(),
-        "['--ignored', '--exact', 'create_prompt_fixture']",
-    );
-    #[cfg(windows)]
-    let (binary, args) = ("'cmd.exe'".to_owned(), "[]");
-    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
-        "[harnesses.fixture]\nbinary = {binary}\ninteractive_args = {args}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
-    )).unwrap();
+    let cwd = root.join("daemon-cwd");
+    write_dotted_harness_fixture(&workspace, &cwd);
     let repo = git2::Repository::init(&workspace).unwrap();
     repo.set_head("refs/heads/main").unwrap();
     let mut index = repo.index().unwrap();
     index
         .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
         .unwrap();
+    index
+        .add_path(std::path::Path::new(DOTTED_HARNESS_PATH))
+        .unwrap();
     let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
     let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
     repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
         .unwrap();
-    let started = daemon_command(&endpoint, &state)
+    let started = dotted_harness_daemon_command(&endpoint, &state, &cwd)
         .args(["--run-for", "60", "--trusted-repo"])
         .arg(&workspace)
         .output()
@@ -155,33 +221,19 @@ async fn create_ticket_on_normal_daemon_returns_success() {
     assert_eq!(event["ticket"]["title"], "fixture");
     assert_eq!(event["ticket"]["harness_id"], "fixture");
     assert_eq!(event["ticket"]["lane"]["type"], "Working");
-    #[cfg(unix)]
-    {
-        let parent = std::fs::read_dir(state.join("worktrees"))
+    assert_dotted_harness_launched_in_worktree(worktree_path).await;
+    assert!(!cwd.join("received-prompt").exists());
+    assert!(!workspace.join("received-prompt").exists());
+    assert_eq!(
+        std::fs::read_to_string(worktree_path.join("received-prompt")).unwrap(),
+        "literal $(touch SHOULD_NOT_EXIST)\n'quoted'"
+    );
+    assert!(!worktree_path.join("SHOULD_NOT_EXIST").exists());
+    assert!(
+        !std::fs::read_to_string(state.join("daemon.log"))
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let worktree = parent.join(id);
-        timeout(DEADLINE, async {
-            while !worktree.join("received-prompt").exists() {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(worktree.join("received-prompt")).unwrap(),
-            "literal $(touch SHOULD_NOT_EXIST)\n'quoted'"
-        );
-        assert!(!worktree.join("SHOULD_NOT_EXIST").exists());
-        assert!(
-            !std::fs::read_to_string(state.join("daemon.log"))
-                .unwrap()
-                .contains("touch SHOULD_NOT_EXIST")
-        );
-    }
+            .contains("touch SHOULD_NOT_EXIST")
+    );
 
     let second = session_request(
         &endpoint,
@@ -455,7 +507,11 @@ async fn failed_create_ticket_preserves_existing_worktree() {
         }),
     )
     .await;
-    assert_eq!(reply["response"], "error", "{reply}");
+    assert_eq!(
+        reply,
+        serde_json::json!({"protocol_version": 1, "response": "error", "code": "harness_unavailable"}),
+        "a missing-CLI reply must not contain the configured binary or any host paths"
+    );
     let retry = session_request(&endpoint, serde_json::json!({
         "protocol_version": 1, "request": "create_ticket", "title": "fixture",
         "harness_id": "fixture", "base_branch": "main", "prompt": "failed start", "client_request_key": "failed-key"
@@ -519,6 +575,12 @@ fn create_prompt_fixture() {
     std::fs::write(
         "received-prompt",
         std::env::var("FLEET_CREATE_PROMPT").unwrap(),
+    )
+    .unwrap();
+    #[cfg(windows)]
+    std::fs::write(
+        "harness-location",
+        std::env::current_exe().unwrap().to_str().unwrap(),
     )
     .unwrap();
     std::thread::sleep(Duration::from_secs(30));

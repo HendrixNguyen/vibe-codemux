@@ -1,5 +1,5 @@
 //! Bounded routing for explicitly configured and newly admitted sessions.
-use std::{collections::HashMap, ffi::OsString, future::Future, io, path::PathBuf};
+use std::{collections::HashMap, error::Error, ffi::OsString, future::Future, io, path::PathBuf};
 
 use core_protocol::{ClientRequest, ControlReply, CreateTicketMode, RequestError};
 use sha2::{Digest, Sha256};
@@ -9,7 +9,7 @@ use tokio::{
 };
 
 use crate::{
-    admission::TrustedProject,
+    admission::{HarnessUnavailableError, TrustedProject},
     local_ipc::{EventPublisher, RoutedRequest, viewport::ViewportRegistry},
     ticket_session::{AdmissionSnapshotError, CreateSessionParams, TicketSession},
 };
@@ -291,15 +291,24 @@ fn has_capacity(limit: u64, active: usize, pending: usize) -> bool {
     (active as u64).saturating_add(pending as u64) < limit
 }
 
-pub(crate) fn admission_failure(error: &(dyn std::error::Error + 'static)) -> ControlReply {
-    let provisioning = error.downcast_ref::<crate::worktree::ProvisionError>();
-    let snapshot = error
-        .downcast_ref::<AdmissionSnapshotError>()
-        .or_else(|| error.source()?.downcast_ref::<AdmissionSnapshotError>());
+fn find_error<'a, E: Error + 'static>(mut error: &'a (dyn Error + 'static)) -> Option<&'a E> {
+    loop {
+        if let Some(found) = error.downcast_ref() {
+            return Some(found);
+        }
+        error = error.source()?;
+    }
+}
+
+pub(crate) fn admission_failure(error: &(dyn Error + 'static)) -> ControlReply {
+    let provisioning = find_error::<crate::worktree::ProvisionError>(error);
+    let snapshot = find_error::<AdmissionSnapshotError>(error);
     let code = if provisioning.is_some_and(|error| !error.cleanup_failures().is_empty())
         || snapshot.is_some_and(|error| error.cleanup.is_some())
     {
         RequestError::AdmissionCleanupFailed
+    } else if find_error::<HarnessUnavailableError>(error).is_some() {
+        RequestError::HarnessUnavailable
     } else if snapshot.is_some() {
         RequestError::SessionIo
     } else {

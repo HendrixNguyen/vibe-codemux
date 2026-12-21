@@ -3,13 +3,13 @@
 use std::{
     env,
     error::Error,
-    io,
+    fmt, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use core_protocol::ProjectConfig;
+use core_protocol::{HarnessProfile, ProjectConfig, resolve_executable};
 use git2::Repository;
 
 use crate::{
@@ -19,6 +19,34 @@ use crate::{
 
 type ErrorBox = Box<dyn Error + Send + Sync>;
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(0);
+
+/// The configured harness executable did not pass the admission preflight.
+#[derive(Debug)]
+pub struct HarnessUnavailableError {
+    harness_id: String,
+}
+
+impl HarnessUnavailableError {
+    pub(crate) fn new(harness_id: &str) -> Self {
+        Self {
+            harness_id: harness_id.to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for HarnessUnavailableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "harness '{}' CLI is unavailable", self.harness_id)
+    }
+}
+
+impl Error for HarnessUnavailableError {}
+
+/// The profile and absolute executable path selected by preflight.
+pub struct ResolvedHarness {
+    pub profile: HarnessProfile,
+    pub executable: PathBuf,
+}
 
 /// An authority granted by the daemon operator, never by an IPC client.
 #[derive(Debug, Clone)]
@@ -69,7 +97,7 @@ impl TrustedProject {
         harness: &str,
         slug: &str,
         root: Option<&Path>,
-        start: impl FnOnce(&str, &str, &ProvisionedWorktree) -> Result<T, ErrorBox>,
+        start: impl FnOnce(&str, &str, &ProvisionedWorktree, ResolvedHarness) -> Result<T, ErrorBox>,
     ) -> Result<Admission<T>, ErrorBox> {
         let config = ProjectConfig::load(&self.checkout)?;
         if config.base_branch != base {
@@ -79,15 +107,14 @@ impl TrustedProject {
             )
             .into());
         }
-        let home = env::home_dir().ok_or_else(|| io::Error::other("home directory unavailable"))?;
-        validate_harness(&home, &self.checkout, harness)?;
+        resolve_harness(&self.checkout, harness)?;
         let ticket = allocate_ticket()?;
         let (worktree, session) =
             worktree::provision_and_then(&self.checkout, &ticket, slug, root, base, |worktree| {
-                // Session startup reads profiles from the checked-out base, which may
-                // differ from the primary checkout's uncommitted configuration.
-                validate_harness(&home, &worktree.path, harness)?;
-                start(&ticket, harness, worktree)
+                // The base checkout can differ from the primary. Launch with the
+                // profile and executable resolved here, while rollback is still armed.
+                let resolved = resolve_harness(&worktree.path, harness)?;
+                start(&ticket, harness, worktree, resolved)
             })?;
         Ok(Admission {
             ticket,
@@ -97,15 +124,23 @@ impl TrustedProject {
     }
 }
 
-fn validate_harness(home: &Path, checkout: &Path, harness: &str) -> Result<(), ErrorBox> {
-    let profiles = load_harnesses(home, checkout)?;
-    let profile = profiles
-        .get(harness)
+pub(crate) fn resolve_harness(
+    workspace: &Path,
+    harness: &str,
+) -> Result<ResolvedHarness, ErrorBox> {
+    let home = env::home_dir().ok_or_else(|| io::Error::other("home directory unavailable"))?;
+    let profile = load_harnesses(&home, workspace)?
+        .remove(harness)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown harness"))?;
-    if profile.binary.is_empty() {
+    if profile.binary.trim().is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty harness binary").into());
     }
-    Ok(())
+    let executable = resolve_executable(&profile.binary, workspace)
+        .ok_or_else(|| HarnessUnavailableError::new(harness))?;
+    Ok(ResolvedHarness {
+        profile,
+        executable,
+    })
 }
 
 fn allocate_ticket() -> io::Result<String> {
