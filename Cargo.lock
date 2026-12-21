@@ -628,6 +628,7 @@ dependencies = [
  "core-protocol",
  "git2",
  "interprocess",
+ "libgit2-sys",
  "notify",
  "portable-pty",
  "rustix",
