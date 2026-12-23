@@ -8,6 +8,7 @@ mod ipc;
 pub mod launch_env;
 pub mod project_picker;
 pub mod project_switch;
+pub mod pty_input;
 pub mod shell;
 pub mod spawn_modal;
 pub mod ticket_board;
