@@ -120,20 +120,18 @@ impl PtySession {
                 let Ok(mut running) = started.recv() else {
                     return;
                 };
-                let outcome = match supervise(&mut running, control) {
-                    Ok(code) => PtyExitOutcome::Exited { code },
-                    Err(error) => PtyExitOutcome::WaitFailed {
-                        message: error.to_string(),
-                    },
-                };
-                drop(stop_writer);
-                let _ = exits.send(PtyExitEvent {
-                    ticket_id: event_ticket_id,
-                    outcome,
-                });
-                // ClosePseudoConsole may wait for the reader to drain its last bytes.
-                // This thread, not the async caller, owns the final master handle.
-                drop(running);
+                let (result, cancelled) = supervise(&mut running, &control);
+                let Running { child, master } = running;
+                finish_supervisor(
+                    event_ticket_id,
+                    result,
+                    cancelled,
+                    &control,
+                    stop_writer,
+                    child,
+                    master,
+                    &exits,
+                );
             })?;
 
         let child = pair
@@ -315,6 +313,9 @@ fn pump_input(
 ) {
     let needs_reply = matches!(cursor_query.recv_timeout(CURSOR_STARTUP_DEADLINE), Ok(true));
     drop(cursor_query);
+    if closed.load(Ordering::Acquire) {
+        return;
+    }
     if needs_reply && writer.write_all(HOME_CURSOR).is_err() {
         return;
     }
@@ -339,11 +340,13 @@ fn pump_input(
 
 fn supervise(
     running: &mut Running,
-    control: thread_channel::Receiver<ResizeRequest>,
-) -> io::Result<i32> {
+    control: &thread_channel::Receiver<ResizeRequest>,
+) -> (io::Result<i32>, bool) {
     loop {
-        if let Some(code) = completed(&mut *running.child)? {
-            return Ok(code);
+        match completed(&mut *running.child) {
+            Ok(Some(code)) => return (Ok(code), false),
+            Err(error) => return (Err(error), false),
+            Ok(None) => {}
         }
         match control.recv_timeout(EXIT_POLL) {
             Ok(ResizeRequest(size, reply)) if !reply.is_closed() => {
@@ -351,10 +354,47 @@ fn supervise(
             }
             Ok(_) | Err(thread_channel::RecvTimeoutError::Timeout) => (),
             Err(thread_channel::RecvTimeoutError::Disconnected) => {
-                return terminate(&mut *running.child);
+                return (terminate(&mut *running.child), true);
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_supervisor<C, M>(
+    ticket_id: String,
+    result: io::Result<i32>,
+    cancelled: bool,
+    control: &thread_channel::Receiver<ResizeRequest>,
+    stop_writer: StopWriter,
+    child: C,
+    master: M,
+    exits: &mpsc::UnboundedSender<PtyExitEvent>,
+) {
+    let outcome = match result {
+        Ok(code) => PtyExitOutcome::Exited { code },
+        Err(error) => PtyExitOutcome::WaitFailed {
+            message: error.to_string(),
+        },
+    };
+    drop(stop_writer);
+    drop(child);
+    let disconnected = cancelled
+        || matches!(
+            control.try_recv(),
+            Err(thread_channel::TryRecvError::Disconnected)
+        );
+    // Session fields drop in declaration order. Once controls disconnect,
+    // output is already closed, so ClosePseudoConsole can finish as the reader drains.
+    let master = if disconnected {
+        drop(master);
+        None
+    } else {
+        Some(master)
+    };
+    let _ = exits.send(PtyExitEvent { ticket_id, outcome });
+    // On natural exit, notify the consumer before waiting for the last output to drain.
+    drop(master);
 }
 
 fn process_handle(child: &dyn Child) -> io::Result<HANDLE> {
@@ -388,7 +428,68 @@ fn terminate(child: &mut dyn Child) -> io::Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
+
+    struct OnDrop<F: FnMut()>(F);
+
+    impl<F: FnMut()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    fn assert_supervisor_drop_order(
+        control: &thread_channel::Receiver<ResizeRequest>,
+        cancelled: bool,
+        expected: &[&str],
+    ) {
+        let order = RefCell::new(Vec::new());
+        let (exits, events) = mpsc::unbounded_channel::<PtyExitEvent>();
+        let events = RefCell::new(events);
+        let record = |dropped| {
+            let mut order = order.borrow_mut();
+            if let Ok(event) = events.borrow_mut().try_recv() {
+                assert_eq!(event.ticket_id, "T-104");
+                assert_eq!(event.outcome, PtyExitOutcome::Exited { code: 0 });
+                order.push("event");
+            }
+            order.extend(dropped);
+        };
+        let (writes, _requests) = mpsc::channel(1);
+        finish_supervisor(
+            "T-104".into(),
+            Ok(0),
+            cancelled,
+            control,
+            StopWriter {
+                closed: Arc::new(AtomicBool::new(false)),
+                writes,
+            },
+            OnDrop(|| record(Some("child"))),
+            OnDrop(|| record(Some("master"))),
+            &exits,
+        );
+        record(None);
+        assert_eq!(order.into_inner(), expected);
+    }
+
+    #[test]
+    fn cancelled_supervisor_drops_child_and_master_before_exit_event() {
+        let (controls, control) = thread_channel::channel();
+        drop(controls);
+        // Exercise cancellation observed both in supervise and during finalization.
+        for cancelled in [true, false] {
+            assert_supervisor_drop_order(&control, cancelled, &["child", "master", "event"]);
+        }
+    }
+
+    #[test]
+    fn natural_exit_drops_child_before_and_master_after_exit_event() {
+        let (_controls, control) = thread_channel::channel();
+        assert_supervisor_drop_order(&control, false, &["child", "event", "master"]);
+    }
 
     #[test]
     fn a_cursor_query_is_not_stripped_if_the_writer_has_timed_out() {
