@@ -7,6 +7,7 @@ use std::{
     fmt, fs,
     io::{self, Write},
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 use core_protocol::ProjectConfig;
@@ -413,6 +414,57 @@ fn write_git_file(path: &Path, prefix: &[u8], value: &[u8]) -> io::Result<()> {
     file.write_all(b"\n")
 }
 
+pub(super) fn remove_dir_all_retrying<F, P>(
+    mut remove: F,
+    is_retryable: P,
+    delays: &[Duration],
+) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+    P: Fn(&io::Error) -> bool,
+{
+    let mut delays = delays.iter();
+    loop {
+        match remove() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                let Some(delay) = delays.next().filter(|_| is_retryable(&error)) else {
+                    return Err(error);
+                };
+                std::thread::sleep(*delay);
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn is_transient_remove_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::DirectoryNotEmpty
+    ) || matches!(error.raw_os_error(), Some(5 | 32 | 145))
+}
+
+fn remove_dir_all_with_retry(path: &Path) -> io::Result<()> {
+    // Windows can briefly retain process, working directory, or executable handles.
+    #[cfg(windows)]
+    const WINDOWS_ROLLBACK_RETRY_DELAYS: &[Duration] = &[
+        Duration::from_millis(10),
+        Duration::from_millis(20),
+        Duration::from_millis(40),
+        Duration::from_millis(80),
+        Duration::from_millis(150),
+        Duration::from_millis(250),
+        Duration::from_millis(450),
+    ];
+    #[cfg(windows)]
+    let (is_retryable, delays) = (is_transient_remove_error, WINDOWS_ROLLBACK_RETRY_DELAYS);
+    #[cfg(not(windows))]
+    let (is_retryable, delays) = (|_: &io::Error| false, &[][..]);
+    remove_dir_all_retrying(|| fs::remove_dir_all(path), is_retryable, delays)
+}
+
 #[derive(Default)]
 struct Acquired<'repo> {
     branch: Option<Reference<'repo>>,
@@ -424,9 +476,7 @@ impl Acquired<'_> {
     fn rollback(self, repo: &Repository) -> Vec<String> {
         let mut failures = Vec::new();
         for path in [self.metadata, self.checkout].into_iter().flatten() {
-            if let Err(error) = fs::remove_dir_all(&path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
+            if let Err(error) = remove_dir_all_with_retry(&path) {
                 failures.push(format!("remove {}: {error}", path.display()));
             }
         }

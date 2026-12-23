@@ -5,6 +5,7 @@ use std::{
     process::Command,
     sync::Barrier,
     thread,
+    time::Duration,
 };
 
 use core_protocol::{ControlReply, RequestError};
@@ -14,12 +15,95 @@ use tempfile::TempDir;
 use crate::{
     admission::{HarnessUnavailableError, TrustedProject},
     session_dispatch::admission_failure,
-    worktree::{ProvisionError, Stage, provision, provision_and_then, provision_with},
+    worktree::{
+        ProvisionError, Stage, is_transient_remove_error, provision, provision_and_then,
+        provision_with, remove_dir_all_retrying,
+    },
 };
 
 const ID: &str = "T-104";
 const SLUG: &str = "isolate";
 const BRANCH: &str = "fleet/t-104-isolate";
+
+#[test]
+fn remove_dir_all_retrying_succeeds_after_transient_errors() {
+    let mut attempts = [
+        Err(io::ErrorKind::PermissionDenied.into()),
+        Err(io::ErrorKind::DirectoryNotEmpty.into()),
+        Ok(()),
+    ]
+    .into_iter();
+    remove_dir_all_retrying(
+        || attempts.next().unwrap(),
+        is_transient_remove_error,
+        &[Duration::ZERO; 2],
+    )
+    .unwrap();
+    assert!(attempts.next().is_none());
+}
+
+#[test]
+fn remove_dir_all_retrying_treats_not_found_as_success() {
+    remove_dir_all_retrying(
+        || Err(io::ErrorKind::NotFound.into()),
+        |_| panic!("NotFound should bypass retry classification"),
+        &[Duration::ZERO],
+    )
+    .unwrap();
+}
+
+#[test]
+fn remove_dir_all_retrying_stops_on_non_retryable_error() {
+    let mut calls = 0;
+    let error = remove_dir_all_retrying(
+        || {
+            calls += 1;
+            Err(io::ErrorKind::InvalidInput.into())
+        },
+        is_transient_remove_error,
+        &[Duration::ZERO],
+    )
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn remove_dir_all_retrying_returns_last_error_after_exhaustion() {
+    let mut calls = 0;
+    let error = remove_dir_all_retrying(
+        || {
+            calls += 1;
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("attempt {calls}"),
+            ))
+        },
+        is_transient_remove_error,
+        &[Duration::ZERO; 2],
+    )
+    .unwrap_err();
+    assert_eq!(calls, 3);
+    assert_eq!(error.to_string(), "attempt 3");
+}
+
+#[test]
+fn is_transient_remove_error_matches_expected_kinds_and_os_codes() {
+    for kind in [
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::DirectoryNotEmpty,
+    ] {
+        assert!(is_transient_remove_error(&kind.into()));
+    }
+    for code in [5, 32, 145] {
+        let error = io::Error::from_raw_os_error(code);
+        assert!(is_transient_remove_error(&error));
+    }
+    assert!(!is_transient_remove_error(
+        &io::ErrorKind::InvalidInput.into()
+    ));
+    assert!(!is_transient_remove_error(&io::Error::from_raw_os_error(2)));
+}
 
 struct Fixture {
     _temp: TempDir,
