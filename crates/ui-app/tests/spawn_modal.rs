@@ -573,11 +573,17 @@ impl Wire {
     }
 
     async fn request(&mut self) -> (WireStream, ClientRequest) {
-        let mut stream = timeout(DEADLINE, self.accept()).await.unwrap();
+        self.request_phase("command").await
+    }
+
+    async fn request_phase(&mut self, phase: &str) -> (WireStream, ClientRequest) {
+        let mut stream = timeout(DEADLINE, self.accept())
+            .await
+            .unwrap_or_else(|_| panic!("timed out accepting {phase}"));
         let mut line = String::new();
         timeout(DEADLINE, BufReader::new(&mut stream).read_line(&mut line))
             .await
-            .unwrap()
+            .unwrap_or_else(|_| panic!("timed out reading {phase} request"))
             .unwrap();
         let message: ControlMessage<ClientRequest> = serde_json::from_str(&line).unwrap();
         assert_eq!(message.protocol_version, PROTOCOL_VERSION);
@@ -855,7 +861,7 @@ async fn unavailable_harness_warns_and_blocks_submit_until_an_installed_harness_
     )));
     assert!(has_text(&form, "Claude Code (Not installed)"));
     assert!(has_text(&form, "Codex CLI"));
-    let submit = recovery_button(&form);
+    let submit = modal_action_button(&app.dom, &form, "spawn-submit");
     let disabled_is = |edits: &[Mutation], expected| {
         edits.iter().any(|edit| matches!(edit,
             Mutation::SetAttribute { name: "disabled", id, value: AttributeValue::Bool(disabled), .. }
@@ -955,13 +961,48 @@ async fn harness_switch_clears_missing_cli_rejection_but_preserves_other_daemon_
     }
 }
 
-fn recovery_button(edits: &[Mutation]) -> ElementId {
+fn modal_action_button(dom: &VirtualDom, edits: &[Mutation], expected_id: &str) -> ElementId {
+    let root = dom.get_scope(ScopeId::APP).unwrap().root_node();
+    let modal = component_root(dom, root, "SpawnTicketModal").expect("modal mounted");
+    let actions = component_root(dom, modal, "SpawnModalActions").expect("modal actions mounted");
+    // Dioxus stores literal IDs in templates. The conditional action buttons are template roots.
+    let has_id = |attr: &TemplateAttribute| matches!(attr, TemplateAttribute::Static { name: "id", value, .. } if *value == expected_id);
+    let template_button = actions
+        .dynamic_nodes
+        .iter()
+        .filter_map(|node| match node {
+            DynamicNode::Fragment(nodes) => Some(nodes),
+            _ => None,
+        })
+        .flatten()
+        .find_map(|node| {
+            node.template
+                .roots
+                .iter()
+                .enumerate()
+                .find_map(|(index, root)| match root {
+                    TemplateNode::Element {
+                        tag: "button",
+                        attrs,
+                        ..
+                    } if attrs.iter().any(has_id) => node.mounted_root(index, dom),
+                    _ => None,
+                })
+        });
     edits
         .iter()
-        .filter_map(|edit| attribute(edit, "class"))
-        .find(|(_, class)| *class == MODAL_SUBMIT_CLASS)
-        .expect("recovery action rendered")
-        .0
+        .rev()
+        .find_map(|edit| match edit {
+            Mutation::LoadTemplate { id, .. } if Some(*id) == template_button => Some(*id),
+            _ => attribute(edit, "id")
+                .filter(|(_, value)| *value == expected_id)
+                .map(|(id, _)| id),
+        })
+        .unwrap_or_else(|| panic!("missing modal action button {expected_id}"))
+}
+
+fn recovery_button(dom: &VirtualDom, edits: &[Mutation]) -> ElementId {
+    modal_action_button(dom, edits, "spawn-check-status")
 }
 
 fn unselected_board_button(edits: &[Mutation]) -> ElementId {
@@ -1050,7 +1091,7 @@ impl RecoveryFixture {
     async fn submit_create(&mut self, form: &[Mutation]) -> (WireStream, ClientRequest) {
         self.app.submit(form);
         self.app.dom.render_immediate_to_vec();
-        self.wire.request().await
+        self.wire.request_phase("initial create").await
     }
 
     async fn lose_create_reply(&mut self) -> LostCreate {
@@ -1066,7 +1107,7 @@ impl RecoveryFixture {
         self.wire.assert_quiet(&mut self.app).await;
         LostCreate {
             key: create_key(original),
-            check_status: recovery_button(&edits),
+            check_status: recovery_button(&self.app.dom, &edits),
             form: listener(&form, "submit", 0),
             harness: listener(&form, "change", 0),
         }
@@ -1075,7 +1116,7 @@ impl RecoveryFixture {
     async fn check_status(&mut self, button: ElementId, key: String) -> WireStream {
         events::click(&self.app.dom, button);
         self.app.dom.render_immediate_to_vec();
-        let (command, request) = self.wire.request().await;
+        let (command, request) = self.wire.request_phase("status lookup").await;
         assert_eq!(
             request,
             ClientRequest::LookupCreateTicket {
@@ -1148,7 +1189,19 @@ async fn check_status_after_daemon_replacement_cannot_create_a_duplicate() {
         subscriber,
         app,
     } = fixture;
+    #[cfg(windows)]
+    let retiring_client = {
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        // Occupy the retiring listening instance before dropping it so the UI
+        // cannot connect to it while Mio finishes cancelling its pending accept.
+        ClientOptions::new()
+            .open(&endpoint)
+            .expect("connect to retiring command listener")
+    };
     drop(wire);
+    #[cfg(windows)]
+    drop(retiring_client);
     let wire = Wire::bind(&endpoint);
     let mut fixture = RecoveryFixture {
         _temp,
@@ -1175,9 +1228,9 @@ async fn check_status_after_daemon_replacement_cannot_create_a_duplicate() {
     assert_eq!(*fixture.app.mode.peek(), InputMode::ModalOpen);
     fixture.wire.assert_quiet(&mut fixture.app).await;
 
-    events::click(&fixture.app.dom, recovery_button(&edits));
+    events::click(&fixture.app.dom, recovery_button(&fixture.app.dom, &edits));
     fixture.app.dom.render_immediate_to_vec();
-    let (_, explicit_create) = fixture.wire.request().await;
+    let (_, explicit_create) = fixture.wire.request_phase("explicit create").await;
     assert_ne!(create_key(explicit_create), key);
     fixture.wire.assert_quiet(&mut fixture.app).await;
 }
@@ -1217,7 +1270,9 @@ async fn lookup_timeout_preserves_pending_key_and_blocks_duplicate_creation() {
     let admitted = fixture.publish_match(1).await;
     let board = fixture.expect_advisory_matches(&[&admitted]).await;
     let admitted_button = unselected_board_button(&board);
-    let retry = fixture.check_status(recovery_button(&edits), key).await;
+    let retry = fixture
+        .check_status(recovery_button(&fixture.app.dom, &edits), key)
+        .await;
     fixture
         .expect_selected(retry, admitted, admitted_button)
         .await;
