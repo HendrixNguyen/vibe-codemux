@@ -1,5 +1,7 @@
 //! Shared ticket types, control messages, terminal frames, and project configuration.
 
+use std::{fs, io, path::Path};
+
 mod control;
 mod harness_config;
 mod project_config;
@@ -10,15 +12,25 @@ mod viewport;
 
 pub use control::{
     ClientRequest, ControlMessage, ControlReply, CreateTicketMode, DEFAULT_CONTROL_ENDPOINT,
-    HookEvent, MAX_CONTROL_EVENT_BYTES, MAX_HOOK_REASON_BYTES, PROTOCOL_VERSION, PtyExitOutcome,
-    RequestError, ServerEvent, TriageAction,
+    HookEvent, MAX_CONTROL_EVENT_BYTES, MAX_CONTROL_REQUEST_BYTES, MAX_HOOK_REASON_BYTES,
+    PROTOCOL_VERSION, ProjectHarness, ProjectInfo, PtyExitOutcome, RequestError, ServerEvent,
+    TriageAction,
 };
 pub use harness_config::{
     HarnessConfigError, default_profiles, detect_harness_availability,
-    detect_harness_availability_with, load_harnesses, resolve_executable, resolve_executable_with,
+    detect_harness_availability_with, load_harnesses, load_harnesses_with_reader,
+    project_harnesses, resolve_executable, resolve_executable_with,
 };
 pub use project_config::{ProjectConfig, ProjectConfigError};
 pub use ticket::{
     CostTier, DiffFile, HarnessProfile, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
 };
 pub use viewport::{StyledRun, ViewportCodec, Vt100Snapshot};
+
+fn read_optional_config(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}

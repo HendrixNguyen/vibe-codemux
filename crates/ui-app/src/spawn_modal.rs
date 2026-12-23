@@ -5,8 +5,8 @@ use std::{
 };
 
 use core_protocol::{
-    ClientRequest, CreateTicketMode, HarnessProfile, ProjectConfig, RequestError, default_profiles,
-    detect_harness_availability, load_harnesses,
+    ClientRequest, CreateTicketMode, ProjectConfig, ProjectHarness, ProjectInfo, RequestError,
+    default_profiles, load_harnesses, project_harnesses,
 };
 use dioxus::prelude::*;
 
@@ -28,16 +28,24 @@ pub const MODAL_CANCEL_CLASS: &str = "rounded-md border border-zinc-700 px-4 py-
 pub const MODAL_WARNING_CLASS: &str =
     "rounded-md border border-amber-500/30 bg-amber-500/15 px-3 py-2 text-amber-400";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpawnContext {
-    pub profiles: BTreeMap<String, HarnessProfile>,
-    pub available_harnesses: BTreeMap<String, bool>,
+    pub profiles: BTreeMap<String, ProjectHarness>,
     pub default_base_branch: String,
     pub base_branches: Vec<String>,
     pub config_warning: Option<String>,
 }
 
 impl SpawnContext {
+    pub fn from_project(project: &ProjectInfo) -> Self {
+        Self {
+            profiles: project.harnesses.clone(),
+            default_base_branch: project.default_base_branch.clone(),
+            base_branches: project.base_branches.clone(),
+            config_warning: None,
+        }
+    }
+
     pub fn current() -> Self {
         let root = git_output(None, &["rev-parse", "--show-toplevel"]);
         Self::from_dirs(
@@ -80,11 +88,7 @@ impl SpawnContext {
 
         let profiles = profiles.unwrap_or_else(default_profiles);
         Self {
-            available_harnesses: detect_harness_availability(
-                &profiles,
-                repo.unwrap_or_else(|| Path::new(".")),
-            ),
-            profiles,
+            profiles: project_harnesses(&profiles, repo.unwrap_or_else(|| Path::new("."))),
             default_base_branch,
             base_branches,
             config_warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
@@ -92,10 +96,9 @@ impl SpawnContext {
     }
 
     pub fn is_harness_available(&self, harness_id: &str) -> bool {
-        self.available_harnesses
+        self.profiles
             .get(harness_id)
-            .copied()
-            .unwrap_or(false)
+            .is_some_and(|profile| profile.available)
     }
 
     pub fn default_harness_id(&self) -> String {
@@ -128,7 +131,7 @@ impl SpawnContext {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpawnFormDraft {
     pub harness_id: String,
     pub mode: CreateTicketMode,
@@ -151,21 +154,19 @@ pub struct ValidatedCreateTicket {
 
 impl SpawnFormDraft {
     pub fn for_context(context: &SpawnContext) -> Self {
-        Self {
-            harness_id: context.default_harness_id(),
-            base_branch: context.default_base_branch.clone(),
-            ..Self::default()
-        }
+        let mut draft = Self::default();
+        refresh_project_draft(&mut draft, context);
+        draft
     }
 
     pub fn validate(
         &self,
-        profiles: &BTreeMap<String, HarnessProfile>,
+        profiles: &BTreeMap<String, ProjectHarness>,
     ) -> Result<ValidatedCreateTicket, ValidationError> {
         let profile = profiles
             .get(&self.harness_id)
             .ok_or(ValidationError("Select a configured harness."))?;
-        if self.mode == CreateTicketMode::Headless && profile.headless_args.is_empty() {
+        if self.mode == CreateTicketMode::Headless && !profile.supports_headless {
             return Err(ValidationError(
                 "This harness has no headless arguments configured.",
             ));
@@ -197,7 +198,11 @@ impl SpawnFormDraft {
 }
 
 impl ValidatedCreateTicket {
-    fn into_submission(self, fleet: FleetUiState) -> (ClientRequest, PendingSubmission) {
+    fn into_submission(
+        self,
+        fleet: FleetUiState,
+        project_revision: u64,
+    ) -> (ClientRequest, PendingSubmission) {
         let client_request_key = generate_client_request_key();
         let request = ClientRequest::CreateTicket {
             title: self.title.clone(),
@@ -207,6 +212,7 @@ impl ValidatedCreateTicket {
             mode: self.mode,
             parent_id: None,
             client_request_key: Some(client_request_key.clone()),
+            expected_project_revision: Some(project_revision),
         };
         let pending = PendingSubmission {
             client_request_key,
@@ -214,6 +220,7 @@ impl ValidatedCreateTicket {
             title: self.title,
             harness_id: self.harness_id,
             connection_generation: *fleet.connection_generation.peek(),
+            project_revision,
         };
         (request, pending)
     }
@@ -261,9 +268,10 @@ impl SubmissionAction {
     fn prepare(
         self,
         state: &SubmitState,
-        draft: Signal<SpawnFormDraft>,
+        draft: &SpawnFormDraft,
         context: &SpawnContext,
         fleet: FleetUiState,
+        project_revision: u64,
     ) -> Result<Option<(ClientRequest, PendingSubmission)>, ValidationError> {
         match (self, state) {
             (Self::Create, SubmitState::Idle | SubmitState::Failed { .. })
@@ -274,14 +282,29 @@ impl SubmissionAction {
                     ..
                 },
             ) => {
-                let draft = draft.peek();
+                let active = fleet.project_snapshot.peek();
+                let project = active
+                    .as_ref()
+                    .filter(|snapshot| snapshot.selected_revision() == Some(project_revision))
+                    .and_then(|snapshot| snapshot.project.as_ref())
+                    .ok_or(ValidationError(
+                        "The current project changed. Review the ticket settings and try again.",
+                    ))?;
+                if let SubmitState::Indeterminate { pending, .. } = state
+                    && pending.project_revision != project_revision
+                {
+                    return Ok(None);
+                }
+                if draft.base_branch != project.default_base_branch {
+                    return Err(ValidationError("Select the configured base branch."));
+                }
                 if !context.is_harness_available(&draft.harness_id) {
                     return Err(ValidationError(
                         "The selected harness CLI is not installed. Install it or choose another harness.",
                     ));
                 }
                 let validated = draft.validate(&context.profiles)?;
-                Ok(Some(validated.into_submission(fleet)))
+                Ok(Some(validated.into_submission(fleet, project_revision)))
             }
             (
                 Self::CheckStatus,
@@ -307,6 +330,7 @@ enum SubmissionResolution {
     Created(String),
     Update(SubmitState),
     Rejected(RequestError),
+    CleanupFailed,
 }
 
 fn unconfirmed(
@@ -341,6 +365,9 @@ fn resolve_create_result(
         }
         Err(CreateTicketError::ConnectFailed(message)) => {
             SubmissionResolution::Update(failed(message))
+        }
+        Err(CreateTicketError::Rejected(RequestError::AdmissionCleanupFailed)) => {
+            SubmissionResolution::CleanupFailed
         }
         Err(CreateTicketError::Rejected(code)) => SubmissionResolution::Rejected(code),
     }
@@ -386,11 +413,82 @@ fn resolve_lookup_result(
     unconfirmed(pending, reason, generation, false)
 }
 
+fn refresh_project_draft(draft: &mut SpawnFormDraft, context: &SpawnContext) {
+    draft.base_branch.clone_from(&context.default_base_branch);
+    draft.harness_id = context.default_harness_id();
+    draft.mode = CreateTicketMode::Interactive;
+}
+
+fn effective_draft(
+    draft: &SpawnFormDraft,
+    draft_revision: u64,
+    displayed_revision: u64,
+    context: &SpawnContext,
+) -> SpawnFormDraft {
+    let mut effective = draft.clone();
+    if draft_revision != displayed_revision {
+        refresh_project_draft(&mut effective, context);
+    }
+    effective
+}
+
+#[derive(Clone, Copy)]
+struct SubmissionFeedback {
+    state: Signal<SubmitState>,
+    missing_cli: Signal<bool>,
+    cleanup_warning: Signal<bool>,
+    on_created: EventHandler<String>,
+}
+
+impl SubmissionFeedback {
+    fn finish(mut self, result: SubmissionResolution, same_project: bool) {
+        match result {
+            SubmissionResolution::Created(id) => self.on_created.call(id),
+            SubmissionResolution::CleanupFailed => {
+                self.cleanup_warning.set(true);
+                self.state.set(SubmitState::Idle);
+            }
+            SubmissionResolution::Update(SubmitState::Failed { .. })
+            | SubmissionResolution::Rejected(_)
+                if !same_project =>
+            {
+                self.state.set(SubmitState::Idle);
+            }
+            SubmissionResolution::Update(state) => self.state.set(state),
+            SubmissionResolution::Rejected(code) => {
+                self.missing_cli
+                    .set(code == RequestError::HarnessUnavailable);
+                self.state.set(failed(format_request_error(code)));
+            }
+        }
+    }
+}
+
+async fn submit_ticket(
+    endpoint: OsString,
+    fleet: FleetUiState,
+    action: SubmissionAction,
+    request: ClientRequest,
+    pending: PendingSubmission,
+    feedback: SubmissionFeedback,
+) {
+    let result = send_from_ui(endpoint, request).await;
+    let generation = *fleet.connection_generation.peek();
+    let same_project = generation == pending.connection_generation
+        && fleet.peek_selected_revision() == Some(pending.project_revision);
+    let resolve = match action {
+        SubmissionAction::CheckStatus => resolve_lookup_result,
+        _ => resolve_create_result,
+    };
+    feedback.finish(resolve(result, pending, generation), same_project);
+}
+
 #[component]
 pub fn SpawnTicketModal(
     endpoint: OsString,
     fleet: FleetUiState,
     context: SpawnContext,
+    project_revision: u64,
     mut submission: Signal<SubmitState>,
     on_close: EventHandler<()>,
     on_created: EventHandler<String>,
@@ -398,6 +496,37 @@ pub fn SpawnTicketModal(
     let mut draft = use_signal(|| SpawnFormDraft::for_context(&context));
     let mut validation_error = use_signal(|| None::<ValidationError>);
     let mut missing_cli_failure = use_signal(|| false);
+    let mut draft_revision = use_signal(|| project_revision);
+    let cleanup_warning = use_signal(|| false);
+    let displayed_generation = (fleet.connection_generation)();
+    let feedback = SubmissionFeedback {
+        state: submission,
+        missing_cli: missing_cli_failure,
+        cleanup_warning,
+        on_created,
+    };
+
+    use_effect(use_reactive!(|context, project_revision| {
+        let state = submission.read();
+        let editable = matches!(*state, SubmitState::Idle | SubmitState::Failed { .. });
+        let failed = matches!(*state, SubmitState::Failed { .. });
+        drop(state);
+        if editable && project_revision != 0 && *draft_revision.peek() != project_revision {
+            let effective = effective_draft(
+                &draft.peek(),
+                *draft_revision.peek(),
+                project_revision,
+                &context,
+            );
+            draft.set(effective);
+            draft_revision.set(project_revision);
+            validation_error.set(None);
+            missing_cli_failure.set(false);
+            if failed {
+                submission.set(SubmitState::Idle);
+            }
+        }
+    }));
 
     use_effect(move || {
         let generation = (fleet.connection_generation)();
@@ -422,7 +551,25 @@ pub fn SpawnTicketModal(
             if !*fleet.daemon_connected.peek() {
                 return;
             }
-            let prepared = action.prepare(&submission.peek(), draft, &context, fleet);
+            if !matches!(action, SubmissionAction::CheckStatus)
+                && (displayed_generation != *fleet.connection_generation.peek()
+                    || fleet.peek_selected_revision() != Some(project_revision))
+            {
+                return;
+            }
+            let effective = effective_draft(
+                &draft.peek(),
+                *draft_revision.peek(),
+                project_revision,
+                &context,
+            );
+            let prepared = action.prepare(
+                &submission.peek(),
+                &effective,
+                &context,
+                fleet,
+                project_revision,
+            );
             let (request, pending) = match prepared {
                 Ok(Some(submission)) => submission,
                 Ok(None) => return,
@@ -434,22 +581,14 @@ pub fn SpawnTicketModal(
             validation_error.set(None);
             missing_cli_failure.set(false);
             submission.set(SubmitState::Submitting);
-            let endpoint = endpoint.clone();
-            spawn(async move {
-                let resolve = match action {
-                    SubmissionAction::CheckStatus => resolve_lookup_result,
-                    _ => resolve_create_result,
-                };
-                let result = send_from_ui(endpoint, request).await;
-                match resolve(result, pending, *fleet.connection_generation.peek()) {
-                    SubmissionResolution::Created(id) => on_created.call(id),
-                    SubmissionResolution::Update(state) => submission.set(state),
-                    SubmissionResolution::Rejected(code) => {
-                        missing_cli_failure.set(code == RequestError::HarnessUnavailable);
-                        submission.set(failed(format_request_error(code)));
-                    }
-                }
-            });
+            spawn(submit_ticket(
+                endpoint.clone(),
+                fleet,
+                action,
+                request,
+                pending,
+                feedback,
+            ));
         }
     });
 
@@ -469,13 +608,9 @@ pub fn SpawnTicketModal(
         *submission.read(),
         SubmitState::Submitting | SubmitState::Indeterminate { .. }
     );
-    let (harness_available, harness_warning) = {
-        let selected = &draft.read().harness_id;
-        (
-            context.is_harness_available(selected),
-            context.unavailable_harness_warning(selected),
-        )
-    };
+    let values = effective_draft(&draft.read(), draft_revision(), project_revision, &context);
+    let harness_available = context.is_harness_available(&values.harness_id);
+    let harness_warning = context.unavailable_harness_warning(&values.harness_id);
     let config_warning = context.config_warning.clone();
     rsx! {
         div { class: "{MODAL_BACKDROP_CLASS}",
@@ -496,9 +631,9 @@ pub fn SpawnTicketModal(
                         event.prevent_default();
                         submit.call(SubmissionAction::Create);
                     },
-                    SpawnFormFields { draft, context, on_harness_change: change_harness, disabled: fields_disabled }
-                    SpawnStatusBanner { fleet, submission, validation_error, config_warning, harness_warning }
-                    SpawnModalActions { fleet, submission, submit, on_close, harness_available }
+                    SpawnFormFields { draft, values, context, on_harness_change: change_harness, disabled: fields_disabled || project_revision == 0 }
+                    SpawnStatusBanner { fleet, submission, validation_error, config_warning, harness_warning, cleanup_warning }
+                    SpawnModalActions { fleet, submission, submit, on_close, harness_available, project_revision }
                 }
             }
         }
@@ -508,11 +643,11 @@ pub fn SpawnTicketModal(
 #[component]
 fn SpawnFormFields(
     mut draft: Signal<SpawnFormDraft>,
+    values: SpawnFormDraft,
     context: SpawnContext,
     on_harness_change: EventHandler<String>,
     disabled: bool,
 ) -> Element {
-    let values = draft.read();
     let mode = if values.mode == CreateTicketMode::Headless {
         "headless"
     } else {
@@ -602,6 +737,7 @@ fn SpawnStatusBanner(
     validation_error: ReadSignal<Option<ValidationError>>,
     config_warning: Option<String>,
     harness_warning: Option<String>,
+    cleanup_warning: ReadSignal<bool>,
 ) -> Element {
     let state = submission.read();
     rsx! {
@@ -610,6 +746,9 @@ fn SpawnStatusBanner(
         }
         if let Some(warning) = harness_warning {
             p { role: "status", class: "{MODAL_WARNING_CLASS}", "{warning}" }
+        }
+        if cleanup_warning() {
+            p { role: "alert", class: "{FAILED_TEXT}", {format_request_error(RequestError::AdmissionCleanupFailed)} }
         }
         if let Some(error) = validation_error.read().as_ref() {
             p { role: "alert", class: "{FAILED_TEXT}", "{error.0}" }
@@ -650,10 +789,16 @@ fn SpawnModalActions(
     submit: EventHandler<SubmissionAction>,
     on_close: EventHandler<()>,
     harness_available: bool,
+    project_revision: u64,
 ) -> Element {
     let connected = (fleet.daemon_connected)();
     let state = submission.read();
     let submitting = matches!(*state, SubmitState::Submitting);
+    let can_submit = connected && project_revision != 0 && harness_available;
+    let can_create_as_new = can_submit
+        && matches!(&*state,
+            SubmitState::Indeterminate { pending, .. } if pending.project_revision == project_revision
+        );
     let recovery = match *state {
         SubmitState::Indeterminate {
             receipt_unavailable: true,
@@ -687,7 +832,7 @@ fn SpawnModalActions(
                     id: "spawn-check-status",
                     r#type: "button",
                     class: "{MODAL_SUBMIT_CLASS}",
-                    disabled: !connected || (matches!(action, SubmissionAction::CreateAsNew) && !harness_available),
+                    disabled: !connected || (matches!(action, SubmissionAction::CreateAsNew) && !can_create_as_new),
                     onclick: move |_| submit.call(action),
                     "{label}"
                 }
@@ -696,7 +841,7 @@ fn SpawnModalActions(
                     id: "spawn-submit",
                     r#type: "submit",
                     class: "{MODAL_SUBMIT_CLASS}",
-                    disabled: submitting || !connected || !harness_available,
+                    disabled: submitting || !can_submit,
                     "Create Ticket"
                 }
             }

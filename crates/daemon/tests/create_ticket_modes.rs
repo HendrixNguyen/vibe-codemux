@@ -215,6 +215,7 @@ fn create_request(mode: CreateTicketMode, prompt: &str, key: Option<&str>) -> Cl
         mode,
         parent_id: None,
         client_request_key: key.map(str::to_owned),
+        expected_project_revision: None,
     }
 }
 

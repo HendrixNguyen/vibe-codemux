@@ -7,17 +7,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use core_protocol::{
-    ClientRequest, ControlMessage, ControlReply, MAX_CONTROL_EVENT_BYTES, PROTOCOL_VERSION,
-    RequestError, TaskTicket,
-};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    sync::oneshot,
-    time::timeout,
-};
+use core_protocol::{ClientRequest, ControlReply, RequestError, TaskTicket};
 
-pub const CREATE_TICKET_TIMEOUT: Duration = Duration::from_secs(30);
+use crate::control_command::{COMMAND_TIMEOUT, CommandError, send_command, send_command_from_ui};
+
+pub const CREATE_TICKET_TIMEOUT: Duration = COMMAND_TIMEOUT;
 const CONNECT_FAILED: &str = "Could not connect to the daemon. Try again when it is connected.";
 const REPLY_LOST: &str = "The daemon did not confirm creation. Check the board for the ticket.";
 
@@ -40,6 +34,7 @@ pub struct PendingSubmission {
     pub title: String,
     pub harness_id: String,
     pub connection_generation: u64,
+    pub project_revision: u64,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -84,7 +79,7 @@ pub async fn send_create_ticket_with_timeout(
             RequestError::UnsupportedRequest,
         ));
     }
-    send_request_with_timeout(endpoint, request, deadline).await
+    interpret_ticket_reply(send_command(endpoint, request, deadline).await)
 }
 
 pub async fn lookup_create_ticket(
@@ -104,53 +99,18 @@ pub async fn lookup_create_ticket_with_timeout(
             RequestError::UnsupportedRequest,
         ));
     }
-    send_request_with_timeout(endpoint, request, deadline).await
+    interpret_ticket_reply(send_command(endpoint, request, deadline).await)
 }
 
-async fn send_request_with_timeout(
-    endpoint: &OsStr,
-    request: ClientRequest,
-    deadline: Duration,
+fn interpret_ticket_reply(
+    result: Result<ControlReply, CommandError>,
 ) -> Result<CreateTicketOutcome, CreateTicketError> {
-    let mut bytes = serde_json::to_vec(&ControlMessage::new(request))
-        .map_err(|_| CreateTicketError::Rejected(RequestError::InvalidRequest))?;
-    bytes.push(b'\n');
-
-    let mut stream = timeout(deadline, crate::ipc::connect(endpoint))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or_else(|| CreateTicketError::ConnectFailed(CONNECT_FAILED.into()))?;
-
-    let reply = timeout(deadline, async {
-        stream.write_all(&bytes).await.ok()?;
-        let mut reader = BufReader::new(stream);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            (&mut reader)
-                .take(MAX_CONTROL_EVENT_BYTES as u64 + 1)
-                .read_until(b'\n', &mut line)
-                .await
-                .ok()?;
-            if line.pop() != Some(b'\n') {
-                return None;
-            }
-            let frame: serde_json::Value = serde_json::from_slice(&line).ok()?;
-            if frame["protocol_version"] != PROTOCOL_VERSION {
-                return None;
-            }
-            if frame.get("response").is_some() {
-                return serde_json::from_value::<ControlMessage<ControlReply>>(frame).ok();
-            }
-        }
-    })
-    .await
-    .ok()
-    .flatten()
-    .ok_or_else(reply_lost)?;
-
-    match reply.payload {
+    let reply = result.map_err(|error| match error {
+        CommandError::InvalidRequest => CreateTicketError::Rejected(RequestError::InvalidRequest),
+        CommandError::ConnectFailed => CreateTicketError::ConnectFailed(CONNECT_FAILED.into()),
+        CommandError::ReplyLost => reply_lost(),
+    })?;
+    match reply {
         ControlReply::Ok {
             ticket_id: Some(ticket_id),
         } if !ticket_id.is_empty() => Ok(CreateTicketOutcome::Created { ticket_id }),
@@ -168,28 +128,7 @@ pub(crate) async fn send_from_ui(
     endpoint: OsString,
     request: ClientRequest,
 ) -> Result<CreateTicketOutcome, CreateTicketError> {
-    let (reply, receive) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("fleet-ui-create-ticket".into())
-        .spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .enable_time()
-                .build()
-                .map_err(|_| CreateTicketError::ConnectFailed(CONNECT_FAILED.into()))
-                .and_then(|runtime| {
-                    runtime.block_on(async {
-                        if matches!(request, ClientRequest::LookupCreateTicket { .. }) {
-                            lookup_create_ticket(&endpoint, request).await
-                        } else {
-                            send_create_ticket(&endpoint, request).await
-                        }
-                    })
-                });
-            let _ = reply.send(result);
-        })
-        .map_err(|_| CreateTicketError::ConnectFailed(CONNECT_FAILED.into()))?;
-    receive.await.unwrap_or_else(|_| Err(reply_lost()))
+    interpret_ticket_reply(send_command_from_ui(endpoint, request).await)
 }
 
 /// Board matches are hints only. Ticket snapshots carry no admission receipt key.
@@ -214,11 +153,11 @@ pub fn format_request_error(error: RequestError) -> &'static str {
             "The daemon rejected the ticket. Check the project's configured base branch and harness."
         }
         RequestError::UnsupportedVersion => "The UI and daemon use different protocol versions.",
-        RequestError::UnsupportedRequest => {
-            "Ticket creation requires a daemon started with a trusted repository."
-        }
+        RequestError::UnsupportedRequest => "Open a project before creating a ticket.",
         RequestError::NotFound => "The daemon could not find the requested resource.",
-        RequestError::Busy => "The daemon is busy. Try again after the current admission finishes.",
+        RequestError::Busy => {
+            "The daemon is busy admitting a ticket or switching projects. Try again shortly."
+        }
         RequestError::SessionIo => "The daemon could not start the ticket session.",
         RequestError::HarnessUnavailable => {
             "The selected harness CLI is not installed or could not be found on PATH. Install it or choose another harness."

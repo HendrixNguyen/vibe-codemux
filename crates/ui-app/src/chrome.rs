@@ -1,5 +1,8 @@
 use std::path::Path;
 use std::process::Command;
+use std::rc::Rc;
+
+use core_protocol::ProjectInfo;
 
 use dioxus::prelude::*;
 
@@ -7,6 +10,10 @@ pub const TOP_HEADER_CLASS: &str =
     "flex h-12 shrink-0 items-center gap-3 border-b border-zinc-800 bg-zinc-900/90 px-4";
 pub const STATUS_FOOTER_CLASS: &str = "flex h-7 shrink-0 items-center gap-4 border-t border-zinc-800 bg-zinc-900/90 px-4 text-xs text-zinc-400";
 pub const NEW_TICKET_BUTTON_CLASS: &str = "shrink-0 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50";
+pub const PROJECT_TRIGGER_CLASS: &str =
+    "flex min-w-0 items-center gap-2 rounded-md bg-zinc-800 px-2 py-1 text-xs disabled:opacity-50";
+pub const PROJECT_MENU_CLASS: &str = "absolute left-0 top-full z-10 mt-2 w-80 max-w-[80vw] rounded-md border border-zinc-700 bg-zinc-900 p-1 shadow-xl";
+pub const PROJECT_ACTION_CLASS: &str = "block w-full truncate rounded-md px-2 py-1 text-left text-xs hover:bg-zinc-800 focus:bg-zinc-800";
 pub const CONNECTED_COLOR_CLASS: &str = "text-emerald-300";
 pub const DISCONNECTED_COLOR_CLASS: &str = "text-zinc-400";
 
@@ -65,6 +72,10 @@ impl RepositoryLabel {
             name: name.into(),
             branch,
         }
+    }
+
+    pub fn from_project(project: &ProjectInfo) -> Self {
+        Self::new(project.name.clone(), project.branch.clone())
     }
 
     pub fn name(&self) -> &str {
@@ -140,21 +151,24 @@ pub fn TopCommandHeader(
     repository: Option<RepositoryLabel>,
     connected: bool,
     active_worktrees: usize,
+    can_create: bool,
+    can_switch: bool,
+    recent_projects: Vec<String>,
+    on_open_project: Option<EventHandler<()>>,
+    on_select_recent: Option<EventHandler<String>>,
     on_new_ticket: Option<EventHandler<MouseEvent>>,
 ) -> Element {
-    let no_repository = "No repository";
     let button_label = "+ New Ticket";
-    let new_ticket_handler = on_new_ticket.filter(|_| connected);
+    let new_ticket_handler = on_new_ticket.filter(|_| connected && can_create);
     rsx! {
         header { class: "{TOP_HEADER_CLASS}",
             div { class: "flex min-w-0 grow items-center gap-2",
-                if let Some(repository) = repository {
-                    span { class: "truncate rounded-md bg-zinc-800 px-2 py-1 text-xs", title: "{repository.name()}", "{repository.name()}" }
-                    if let Some(branch) = repository.branch() {
-                        span { class: "truncate rounded-md bg-zinc-800 px-2 py-1 font-mono text-xs", title: "{branch}", "{branch}" }
-                    }
-                } else {
-                    span { class: "truncate text-xs text-zinc-400", "{no_repository}" }
+                ProjectSwitcher {
+                    repository,
+                    recent_projects,
+                    enabled: connected && can_switch,
+                    on_open_project,
+                    on_select_recent,
                 }
             }
             DaemonConnectionPill { connected, active_worktrees }
@@ -168,6 +182,122 @@ pub fn TopCommandHeader(
                     }
                 },
                 "{button_label}"
+            }
+        }
+    }
+}
+
+#[component]
+fn ProjectSwitcher(
+    repository: Option<RepositoryLabel>,
+    recent_projects: Vec<String>,
+    enabled: bool,
+    on_open_project: Option<EventHandler<()>>,
+    on_select_recent: Option<EventHandler<String>>,
+) -> Element {
+    let mut expanded = use_signal(|| false);
+    let mut trigger = use_signal(|| None::<Rc<MountedData>>);
+    let mut focus_generation = use_signal(|| 0_u64);
+    let enabled = enabled && on_open_project.is_some();
+    use_effect(use_reactive!(|enabled| {
+        if !enabled {
+            expanded.set(false);
+        }
+    }));
+    let open = enabled && expanded();
+    let name = repository
+        .as_ref()
+        .map_or("No repository", RepositoryLabel::name);
+    let branch = repository.as_ref().and_then(RepositoryLabel::branch);
+
+    rsx! {
+        div {
+            class: "relative min-w-0",
+            onkeydown: move |event: KeyboardEvent| {
+                if *expanded.peek() && event.key() == Key::Escape {
+                    event.stop_propagation();
+                    event.prevent_default();
+                    expanded.set(false);
+                    let trigger = trigger.peek().clone();
+                    spawn(async move {
+                        if let Some(trigger) = trigger {
+                            let _ = trigger.set_focus(true).await;
+                        }
+                    });
+                }
+            },
+            button {
+                id: "project-switcher",
+                r#type: "button",
+                class: "{PROJECT_TRIGGER_CLASS}",
+                aria_expanded: if open { "true" } else { "false" },
+                aria_controls: "project-menu",
+                disabled: !enabled,
+                onmounted: move |event| trigger.set(Some(event.data())),
+                onclick: move |_| {
+                    if enabled {
+                        expanded.toggle();
+                    }
+                },
+                span { class: "truncate", title: "{name}", "{name}" }
+                if let Some(branch) = branch {
+                    span { aria_hidden: "true", "/" }
+                    span { class: "truncate font-mono", title: "{branch}", "{branch}" }
+                }
+            }
+            if open {
+                div {
+                    id: "project-menu",
+                    role: "group",
+                    aria_label: "Projects",
+                    class: "{PROJECT_MENU_CLASS}",
+                    onfocusin: move |_| *focus_generation.write() += 1,
+                    onfocusout: move |_| {
+                        let generation = *focus_generation.peek();
+                        let trigger = trigger.peek().clone();
+                        spawn(async move {
+                            // The renderer round trip lets a sibling action receive focus first.
+                            if let Some(trigger) = trigger {
+                                let _ = trigger.get_client_rect().await;
+                            }
+                            if *focus_generation.peek() == generation {
+                                expanded.set(false);
+                            }
+                        });
+                    },
+                    button {
+                        id: "open-project",
+                        r#type: "button",
+                        class: "{PROJECT_ACTION_CLASS}",
+                        onmounted: move |event| async move { let _ = event.set_focus(true).await; },
+                        onclick: move |_| {
+                            expanded.set(false);
+                            if let Some(open) = on_open_project {
+                                open.call(());
+                            }
+                        },
+                        "Open Project…"
+                    }
+                    for (index, path) in recent_projects.into_iter().enumerate() {
+                        button {
+                            key: "{path}",
+                            id: "recent-project-{index}",
+                            r#type: "button",
+                            class: "{PROJECT_ACTION_CLASS}",
+                            title: "{path}",
+                            onclick: {
+                                let path = path.clone();
+                                move |_| {
+                                    expanded.set(false);
+                                    if let Some(select) = on_select_recent {
+                                        select.call(path.clone());
+                                    }
+                                }
+                            },
+                            "{path}"
+                        }
+                    }
+                }
             }
         }
     }

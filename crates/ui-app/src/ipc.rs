@@ -13,6 +13,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
 
+use crate::fleet_state::ProjectSnapshot;
+
 pub(crate) const FLEET_IPC_ENDPOINT_ENV: &str = "FLEET_IPC_ENDPOINT";
 const RECONNECT_MIN: Duration = Duration::from_millis(100);
 const RECONNECT_MAX: Duration = Duration::from_secs(2);
@@ -60,6 +62,7 @@ pub(crate) enum Update {
     Disconnected,
     ActiveWorktreeCount(usize),
     Ticket(Box<TaskTicket>),
+    ProjectChanged(Box<ProjectSnapshot>),
 }
 
 /// Keep the native I/O reactor off the UI thread. Dropping the receiver
@@ -94,13 +97,8 @@ async fn listen(endpoint: &OsStr, updates: &mpsc::Sender<Update>) {
             let mut reader = BufReader::new(stream);
             let mut frame = Vec::new();
             while let Ok(Some(event)) = read_event(&mut reader, &mut frame).await {
-                let update = match event {
-                    ServerEvent::TicketUpdated { ticket } => Update::Ticket(Box::new(ticket)),
-                    ServerEvent::ActiveWorktreeCount { count } => {
-                        Update::ActiveWorktreeCount(count)
-                    }
-                    // Workers may exit without changing the last ticket snapshot.
-                    ServerEvent::PtyExited { .. } => continue,
+                let Some(update) = event_update(event) else {
+                    continue;
                 };
                 if updates.send(update).await.is_err() {
                     return;
@@ -182,5 +180,25 @@ pub(crate) fn is_local_pipe_path(endpoint: &OsStr) -> bool {
         .is_some_and(|name| !name.is_empty() && !name.contains(['\\', '/', '\0']))
 }
 
+// The existing module covers the private IPC subscriber.
+
 #[cfg(test)]
 mod tests;
+
+fn event_update(event: ServerEvent) -> Option<Update> {
+    Some(match event {
+        ServerEvent::TicketUpdated { ticket } => Update::Ticket(Box::new(ticket)),
+        ServerEvent::ActiveWorktreeCount { count } => Update::ActiveWorktreeCount(count),
+        ServerEvent::ProjectChanged {
+            project,
+            recent_projects,
+            revision,
+        } => Update::ProjectChanged(Box::new(ProjectSnapshot {
+            project,
+            recent_projects,
+            revision,
+        })),
+        // Workers may exit without changing the last ticket snapshot.
+        ServerEvent::PtyExited { .. } => return None,
+    })
+}

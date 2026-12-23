@@ -139,9 +139,10 @@ pub fn discover(primary: &Path, root: &Path) -> io::Result<RecoveryReport> {
     if root.starts_with(&gitdir) {
         return Err(invalid("managed root is inside the primary Git metadata"));
     }
-    let base = ProjectConfig::load(&primary)
-        .map_err(io::Error::other)?
-        .base_branch;
+    let base =
+        ProjectConfig::load_with_reader(&primary, crate::project_state::read_regular_config_file)
+            .map_err(io::Error::other)?
+            .base_branch;
     let parent = root.join(repo_hash(&primary));
     let mut report = RecoveryReport::default();
     for name in repo.worktrees().map_err(io::Error::other)?.iter() {

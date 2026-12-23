@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use core_protocol::{
-    ClientRequest, ControlMessage, ControlReply, PROTOCOL_VERSION, RequestError, ServerEvent,
-    TaskTicket,
+    ClientRequest, ControlMessage, ControlReply, MAX_CONTROL_REQUEST_BYTES, PROTOCOL_VERSION,
+    RequestError, ServerEvent, TaskTicket,
 };
 #[cfg(unix)]
 use interprocess::local_socket::traits::tokio::Listener as _;
@@ -46,7 +46,6 @@ const COMPLETED_SNAPSHOT_LIMIT: usize = 64;
 const MAX_CLIENTS: usize = 32;
 const WRITE_DEADLINE: Duration = Duration::from_secs(1);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
-const MAX_REQUEST_BYTES: u64 = 32 * 1024;
 
 pub struct RoutedRequest {
     pub request: ClientRequest,
@@ -66,12 +65,33 @@ pub struct EventPublisher {
     current: Arc<Mutex<Snapshots>>,
 }
 
-#[derive(Default)]
 struct Snapshots {
+    project_frame: EventFrame,
     frames: BTreeMap<String, EventFrame>,
     worktrees: BTreeMap<String, PathBuf>,
     completed: VecDeque<String>,
     state: Option<TicketState>,
+}
+
+fn unselected_project() -> ServerEvent {
+    ServerEvent::ProjectChanged {
+        project: None,
+        recent_projects: Vec::new(),
+        revision: 0,
+    }
+}
+
+impl Default for Snapshots {
+    fn default() -> Self {
+        Self {
+            project_frame: encode(unselected_project())
+                .expect("unselected project fits in a frame"),
+            frames: BTreeMap::new(),
+            worktrees: BTreeMap::new(),
+            completed: VecDeque::new(),
+            state: None,
+        }
+    }
 }
 
 impl IpcServer {
@@ -204,6 +224,7 @@ impl EventPublisher {
         })
         .expect("worktree count fits in an IPC frame");
         let initial = std::iter::once(count)
+            .chain(std::iter::once(current.project_frame.clone()))
             .chain(current.frames.values().cloned())
             .collect();
         (self.frames.subscribe(), initial)
@@ -320,7 +341,25 @@ impl EventPublisher {
     /// `Ok(0)` means there were no subscribers. An oversized event returns
     /// `InvalidData` before any bytes are published.
     pub fn publish(&self, event: ServerEvent) -> io::Result<usize> {
-        Ok(self.frames.send(encode(event)?).unwrap_or(0))
+        let retain = matches!(event, ServerEvent::ProjectChanged { .. });
+        let frame = encode(event)?;
+        if retain {
+            return Ok(self.retain_project_frame(frame));
+        }
+        Ok(self.frames.send(frame).unwrap_or(0))
+    }
+
+    pub(crate) fn commit_project_frame(&self, frame: EventFrame) {
+        self.retain_project_frame(frame);
+    }
+
+    fn retain_project_frame(&self, frame: EventFrame) -> usize {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        current.project_frame = frame.clone();
+        self.frames.send(frame).unwrap_or(0)
     }
 
     /// Snapshot of the number of clients subscribed to future events.
@@ -367,7 +406,7 @@ impl Snapshots {
     }
 }
 
-fn encode(event: ServerEvent) -> io::Result<Arc<[u8]>> {
+pub(crate) fn encode(event: ServerEvent) -> io::Result<EventFrame> {
     let mut frame = JsonBuffer(Vec::new());
     serde_json::to_writer(&mut frame, &ControlMessage::new(event))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -375,7 +414,7 @@ fn encode(event: ServerEvent) -> io::Result<Arc<[u8]>> {
     Ok(frame.0.into())
 }
 
-type EventFrame = Arc<[u8]>;
+pub(crate) type EventFrame = Arc<[u8]>;
 struct JsonBuffer(Vec<u8>);
 
 impl Write for JsonBuffer {
@@ -462,10 +501,10 @@ async fn command_reply(
         if first == b'\n' {
             return Err(RequestError::InvalidRequest);
         }
-        // Permit at most MAX_REQUEST_BYTES payload bytes plus the LF. One
+        // Permit at most MAX_CONTROL_REQUEST_BYTES payload bytes plus the LF. One
         // payload byte was already read. A partial line is never dispatched.
         let mut line = vec![first];
-        let mut bounded = reader.take(MAX_REQUEST_BYTES);
+        let mut bounded = reader.take(MAX_CONTROL_REQUEST_BYTES as u64);
         tokio::time::timeout(REQUEST_DEADLINE, bounded.read_until(b'\n', &mut line))
             .await
             .map_err(|_| RequestError::InvalidRequest)?
@@ -484,9 +523,11 @@ async fn command_reply(
         }
         let envelope: ControlMessage<ClientRequest> =
             serde_json::from_slice(&line).map_err(|_| RequestError::InvalidRequest)?;
-        // An admission may require arbitrarily slow Git/process setup. Once
-        // dispatched, do not manufacture a timeout while it is still running.
-        let admission = matches!(envelope.payload, ClientRequest::CreateTicket { .. });
+        // Git and filesystem preparation may outlast the ordinary command deadline.
+        let wait_for_completion = matches!(
+            envelope.payload,
+            ClientRequest::CreateTicket { .. } | ClientRequest::SelectProject { .. }
+        );
         let (reply, receive) = oneshot::channel();
         requests
             .try_send(RoutedRequest {
@@ -502,7 +543,7 @@ async fn command_reply(
             // EOF drops the receiver; already-started admissions must still be joined.
             _ = reader.read_u8() => Err(RequestError::InvalidRequest),
             reply = async {
-                if admission {
+                if wait_for_completion {
                     receive.await.map_err(|_| RequestError::NotFound)
                 } else {
                     tokio::time::timeout(REQUEST_DEADLINE, receive).await
@@ -562,30 +603,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admission_reply_does_not_expire_during_setup() {
-        let (mut client, server) = tokio::io::duplex(512);
-        let (queue, mut requests) = mpsc::channel(1);
-        let task = tokio::spawn(async move {
-            let mut reader = BufReader::new(server);
-            let first = reader.read_u8().await.unwrap();
-            command_reply(first, &mut reader, &queue).await
-        });
-        client.write_all(b"{\"protocol_version\":1,\"request\":\"create_ticket\",\"title\":\"x\",\"harness_id\":\"x\",\"base_branch\":\"main\",\"prompt\":\"x\"}\n").await.unwrap();
-        let waiting = requests.recv().await.unwrap();
-        tokio::time::sleep(REQUEST_DEADLINE + Duration::from_millis(100)).await;
-        assert!(!waiting.reply.is_closed());
-        waiting
-            .reply
-            .send(ControlReply::Ok {
-                ticket_id: Some("T-1".into()),
-            })
-            .unwrap();
-        assert_eq!(
-            task.await.unwrap(),
-            ControlReply::Ok {
-                ticket_id: Some("T-1".into())
+    async fn only_admission_and_selection_wait_past_the_command_deadline() {
+        for (request, wait_for_completion) in [
+            (
+                serde_json::json!({"request":"create_ticket","title":"x","harness_id":"x","base_branch":"main","prompt":"x"}),
+                true,
+            ),
+            (
+                serde_json::json!({"request":"select_project","path":"/repo"}),
+                true,
+            ),
+            (
+                serde_json::json!({"request":"lookup_create_ticket","client_request_key":"x"}),
+                false,
+            ),
+        ] {
+            let (mut client, server) = duplex(512);
+            let (queue, mut requests) = mpsc::channel(1);
+            let task = tokio::spawn(async move {
+                let mut reader = BufReader::new(server);
+                let first = reader.read_u8().await.unwrap();
+                command_reply(first, &mut reader, &queue).await
+            });
+            let mut request = request;
+            request["protocol_version"] = PROTOCOL_VERSION.into();
+            client
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let waiting = timeout(TEST_DEADLINE, requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep(REQUEST_DEADLINE + Duration::from_millis(100)).await;
+            let reply = ControlReply::Ok { ticket_id: None };
+            if wait_for_completion {
+                waiting.reply.send(reply.clone()).unwrap();
+                assert_eq!(task.await.unwrap(), reply);
+            } else {
+                assert_eq!(
+                    task.await.unwrap(),
+                    ControlReply::Error {
+                        code: RequestError::SessionIo
+                    }
+                );
+                assert!(waiting.reply.is_closed());
             }
-        );
+        }
     }
 
     fn test_publisher() -> EventPublisher {
@@ -639,11 +703,17 @@ mod tests {
         );
     }
 
+    fn assert_project_frame(frame: &[u8], expected: ServerEvent) {
+        let message: ControlMessage<ServerEvent> = serde_json::from_slice(frame).unwrap();
+        assert_eq!(message, ControlMessage::new(expected));
+    }
+
     #[test]
     fn active_worktree_count_deduplicates_paths_and_pushes_transitions() {
         let publisher = test_publisher();
         let (mut live, mut initial) = publisher.subscribe();
         assert_worktree_count_frame(&initial.pop_front().unwrap(), 0);
+        assert_project_frame(&initial.pop_front().unwrap(), unselected_project());
 
         let mut expect_count = |count, changed| {
             if changed {
@@ -706,6 +776,7 @@ mod tests {
         publisher.complete_ticket("failed").unwrap();
         let (_, mut frames) = publisher.subscribe();
         assert_worktree_count_frame(&frames.pop_front().unwrap(), 0);
+        assert_project_frame(&frames.pop_front().unwrap(), unselected_project());
         let tickets: std::collections::HashMap<_, _> = frames
             .iter()
             .map(|frame| {
@@ -744,6 +815,7 @@ mod tests {
         }
         let (_, mut frames) = publisher.subscribe();
         assert_worktree_count_frame(&frames.pop_front().unwrap(), 0);
+        assert_project_frame(&frames.pop_front().unwrap(), unselected_project());
         let ids: Vec<_> = frames
             .iter()
             .map(|frame| {
@@ -758,6 +830,30 @@ mod tests {
         assert!(ids.contains(&"active".to_owned()));
         assert!(!ids.contains(&"done-0".to_owned()));
         assert!(ids.contains(&format!("done-{}", COMPLETED_SNAPSHOT_LIMIT * 3 - 1)));
+    }
+
+    #[test]
+    fn retained_project_publication_is_seen_once_by_early_and_late_subscribers() {
+        let publisher = test_publisher();
+        let (mut early, initial) = publisher.subscribe();
+        assert_project_frame(&initial[1], unselected_project());
+        let event = ServerEvent::ProjectChanged {
+            project: None,
+            revision: 0,
+            recent_projects: vec!["recent".into()],
+        };
+        assert_eq!(publisher.publish(event.clone()).unwrap(), 1);
+        let (mut late, initial) = publisher.subscribe();
+        assert_project_frame(&early.try_recv().unwrap(), event.clone());
+        assert_project_frame(&initial[1], event);
+        assert!(matches!(
+            early.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            late.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]

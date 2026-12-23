@@ -1,10 +1,25 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
-use core_protocol::TaskTicket;
+use core_protocol::{ProjectInfo, TaskTicket};
 use dioxus::prelude::*;
 
 use crate::ipc::{self, Update};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectSnapshot {
+    pub project: Option<ProjectInfo>,
+    pub recent_projects: Vec<String>,
+    pub revision: u64,
+}
+
+impl ProjectSnapshot {
+    pub(crate) fn selected_revision(&self) -> Option<u64> {
+        self.project
+            .as_ref()
+            .and((self.revision != 0).then_some(self.revision))
+    }
+}
 
 /// Read-only signals owned by the app. Components should subscribe only to
 /// the slice they render, using a memo to compare any derived data.
@@ -13,6 +28,7 @@ pub struct FleetUiState {
     /// Starts false, turns true on connect, and returns to false on disconnect
     /// or when the subscriber exits.
     pub daemon_connected: ReadSignal<bool>,
+    pub project_snapshot: ReadSignal<Option<ProjectSnapshot>>,
     /// Advances on disconnect even if the UI renders after a subsequent reconnect.
     pub(crate) connection_generation: ReadSignal<u64>,
     /// The daemon's count of distinct live worktrees, independent of tickets and filters.
@@ -29,6 +45,26 @@ pub struct FleetUiState {
     pub tickets: ReadSignal<BTreeMap<String, TaskTicket>>,
 }
 
+impl FleetUiState {
+    pub fn project_ready(&self) -> bool {
+        (self.daemon_connected)() && self.project_snapshot.read().is_some()
+    }
+
+    pub fn selected_project_revision(&self) -> Option<u64> {
+        self.project_snapshot
+            .read()
+            .as_ref()
+            .and_then(ProjectSnapshot::selected_revision)
+    }
+
+    pub(crate) fn peek_selected_revision(&self) -> Option<u64> {
+        self.project_snapshot
+            .peek()
+            .as_ref()
+            .and_then(ProjectSnapshot::selected_revision)
+    }
+}
+
 /// Return `FLEET_IPC_ENDPOINT` when set, or the platform's
 /// [default control endpoint](core_protocol::DEFAULT_CONTROL_ENDPOINT).
 pub fn control_endpoint() -> OsString {
@@ -43,6 +79,7 @@ pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
     let mut daemon_connected = use_signal(|| false);
     let mut connection_generation = use_signal(|| 0_u64);
     let mut active_worktree_count = use_signal(|| 0);
+    let mut project_snapshot = use_signal(|| None::<ProjectSnapshot>);
     let mut tickets = use_signal(BTreeMap::new);
 
     use_coroutine(move |_: UnboundedReceiver<()>| {
@@ -70,9 +107,11 @@ pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
                             tickets.write().clear();
                         }
                         set_worktree_count(0);
+                        project_snapshot.set(None);
                         daemon_connected.set(true);
                     }
                     disconnected @ (Some(Update::Disconnected) | None) => {
+                        project_snapshot.set(None);
                         *connection_generation.write() += 1;
                         daemon_connected.set(false);
                         set_worktree_count(0);
@@ -81,6 +120,15 @@ pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
                         }
                     }
                     Some(Update::ActiveWorktreeCount(count)) => set_worktree_count(count),
+                    Some(Update::ProjectChanged(project)) => {
+                        let newer = project_snapshot
+                            .peek()
+                            .as_ref()
+                            .is_none_or(|current| current.revision < project.revision);
+                        if newer {
+                            project_snapshot.set(Some(*project));
+                        }
+                    }
                     Some(Update::Ticket(ticket)) => {
                         let ticket = *ticket;
                         if tickets.peek().get(&ticket.id) != Some(&ticket) {
@@ -94,6 +142,7 @@ pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
 
     FleetUiState {
         daemon_connected: daemon_connected.into(),
+        project_snapshot: project_snapshot.into(),
         connection_generation: connection_generation.into(),
         active_worktree_count: active_worktree_count.into(),
         tickets: tickets.into(),

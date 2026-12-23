@@ -30,6 +30,17 @@ async fn snapshot(receiver: &mut mpsc::Receiver<Update>) -> BTreeMap<String, Tas
         next(receiver).await,
         Update::ActiveWorktreeCount(0)
     ));
+    let Update::ProjectChanged(snapshot) = next(receiver).await else {
+        panic!("expected project snapshot before tickets");
+    };
+    assert_eq!(
+        *snapshot,
+        ProjectSnapshot {
+            project: None,
+            recent_projects: vec![],
+            revision: 0
+        }
+    );
     for _ in 0..65 {
         let Update::Ticket(ticket) = next(receiver).await else {
             panic!("daemon disconnected during replay");

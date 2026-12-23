@@ -48,6 +48,8 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test the workspace
         run: cargo test --workspace --locked
+      - name: Test headless UI without desktop dependencies
+        run: cargo test -p ui-app --no-default-features --locked --offline --lib --tests
       - name: Launch the native Linux window
         if: runner.os == 'Linux'
         run: |

@@ -403,6 +403,17 @@ fn serve(options: &Options) -> io::Result<()> {
     if options.ipc_demo {
         ipc_demo::seed_viewport(&viewport.registry())?;
     }
+    // Recovery may inspect many repositories; admission is enabled only when
+    // the operator explicitly supplies exactly one trusted checkout.
+    let project = match options.trusted_repos.as_slice() {
+        [path] => daemon::admission::TrustedProject::new(path).ok(),
+        _ => None,
+    };
+    let projects = daemon::project_state::ProjectState::initialize(
+        &options.state_dir,
+        project,
+        &server.publisher(),
+    )?;
     let session = match &options.session {
         Some(config) => {
             let workspace = config.workspace.canonicalize()?;
@@ -471,12 +482,6 @@ fn serve(options: &Options) -> io::Result<()> {
     let shutdown = lifecycle.shutdown_handle();
     let publisher = server.publisher();
     let registry = viewport.registry();
-    // Recovery may inspect many repositories; admission is enabled only when
-    // the operator explicitly supplies exactly one trusted checkout.
-    let project = match options.trusted_repos.as_slice() {
-        [path] => daemon::admission::TrustedProject::new(path).ok(),
-        _ => None,
-    };
     let root = options
         .worktree_root
         .clone()
@@ -527,7 +532,7 @@ fn serve(options: &Options) -> io::Result<()> {
                 let result = daemon::session_dispatch::run(
                     session,
                     daemon::session_dispatch::DispatchConfig {
-                        project,
+                        projects,
                         worktree_root: root,
                         ipc_endpoint: options.ipc_endpoint.clone(),
                     },

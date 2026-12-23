@@ -4719,6 +4719,7 @@ dependencies = [
  "core-protocol",
  "daemon",
  "dioxus",
+ "rfd",
  "serde_json",
  "tempfile",
  "tokio",

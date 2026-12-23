@@ -1,6 +1,6 @@
 use std::{
     error::Error,
-    fmt, fs, io,
+    fmt, io,
     path::{Path, PathBuf},
 };
 
@@ -36,10 +36,18 @@ impl ProjectConfig {
     /// uses the default; a malformed or unreadable file returns an error.
     /// This does not run commands, touch junction targets, or enforce limits.
     pub fn load(repo_root: &Path) -> Result<Self, ProjectConfigError> {
+        Self::load_with_reader(repo_root, crate::read_optional_config)
+    }
+
+    /// Loads settings using a caller-supplied reader. `None` uses the defaults.
+    pub fn load_with_reader<F>(repo_root: &Path, read: F) -> Result<Self, ProjectConfigError>
+    where
+        F: FnOnce(&Path) -> io::Result<Option<String>>,
+    {
         let path = repo_root.join(".fleet").join("config.toml");
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+        let text = match read(&path) {
+            Ok(Some(text)) => text,
+            Ok(None) => return Ok(Self::default()),
             Err(source) => return Err(ProjectConfigError::Read { path, source }),
         };
         toml::from_str(&text).map_err(|source| ProjectConfigError::Toml { path, source })

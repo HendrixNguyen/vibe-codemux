@@ -3,11 +3,15 @@
 pub mod admission;
 pub mod artifact_writer;
 #[cfg(any(unix, windows))]
+mod atomic_json;
+#[cfg(any(unix, windows))]
 pub mod dependency_reuse;
 pub mod diff_watcher;
 mod lifecycle;
 #[cfg(any(unix, windows))]
 pub mod local_ipc;
+#[cfg(any(unix, windows))]
+pub mod project_state;
 #[cfg(any(unix, windows))]
 pub mod pty;
 #[cfg(any(unix, windows))]

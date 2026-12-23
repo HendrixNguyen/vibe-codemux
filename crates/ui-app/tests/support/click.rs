@@ -59,13 +59,16 @@ impl HtmlEventConverter for TestEventConverter {
         FormData::new(ValueData(data.downcast::<String>().unwrap().clone()))
     }
 
+    fn convert_focus_data(&self, _: &PlatformEventData) -> FocusData {
+        FocusData::new(TestFocus)
+    }
+
     unused_events! {
         convert_animation_data -> AnimationData,
         convert_cancel_data -> CancelData,
         convert_clipboard_data -> ClipboardData,
         convert_composition_data -> CompositionData,
         convert_drag_data -> DragData,
-        convert_focus_data -> FocusData,
         convert_image_data -> ImageData,
         convert_media_data -> MediaData,
         convert_pointer_data -> PointerData,
@@ -179,6 +182,14 @@ impl HasFormData for ValueData {
         Vec::new()
     }
 
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+struct TestFocus;
+
+impl HasFocusData for TestFocus {
     fn as_any(&self) -> &dyn Any {
         self
     }

@@ -57,7 +57,11 @@ impl Lanes {
         harness: &str,
         prompt_patterns: Option<&[String]>,
     ) -> io::Result<Option<Self>> {
-        let config = ProjectConfig::load(workspace).map_err(io::Error::other)?;
+        let config = ProjectConfig::load_with_reader(
+            workspace,
+            crate::project_state::read_regular_config_file,
+        )
+        .map_err(io::Error::other)?;
         let verifier = config
             .verify_cmd
             .as_deref()

@@ -1,9 +1,12 @@
 pub mod badges;
 pub mod chrome;
+mod control_command;
 pub mod create_ticket;
 pub mod fleet_state;
 mod ipc;
 pub mod launch_env;
+pub mod project_picker;
+pub mod project_switch;
 pub mod shell;
 pub mod spawn_modal;
 pub mod ticket_board;

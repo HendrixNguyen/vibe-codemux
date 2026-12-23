@@ -5,7 +5,9 @@ use dioxus::prelude::*;
 
 use crate::chrome::{InputMode, RepositoryLabel, StatusFooterBar, TopCommandHeader};
 use crate::create_ticket::SubmitState;
-use crate::fleet_state::{control_endpoint, use_fleet_ui_state};
+use crate::fleet_state::{FleetUiState, control_endpoint, use_fleet_ui_state};
+use crate::project_picker::ProjectPicker;
+use crate::project_switch::{ProjectSwitchState, use_project_switch};
 use crate::spawn_modal::{ModalKeyAction, SpawnContext, SpawnTicketModal, evaluate_modal_key};
 use crate::ticket_board::TicketBoard;
 use crate::ticket_navigation::{TextInputFocus, handle_navigation_keydown, reconcile_selection};
@@ -19,6 +21,18 @@ pub const SHELL_CLASS: &str =
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlEndpoint(pub OsString);
+
+pub const OPEN_PROJECT_CLASS: &str = "rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-800 disabled:opacity-50";
+pub const PROJECT_STATUS_CLASS: &str = "border-b border-zinc-800 px-4 py-2 text-xs";
+
+fn creation_ready(revision: Option<u64>, switching: &ProjectSwitchState) -> bool {
+    revision.is_some() && !switching.pending()
+}
+
+fn can_create_now(fleet: FleetUiState, switching: ReadSignal<ProjectSwitchState>) -> bool {
+    *fleet.daemon_connected.peek()
+        && creation_ready(fleet.peek_selected_revision(), &switching.peek())
+}
 
 pub fn styles() -> String {
     let inter = STANDARD.encode(include_bytes!("../assets/fonts/inter.woff2"));
@@ -49,9 +63,47 @@ pub fn App() -> Element {
     use_context_provider(|| TextInputFocus(text_input_focused));
     let mut submission = use_signal(SubmitState::default);
     let mut workspace_element = use_signal(|| None::<Rc<MountedData>>);
-    let detected_context = use_hook(SpawnContext::current);
-    let spawn_context = try_use_context::<SpawnContext>().unwrap_or(detected_context);
-    let repository = use_hook(RepositoryLabel::current);
+    let picker = try_use_context::<ProjectPicker>().unwrap_or_else(ProjectPicker::native);
+    let switch = use_project_switch(fleet, endpoint.clone(), picker);
+    let switching = switch.state;
+    let snapshot = fleet.project_snapshot.read();
+    let project = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.project.as_ref());
+    let repository = project.map(RepositoryLabel::from_project);
+    let revision = fleet.selected_project_revision();
+    let generation = (fleet.connection_generation)();
+    let fixture = try_use_context::<SpawnContext>();
+    let fixture_identity = use_hook(|| Rc::new(std::cell::Cell::new(None)));
+    if fixture.is_some()
+        && fixture_identity.get().is_none()
+        && let Some(revision) = revision
+    {
+        fixture_identity.set(Some((generation, revision)));
+    }
+    let spawn_context = fixture
+        .filter(|_| {
+            revision.is_some_and(|revision| fixture_identity.get() == Some((generation, revision)))
+        })
+        .or_else(|| project.map(SpawnContext::from_project))
+        .unwrap_or_default();
+    let recents = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.recent_projects.clone())
+        .unwrap_or_default();
+    let can_switch =
+        fleet.project_ready() && !switching.read().pending() && input_mode() == InputMode::Normal;
+    let unselected = fleet.project_ready() && project.is_none();
+    let open_project = use_callback(move |()| {
+        if *input_mode.peek() == InputMode::Normal {
+            switch.open_picker.call(());
+        }
+    });
+    let select_recent = use_callback(move |path: String| {
+        if *input_mode.peek() == InputMode::Normal {
+            switch.select_recent.call(path);
+        }
+    });
     let mut visible_tickets = use_signal(Vec::<String>::new);
     let mut selected_ticket = use_signal(|| None::<String>);
     let can_navigate = use_memo(move || !visible_tickets.read().is_empty());
@@ -66,6 +118,7 @@ pub fn App() -> Element {
         }
     });
     let connected = (fleet.daemon_connected)();
+    let can_create = connected && creation_ready(revision, &switching.read());
 
     rsx! {
         div {
@@ -81,7 +134,7 @@ pub fn App() -> Element {
                         &event.key(),
                         event.modifiers(),
                         in_text_input,
-                        *fleet.daemon_connected.peek(),
+                        can_create_now(fleet, switching),
                         submitting,
                     ) {
                         ModalKeyAction::Ignore => {}
@@ -111,12 +164,35 @@ pub fn App() -> Element {
             TopCommandHeader {
                 repository,
                 connected,
+                can_create,
+                can_switch,
+                recent_projects: recents,
+                on_open_project: Some(open_project),
+                on_select_recent: Some(select_recent),
                 on_new_ticket: Some(EventHandler::new(move |_| {
-                    if *fleet.daemon_connected.peek() {
+                    if *input_mode.peek() == InputMode::Normal && can_create_now(fleet, switching) {
                         input_mode.set(InputMode::ModalOpen);
                     }
                 })),
                 active_worktrees: (fleet.active_worktree_count)(),
+            }
+            if unselected {
+                div { class: "{PROJECT_STATUS_CLASS}",
+                    button {
+                        id: "open-project-empty",
+                        class: "{OPEN_PROJECT_CLASS}",
+                        r#type: "button",
+                        disabled: !can_switch,
+                        onclick: move |_| open_project.call(()),
+                        "Open Project"
+                    }
+                }
+            }
+            if let Some(message) = switching.read().status() {
+                p { id: "project-switch-status", role: "status", class: "{PROJECT_STATUS_CLASS}", "{message}" }
+            }
+            if let ProjectSwitchState::Failed { message } = &*switching.read() {
+                p { id: "project-switch-error", role: "alert", class: "{PROJECT_STATUS_CLASS} text-red-300", "{message}" }
             }
             main {
                 id: "workspace-shell",
@@ -146,13 +222,14 @@ pub fn App() -> Element {
             StatusFooterBar {
                 mode: input_mode(),
                 can_navigate: can_navigate(),
-                can_create: connected,
+                can_create,
             }
             if input_mode() == InputMode::ModalOpen {
                 SpawnTicketModal {
                     endpoint,
                     fleet,
                     context: spawn_context,
+                    project_revision: revision.unwrap_or_default(),
                     submission,
                     on_close: close_modal,
                     on_created: move |id| {

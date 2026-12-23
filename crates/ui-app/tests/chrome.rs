@@ -254,6 +254,9 @@ fn chrome_bars_match_48px_and_28px_layout() {
     };
     let [
         TemplateNode::Dynamic { .. },
+        TemplateNode::Dynamic { .. },
+        TemplateNode::Dynamic { .. },
+        TemplateNode::Dynamic { .. },
         TemplateNode::Element {
             tag: "main",
             attrs,
@@ -337,7 +340,7 @@ fn daemon_connection_pill_renders_connected_and_disconnected_states() {
 #[component]
 fn HeaderButton(connected: bool, wired: bool, clicks: Rc<Cell<usize>>) -> Element {
     let on_new_ticket = wired.then(|| EventHandler::new(move |_| clicks.set(clicks.get() + 1)));
-    rsx! { TopCommandHeader { connected, active_worktrees: 0, on_new_ticket } }
+    rsx! { TopCommandHeader { connected, active_worktrees: 0, can_create: connected, can_switch: false, recent_projects: vec![], on_new_ticket } }
 }
 
 #[test]
@@ -400,6 +403,11 @@ fn header_text(repository: Option<RepositoryLabel>) -> Vec<String> {
             repository,
             connected: false,
             active_worktrees: 0,
+            can_create: false,
+            can_switch: false,
+            recent_projects: vec![],
+            on_open_project: None,
+            on_select_recent: None,
             on_new_ticket: None,
         },
     ))
@@ -442,54 +450,51 @@ fn repository_label_resolves_branch_detached_head_and_non_repo_fallback() {
     assert_eq!((label.name(), label.branch()), ("repo", Some(sha.as_str())));
 }
 
-type HookInput = (bool, usize, InputMode);
-
-#[derive(Clone, Default)]
-struct HookProbe {
-    calls: Rc<Cell<usize>>,
-    input: Rc<Cell<Option<Signal<HookInput>>>>,
-}
-
-fn repository_hook_probe() -> Element {
-    let probe = use_context::<HookProbe>();
-    let input = use_signal(|| (false, 0, InputMode::Normal));
-    probe.input.set(Some(input));
-    let repository = use_hook(|| {
-        probe.calls.set(probe.calls.get() + 1);
-        RepositoryLabel::new("repo", None)
+#[tokio::test]
+async fn repository_label_tracks_project_events_in_the_mounted_app() {
+    let (_temp, endpoint) = private_endpoint();
+    let first = fixtures::project_info("first repo", "main");
+    let server = start_server(&endpoint, |events| {
+        events
+            .publish(fixtures::project_event(Some(first), vec![], 1))
+            .unwrap();
     });
-    let (connected, count, mode) = input();
-    rsx! {
-        TopCommandHeader { repository: Some(repository), connected, active_worktrees: count }
-        StatusFooterBar { mode, can_navigate: true, can_create: true }
+    let mut dom = app_at(endpoint);
+    dom.rebuild_in_place();
+    for (repo, branch, revision) in [
+        ("first repo", Some("main"), 1),
+        ("second repo", Some("release"), 2),
+        ("detached repo", Some("dcba987"), 3),
+        ("branchless repo", None, 4),
+    ] {
+        if revision > 1 {
+            let mut project = fixtures::project_info(repo, "main");
+            project.branch = branch.map(str::to_owned);
+            server
+                .events
+                .publish(fixtures::project_event(Some(project), vec![], revision))
+                .unwrap();
+        }
+        timeout(DEADLINE, async {
+            let mut found = (false, branch.is_none());
+            while !found.0 || !found.1 {
+                dom.wait_for_work().await;
+                let edits = dom.render_immediate_to_vec().edits;
+                for text in edits.iter().filter_map(text_edit) {
+                    found.0 |= text == repo;
+                    found.1 |= Some(text) == branch;
+                }
+            }
+        })
+        .await
+        .expect("project label refreshed");
     }
+    drop(dom);
+    server.shutdown().await;
 }
 
 #[test]
-fn repository_label_runs_once_via_use_hook_across_rerenders() {
-    let probe = HookProbe::default();
-    let mut dom = VirtualDom::new(repository_hook_probe);
-    dom.provide_root_context(probe.clone());
-    dom.rebuild_in_place();
-    let mut input = probe.input.get().unwrap();
-
-    for (connected, count, mode, expected) in [
-        (true, 0, InputMode::Normal, "Daemon connected"),
-        (true, 2, InputMode::Normal, "2 worktrees"),
-        (true, 2, InputMode::ModalOpen, "Modal open"),
-        (false, 0, InputMode::ModalOpen, "Daemon disconnected"),
-    ] {
-        input.set((connected, count, mode));
-        let edits = dom.render_immediate_to_vec().edits;
-        assert!(
-            edits
-                .iter()
-                .filter_map(text_edit)
-                .any(|text| text == expected)
-        );
-        assert_eq!(probe.calls.get(), 1);
-    }
-    assert!(include_str!("../src/shell.rs").contains("use_hook(RepositoryLabel::current)"));
+fn local_git_helper_hides_the_windows_console() {
     let chrome = include_str!("../src/chrome.rs");
     assert!(chrome.contains("#[cfg(windows)]"));
     assert!(chrome.contains("const CREATE_NO_WINDOW: u32 = 0x0800_0000"));
