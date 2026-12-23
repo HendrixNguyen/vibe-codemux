@@ -166,7 +166,8 @@ fn provision_inner<'repo>(
     let branch = format!("fleet/{}-{slug}", ticket_id.to_ascii_lowercase());
     let head = format!("refs/heads/{branch}");
     ensure_unselected(repo, &head)?;
-    let config = ProjectConfig::load(&checkout)?;
+    let config =
+        ProjectConfig::load_with_reader(&checkout, crate::project_state::read_regular_config_file)?;
     if expected_base.is_some_and(|base| base != config.base_branch) {
         return Err(invalid("requested base does not match configured base branch").into());
     }

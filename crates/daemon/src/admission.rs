@@ -9,11 +9,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use core_protocol::{HarnessProfile, ProjectConfig, resolve_executable};
+use core_protocol::{
+    HarnessProfile, ProjectConfig, load_harnesses_with_reader, resolve_executable,
+};
 use git2::Repository;
 
 use crate::{
-    load_harnesses,
+    project_state::read_regular_config_file,
     worktree::{self, ProvisionedWorktree},
 };
 
@@ -48,7 +50,7 @@ pub struct ResolvedHarness {
     pub executable: PathBuf,
 }
 
-/// An authority granted by the daemon operator, never by an IPC client.
+/// Admission authority established by operator startup configuration or deliberate same-user IPC selection.
 #[derive(Debug, Clone)]
 pub struct TrustedProject {
     checkout: PathBuf,
@@ -84,7 +86,10 @@ impl TrustedProject {
 
     /// Load the operator-controlled configuration from the trusted checkout.
     pub fn config(&self) -> Result<ProjectConfig, Box<dyn Error + Send + Sync>> {
-        Ok(ProjectConfig::load(&self.checkout)?)
+        Ok(ProjectConfig::load_with_reader(
+            &self.checkout,
+            read_regular_config_file,
+        )?)
     }
 
     /// Allocate a ticket and construct its session before relinquishing rollback ownership.
@@ -99,7 +104,7 @@ impl TrustedProject {
         root: Option<&Path>,
         start: impl FnOnce(&str, &str, &ProvisionedWorktree, ResolvedHarness) -> Result<T, ErrorBox>,
     ) -> Result<Admission<T>, ErrorBox> {
-        let config = ProjectConfig::load(&self.checkout)?;
+        let config = self.config()?;
         if config.base_branch != base {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -129,7 +134,7 @@ pub(crate) fn resolve_harness(
     harness: &str,
 ) -> Result<ResolvedHarness, ErrorBox> {
     let home = env::home_dir().ok_or_else(|| io::Error::other("home directory unavailable"))?;
-    let profile = load_harnesses(&home, workspace)?
+    let profile = load_harnesses_with_reader(&home, workspace, read_regular_config_file)?
         .remove(harness)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown harness"))?;
     if profile.binary.trim().is_empty() {

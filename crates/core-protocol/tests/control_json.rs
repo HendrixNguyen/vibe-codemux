@@ -46,6 +46,7 @@ fn create_ticket_preserves_parent_and_accepts_a_root_ticket() {
                 mode: CreateTicketMode::Interactive,
                 parent_id: parent_id.map(str::to_owned),
                 client_request_key: None,
+                expected_project_revision: None,
             },
             wire.clone(),
         );
@@ -247,4 +248,94 @@ fn message_requires_a_version_and_a_known_discriminator() {
 
     let unknown_event = json!({"protocol_version": 1, "event": "unknown"});
     assert!(serde_json::from_value::<ControlMessage<ServerEvent>>(unknown_event).is_err());
+}
+
+#[test]
+fn selection_request_replies_and_project_snapshots_round_trip_in_v1() {
+    assert_message(
+        ClientRequest::SelectProject {
+            path: "/repo".into(),
+        },
+        json!({"protocol_version":1,"request":"select_project","path":"/repo"}),
+    );
+    assert_message(
+        ControlReply::Ok { ticket_id: None },
+        json!({"protocol_version":1,"response":"ok"}),
+    );
+    for (code, wire) in [
+        (RequestError::InvalidRequest, "invalid_request"),
+        (RequestError::Busy, "busy"),
+        (RequestError::SessionIo, "session_io"),
+    ] {
+        assert_message(
+            ControlReply::Error { code },
+            json!({"protocol_version":1,"response":"error","code":wire}),
+        );
+    }
+    assert_message(
+        ServerEvent::ProjectChanged {
+            project: None,
+            recent_projects: vec![],
+            revision: 0,
+        },
+        json!({"protocol_version":1,"event":"project_changed","project":null,"recent_projects":[],"revision":0}),
+    );
+    assert_message(
+        ServerEvent::ProjectChanged {
+            project: Some(core_protocol::ProjectInfo {
+                path: "/repo".into(),
+                name: "repo".into(),
+                branch: Some("feature/ui".into()),
+                default_base_branch: "main".into(),
+                base_branches: vec!["main".into()],
+                harnesses: [(
+                    "codex".into(),
+                    core_protocol::ProjectHarness {
+                        binary: "codex".into(),
+                        available: true,
+                        supports_headless: true,
+                    },
+                )]
+                .into(),
+            }),
+            recent_projects: vec!["/repo".into()],
+            revision: 7,
+        },
+        json!({
+            "protocol_version":1,"event":"project_changed","recent_projects":["/repo"],"revision":7,
+            "project":{
+                "path":"/repo","name":"repo","branch":"feature/ui",
+                "default_base_branch":"main","base_branches":["main"],
+                "harnesses":{"codex":{"binary":"codex","available":true,"supports_headless":true}}
+            }
+        }),
+    );
+}
+
+#[test]
+fn create_ticket_revision_is_optional_and_validated() {
+    let legacy = json!({
+        "protocol_version":1,"request":"create_ticket","title":"test",
+        "harness_id":"codex","base_branch":"main","prompt":"test"
+    });
+    let decode = |wire| serde_json::from_value::<ControlMessage<ClientRequest>>(wire);
+    assert_eq!(
+        serde_json::to_value(decode(legacy.clone()).unwrap()).unwrap(),
+        legacy
+    );
+    let mut wire = legacy;
+    wire["expected_project_revision"] = json!(7);
+    let decoded = decode(wire.clone()).unwrap();
+    assert!(matches!(
+        decoded.payload,
+        ClientRequest::CreateTicket {
+            expected_project_revision: Some(7),
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+    for invalid in [json!(-1), json!("7"), json!(7.5), json!(false)] {
+        wire["expected_project_revision"] = invalid;
+        assert!(decode(wire.clone()).is_err());
+    }
 }

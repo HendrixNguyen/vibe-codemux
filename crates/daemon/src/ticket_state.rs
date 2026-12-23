@@ -3,12 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use core_protocol::TaskTicket;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 const VERSION: u8 = 1;
 
@@ -217,16 +216,7 @@ impl TicketState {
     }
 
     fn write_snapshot(&self) -> io::Result<()> {
-        let directory = self.path.parent().expect("ticket state has a parent");
-        let mut temporary = NamedTempFile::new_in(directory)?;
-        {
-            let mut writer = BufWriter::new(temporary.as_file_mut());
-            serde_json::to_writer(&mut writer, &self.snapshot)?;
-            writer.flush()?;
-        }
-        temporary.as_file().sync_all()?;
-        temporary.persist(&self.path).map_err(|error| error.error)?;
-        Ok(())
+        crate::atomic_json::write_json_atomic(&self.path, &self.snapshot)
     }
 }
 

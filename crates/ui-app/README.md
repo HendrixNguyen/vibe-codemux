@@ -28,10 +28,33 @@ Keep test fixtures in `tests/` because Tailwind scans `src/` for utility classes
 cargo test --manifest-path crates/ui-app/Cargo.toml --no-default-features --locked --offline --lib --tests
 ```
 
+## Opening and switching projects
+
+Start `fleet-daemon` without `--trusted-repo` to open an unselected workspace. One
+explicit `--trusted-repo <repo>` can bind a checkout at startup. In Fleet UI,
+use **Open Project…** in the header, **Open Project** in the empty workspace, or
+select a recent path. Choose the root of the primary Git checkout.
+
+A deliberate selection through the same-user local IPC endpoint grants the daemon
+authority to admit tickets in that checkout. Configured harnesses can execute
+commands. The daemon stores up to 10 recent checkout paths independently of ticket
+recovery. At startup, it reads only bounded regular files for recents and ignores invalid storage. It validates each recent path again when you select it.
+
+Switching preserves existing workers and their worktrees. The newly selected
+project's worker limit applies globally to subsequent admissions. An admission or
+another selection in progress can temporarily return `Busy`. Reselecting the
+same checkout reloads Fleet configuration and checks harness availability again.
+
+The header reflects the daemon's latest snapshot, including after reconnecting
+following an unconfirmed switch. Upgrade `fleet-daemon` and `fleet-ui` together
+for the v0.1 MVP. Older v1 event decoders reject `project_changed`.
+
+The desktop picker uses the XDG desktop portal with a Zenity fallback on Linux
+and the system folder picker on Windows. Headless tests use an injected picker.
+
 ## Creating a ticket
 
-Start the daemon with `--trusted-repo <repo>` and launch Fleet UI from that repository.
-When the daemon is connected, press `n` or click **+ New Ticket**. Choose a harness,
+Once a project is selected, press `n` or click **+ New Ticket**. Choose a harness,
 an execution mode, and the base branch configured in `.fleet/config.toml`. Enter a
 title and task prompt, then click **Create Ticket**. Interactive PTY uses the
 harness's interactive arguments. Headless Full-Auto uses its headless arguments
@@ -42,4 +65,5 @@ If the reply is lost, the modal lists possible board matches as unconfirmed.
 **Check Status** queries the daemon's receipt by key. A confirmed ticket is
 selected and the modal closes. If the receipt is missing or the UI observes a
 disconnect, check the board and choose **Dismiss** or **Create as New Ticket**.
-Creating again uses a fresh request key.
+Creating again uses a fresh request key and the execution settings shown in the modal. It requires the original project revision. If the daemon reports incomplete cleanup, the modal keeps the worktree warning visible across project refreshes.
+After a project switch, dismiss the recovery prompt to create a ticket in the new project.

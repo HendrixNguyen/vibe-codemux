@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{CostTier, HarnessProfile};
+use crate::{CostTier, HarnessProfile, ProjectHarness};
 use serde::Deserialize;
 
 /// A failure to read or parse a harness configuration file.
@@ -60,14 +60,27 @@ pub fn load_harnesses(
     home_dir: &Path,
     repo_root: &Path,
 ) -> Result<BTreeMap<String, HarnessProfile>, HarnessConfigError> {
+    load_harnesses_with_reader(home_dir, repo_root, crate::read_optional_config)
+}
+
+/// Loads the same profiles and overrides using a caller-supplied reader.
+/// A reader returns `None` for an absent override file.
+pub fn load_harnesses_with_reader<F>(
+    home_dir: &Path,
+    repo_root: &Path,
+    mut read: F,
+) -> Result<BTreeMap<String, HarnessProfile>, HarnessConfigError>
+where
+    F: FnMut(&Path) -> io::Result<Option<String>>,
+{
     let mut profiles = default_profiles();
     for path in [
         home_dir.join(".agent-fleet").join("harnesses.toml"),
         repo_root.join(".fleet").join("harnesses.toml"),
     ] {
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
+        let text = match read(&path) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
             Err(source) => return Err(HarnessConfigError::Read { path, source }),
         };
         let config: HarnessConfigFile = toml::from_str(&text).map_err(|source| {
@@ -205,6 +218,27 @@ pub fn detect_harness_availability(
         env::var_os("PATH").as_deref(),
         env::var_os("PATHEXT").as_deref(),
     )
+}
+
+/// Project configured profiles into the metadata needed by a selection client.
+pub fn project_harnesses(
+    profiles: &BTreeMap<String, HarnessProfile>,
+    workspace: &Path,
+) -> BTreeMap<String, ProjectHarness> {
+    let availability = detect_harness_availability(profiles, workspace);
+    profiles
+        .iter()
+        .map(|(id, profile)| {
+            (
+                id.clone(),
+                ProjectHarness {
+                    binary: profile.binary.clone(),
+                    available: availability[id],
+                    supports_headless: !profile.headless_args.is_empty(),
+                },
+            )
+        })
+        .collect()
 }
 
 #[cfg(any(windows, test))]

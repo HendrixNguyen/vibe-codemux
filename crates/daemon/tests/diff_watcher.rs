@@ -712,6 +712,14 @@ async fn connect_session_events(endpoint: &OsStr) -> BufReader<SessionClient> {
         read_session_event(&mut events).await,
         ServerEvent::ActiveWorktreeCount { count: 0 }
     ));
+    assert_eq!(
+        read_session_event(&mut events).await,
+        ServerEvent::ProjectChanged {
+            project: None,
+            recent_projects: vec![],
+            revision: 0
+        },
+    );
     events
 }
 

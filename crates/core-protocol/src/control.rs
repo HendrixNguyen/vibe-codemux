@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::TaskTicket;
@@ -12,6 +14,8 @@ pub const DEFAULT_CONTROL_ENDPOINT: &str = r"\\.\pipe\agent-fleet";
 
 /// Maximum bytes in a control event before its LF terminator.
 pub const MAX_CONTROL_EVENT_BYTES: usize = 64 * 1024;
+/// Maximum bytes in a control request before its LF terminator.
+pub const MAX_CONTROL_REQUEST_BYTES: usize = 32 * 1024;
 /// Maximum UTF-8 bytes in a hook permission notice shown in the Ticket Table.
 pub const MAX_HOOK_REASON_BYTES: usize = 256;
 
@@ -67,6 +71,11 @@ pub enum ClientRequest {
         /// Optional opaque process-local admission reconciliation key.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_request_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_project_revision: Option<u64>,
+    },
+    SelectProject {
+        path: String,
     },
     /// Read an admission receipt from the current daemon without starting a session.
     LookupCreateTicket {
@@ -134,6 +143,28 @@ pub enum ServerEvent {
     ActiveWorktreeCount {
         count: usize,
     },
+    ProjectChanged {
+        project: Option<ProjectInfo>,
+        recent_projects: Vec<String>,
+        revision: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectHarness {
+    pub binary: String,
+    pub available: bool,
+    pub supports_headless: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    pub path: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub default_base_branch: String,
+    pub base_branches: Vec<String>,
+    pub harnesses: BTreeMap<String, ProjectHarness>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

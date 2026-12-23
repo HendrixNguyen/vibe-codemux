@@ -1475,6 +1475,13 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
     let _stop = Stop(&endpoint, &state);
     let mut events = connect(&endpoint.name).await;
     receive(&mut events, &ServerEvent::ActiveWorktreeCount { count: 1 }).await;
+    let project = next_event(&mut events).await;
+    assert_eq!(project["event"], "project_changed");
+    assert_eq!(
+        project["project"]["path"],
+        serde_json::json!(repo_path.canonicalize().unwrap())
+    );
+    assert!(project["revision"].as_u64().unwrap() > 0);
     let initial = next_event(&mut events).await;
     assert_eq!(initial["protocol_version"], 1);
     assert_eq!(initial["event"], "ticket_updated");
@@ -1492,6 +1499,7 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
     );
     let mut late = connect(&endpoint.name).await;
     receive(&mut late, &ServerEvent::ActiveWorktreeCount { count: 1 }).await;
+    assert_eq!(next_event(&mut late).await, project);
     let snapshot = next_event(&mut late).await;
     assert_eq!(snapshot["event"], "ticket_updated");
     assert_eq!(snapshot["ticket"]["diff"], update["ticket"]["diff"]);
@@ -1530,6 +1538,7 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
         &ServerEvent::ActiveWorktreeCount { count: 0 },
     )
     .await;
+    assert_eq!(next_event(&mut after_exit).await, project);
     let snapshot = next_event(&mut after_exit).await;
     assert_eq!(snapshot["event"], "ticket_updated");
     assert_eq!(snapshot["ticket"]["lane"]["type"], "Working");
@@ -1552,6 +1561,7 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
         &ServerEvent::ActiveWorktreeCount { count: 0 },
     )
     .await;
+    expect_unselected_project(&mut restored).await;
     assert_eq!(next_event(&mut restored).await, snapshot);
 }
 
@@ -2073,11 +2083,26 @@ async fn next_event(client: &mut BufReader<Client>) -> serde_json::Value {
     serde_json::from_str(&line).unwrap()
 }
 
+async fn expect_unselected_project(client: &mut BufReader<Client>) {
+    receive(
+        client,
+        &ServerEvent::ProjectChanged {
+            project: None,
+            recent_projects: vec![],
+            revision: 0,
+        },
+    )
+    .await;
+}
+
 async fn next_ticket_event(client: &mut BufReader<Client>) -> serde_json::Value {
     timeout(DEADLINE, async {
         loop {
             let event = next_event(client).await;
-            if event["event"] != "active_worktree_count" {
+            if !matches!(
+                event["event"].as_str(),
+                Some("active_worktree_count" | "project_changed")
+            ) {
                 assert_eq!(event["event"], "ticket_updated", "{event}");
                 return event;
             }
@@ -2269,6 +2294,7 @@ async fn reconnect_replays_latest_state_for_each_ticket() {
     let (stop, task) = start(server);
     let mut client = connect(&endpoint.name).await;
     receive(&mut client, &ServerEvent::ActiveWorktreeCount { count: 0 }).await;
+    expect_unselected_project(&mut client).await;
     receive(&mut client, &first).await;
     receive(&mut client, &second).await;
     stop_server(stop, task).await;
@@ -2300,6 +2326,7 @@ async fn three_clients_receive_versioned_events_and_a_disconnect_does_not_stall_
     wait_for_clients(&publisher, 3).await;
     for client in [&mut first, &mut second, &mut third] {
         receive(client, &ServerEvent::ActiveWorktreeCount { count: 0 }).await;
+        expect_unselected_project(client).await;
     }
     let initial = event("first line\nsecond line: Tiếng Việt");
     let next = event("second event in the same stream");
@@ -2355,6 +2382,7 @@ async fn oversized_event_is_rejected_and_slow_reader_is_disconnected() {
     let (_slow, mut fast) = tokio::join!(connect(&endpoint.name), connect(&endpoint.name));
     wait_for_clients(&publisher, 2).await;
     receive(&mut fast, &ServerEvent::ActiveWorktreeCount { count: 0 }).await;
+    expect_unselected_project(&mut fast).await;
 
     let overhead = serde_json::to_vec(&ControlMessage::new(event("")))
         .unwrap()
@@ -2413,6 +2441,7 @@ async fn detached_daemon_publishes_to_three_clients_and_stops_cleanly() {
     );
     for client in [&mut first, &mut second, &mut third] {
         receive(client, &ServerEvent::ActiveWorktreeCount { count: 0 }).await;
+        expect_unselected_project(client).await;
     }
     let ready = event("IPC demo: three clients connected");
     tokio::join!(
@@ -2753,3 +2782,6 @@ mod viewport {
         assert!(ViewportServer::bind(&control.name).is_ok());
     }
 }
+
+#[path = "local_ipc/project_switch.rs"]
+mod project_switch;

@@ -4,6 +4,8 @@ mod css;
 mod events;
 #[path = "support/ipc.rs"]
 mod fixtures;
+#[path = "spawn_modal/project_switch.rs"]
+mod project_switch;
 mod support;
 
 use std::{collections::BTreeSet, ffi::OsStr, fs, path::Path, process::Command, time::Duration};
@@ -192,15 +194,18 @@ fn spawn_context_hydrates_harnesses_branches_and_validates_form() {
     fs::write(&config, "[").unwrap();
     fs::write(&harnesses, "[").unwrap();
     let invalid = SpawnContext::from_dirs(Some(&home), Some(&repo));
-    assert_eq!(invalid.profiles, core_protocol::default_profiles());
+    assert_eq!(
+        invalid.profiles,
+        core_protocol::project_harnesses(&core_protocol::default_profiles(), &repo)
+    );
     assert_eq!(invalid.base_branches, ["main", "feature", "release"]);
     assert!(invalid.config_warning.is_some());
     assert_eq!(SpawnContext::from_dirs(None, None).base_branches, ["main"]);
 }
 
 fn with_all_harnesses_available(mut context: SpawnContext) -> SpawnContext {
-    for available in context.available_harnesses.values_mut() {
-        *available = true;
+    for profile in context.profiles.values_mut() {
+        profile.available = true;
     }
     context
 }
@@ -232,15 +237,15 @@ fn spawn_context_detects_checkout_relative_harness() {
 fn spawn_draft_prefers_the_first_installed_harness_and_falls_back() {
     let mut context = SpawnContext::from_dirs(None, None);
     context
-        .available_harnesses
+        .profiles
         .values_mut()
-        .for_each(|available| *available = false);
+        .for_each(|profile| profile.available = false);
     assert_eq!(
         SpawnFormDraft::for_context(&context).harness_id,
         "claude-code"
     );
-    context.available_harnesses.insert("codex".into(), true);
-    context.available_harnesses.insert("opencode".into(), true);
+    context.profiles.get_mut("codex").unwrap().available = true;
+    context.profiles.get_mut("opencode").unwrap().available = true;
     assert_eq!(SpawnFormDraft::for_context(&context).harness_id, "codex");
 }
 
@@ -316,19 +321,39 @@ struct MountedApp {
     mode: Signal<InputMode>,
     root: ElementId,
     new_ticket: ElementId,
+    project_switcher: ElementId,
 }
 
 impl MountedApp {
     fn new(endpoint: &OsStr, context: SpawnContext) -> Self {
+        Self::mount(endpoint, Some(context), None)
+    }
+
+    fn mount(
+        endpoint: &OsStr,
+        context: Option<SpawnContext>,
+        picker: Option<ui_app::project_picker::ProjectPicker>,
+    ) -> Self {
         let mut dom = VirtualDom::new(App);
         dom.provide_root_context(ControlEndpoint(endpoint.into()));
-        dom.provide_root_context(context);
+        if let Some(context) = context {
+            dom.provide_root_context(context);
+        }
+        if let Some(picker) = picker {
+            dom.provide_root_context(picker);
+        }
         let edits = dom.rebuild_to_vec().edits;
         let root = listener(&edits, "keydown", 0);
         let new_ticket = edits
             .iter()
             .filter_map(|edit| attribute(edit, "class"))
             .find(|(_, value)| *value == NEW_TICKET_BUTTON_CLASS)
+            .unwrap()
+            .0;
+        let project_switcher = edits
+            .iter()
+            .filter_map(|edit| attribute(edit, "class"))
+            .find(|(_, value)| *value == ui_app::chrome::PROJECT_TRIGGER_CLASS)
             .unwrap()
             .0;
         let fleet = dom.in_scope(ScopeId::APP, consume_context);
@@ -341,6 +366,7 @@ impl MountedApp {
             mode,
             root,
             new_ticket,
+            project_switcher,
         }
     }
 
@@ -417,10 +443,14 @@ impl MountedApp {
 #[tokio::test]
 async fn n_hotkey_and_button_open_modal_and_typing_n_inserts_text_only() {
     let (_temp, endpoint) = private_endpoint();
-    let server = start_server(&endpoint, |_| {});
+    let server = start_server(&endpoint, |events| {
+        events.publish(creation_project_event()).unwrap();
+    });
     let context = with_all_harnesses_available(SpawnContext::from_dirs(None, None));
     let mut app = MountedApp::new(&endpoint, context);
-    let connected = app.until(|app, _| *app.fleet.daemon_connected.peek()).await;
+    let connected = app
+        .until(|app, _| app.fleet.selected_project_revision().is_some())
+        .await;
     assert!(has_text(&connected, "n"));
     assert!(has_text(&connected, " New ticket"));
     server
@@ -606,6 +636,24 @@ impl Wire {
             "the UI unexpectedly sent a command"
         );
     }
+
+    fn retire(self, endpoint: &OsStr) {
+        #[cfg(windows)]
+        let retiring_client = {
+            use tokio::net::windows::named_pipe::ClientOptions;
+
+            // Occupy the retiring listening instance before dropping it so the UI
+            // cannot connect to it while Mio finishes cancelling its pending accept.
+            ClientOptions::new()
+                .open(endpoint)
+                .expect("connect to retiring command listener")
+        };
+        drop(self);
+        #[cfg(windows)]
+        drop(retiring_client);
+        #[cfg(not(windows))]
+        let _ = endpoint;
+    }
 }
 
 async fn frame(stream: &mut (impl AsyncWrite + Unpin), value: Value) {
@@ -615,7 +663,7 @@ async fn frame(stream: &mut (impl AsyncWrite + Unpin), value: Value) {
         .unwrap();
 }
 
-fn request(key: String) -> ClientRequest {
+fn request(key: String, expected_project_revision: Option<u64>) -> ClientRequest {
     ClientRequest::CreateTicket {
         title: "Ticket 1".into(),
         harness_id: "codex".into(),
@@ -624,6 +672,7 @@ fn request(key: String) -> ClientRequest {
         mode: CreateTicketMode::Interactive,
         parent_id: None,
         client_request_key: Some(key),
+        expected_project_revision,
     }
 }
 
@@ -635,7 +684,7 @@ async fn one_shot_create_ticket_client_handles_events_replies_and_errors() {
     assert!(keys.iter().all(
         |key| (1..=128).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_graphic())
     ));
-    let request = request(keys.into_iter().next().unwrap());
+    let request = request(keys.into_iter().next().unwrap(), None);
     assert!(matches!(
         send_create_ticket(&endpoint, request.clone()).await,
         Err(CreateTicketError::ConnectFailed(_))
@@ -725,110 +774,165 @@ async fn stop_when_signaled(mut shutdown: watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stopped| *stopped).await;
 }
 
-#[tokio::test]
-async fn submitting_modal_spawns_real_interactive_and_headless_tickets() {
-    let (temp, endpoint) = private_endpoint();
-    let repo = temp.path().join("repo");
-    let state = temp.path().join("state");
+fn seed_modal_project(repo: &Path, base: &str, harness: &str) {
     fs::create_dir_all(repo.join(".fleet")).unwrap();
-    fs::create_dir(&state).unwrap();
     let executable = std::env::current_exe().unwrap();
     let prefix = ["--ignored", "--exact", "capture_modal_worker_args", "--"];
     fs::write(
         repo.join(".fleet/harnesses.toml"),
         harness_config(
-            "fixture",
+            harness,
             executable.to_str().unwrap(),
-            &[&prefix[..], &["interactive", "{prompt}"]].concat(),
-            &[&prefix[..], &["headless", "{prompt}"]].concat(),
+            &[&prefix[..], &[harness, "interactive", "{prompt}"]].concat(),
+            &[&prefix[..], &[harness, "headless", "{prompt}"]].concat(),
         ),
     )
     .unwrap();
-    seed_repo(&repo);
+    fs::write(
+        repo.join(".fleet/config.toml"),
+        format!("base_branch = '{base}'"),
+    )
+    .unwrap();
+    seed_repo(repo);
+    git(repo, &["branch", "-M", base]);
+}
+
+#[tokio::test]
+async fn submitting_modal_launches_both_modes_before_and_after_switching_projects() {
+    let (temp, endpoint) = private_endpoint();
+    let first = temp.path().join("repo");
+    let second = temp.path().join("other repo");
+    let state = temp.path().join("state");
+    fs::create_dir(&state).unwrap();
+    seed_modal_project(&first, "main", "aaa-first");
+    seed_modal_project(&second, "release", "aaa-second");
     let _lock = Lifecycle::try_acquire(&state).unwrap().unwrap();
     let server = IpcServer::bind_with_ticket_state(&endpoint, &state).unwrap();
     let publisher = server.publisher();
+    let projects = daemon::project_state::ProjectState::initialize(
+        &state,
+        Some(TrustedProject::new(&first).unwrap()),
+        &publisher,
+    )
+    .unwrap();
     let (send, receive) = mpsc::channel(8);
+    let (to_dispatch, from_server) = mpsc::channel(8);
+    let (observed, mut commands) = mpsc::unbounded_channel();
+    let relay = tokio::spawn(async move {
+        let mut receive: mpsc::Receiver<daemon::local_ipc::RoutedRequest> = receive;
+        while let Some(command) = receive.recv().await {
+            if matches!(command.request, ClientRequest::CreateTicket { .. }) {
+                observed.send(command.request.clone()).unwrap();
+            }
+            to_dispatch.send(command).await.unwrap();
+        }
+        Ok(())
+    });
     let (stop, shutdown) = watch::channel(false);
     let server_task =
         tokio::spawn(server.run_with_requests(stop_when_signaled(shutdown.clone()), Some(send)));
     let dispatcher = tokio::spawn(session_dispatch::run(
         None,
         DispatchConfig {
-            project: Some(TrustedProject::new(&repo).unwrap()),
+            projects,
             worktree_root: temp.path().join("worktrees"),
             ipc_endpoint: endpoint.clone(),
         },
         ViewportRegistry::default(),
-        receive,
+        from_server,
         publisher,
         stop_when_signaled(shutdown),
     ));
-    let mut app = MountedApp::new(
-        &endpoint,
-        SpawnContext::from_dirs(Some(temp.path()), Some(&repo)),
-    );
-    app.until(|app, _| *app.fleet.daemon_connected.peek()).await;
+    let mut app = MountedApp::mount(&endpoint, None, None);
+    app.until(|app, _| app.fleet.selected_project_revision().is_some())
+        .await;
+    let initial_revision = app.fleet.selected_project_revision().unwrap();
 
-    for (headless, title, expected) in [
-        (false, "Interactive ticket", ["interactive", "{prompt}"]),
-        (true, "Headless ticket", ["headless", PROMPT]),
+    for (repo, base, harness, revision) in [
+        (&first, "main", "aaa-first", initial_revision),
+        (&second, "release", "aaa-second", initial_revision + 1),
     ] {
-        let form = app.open(false);
-        app.fill(&form, "fixture", title, headless);
-        app.submit(&form);
-        let edits = app
-            .until(|app, edits| {
-                *app.mode.peek() == InputMode::Normal
-                    && app
-                        .fleet
-                        .tickets
-                        .peek()
-                        .values()
-                        .any(|ticket| ticket.title == title)
-                    && has_text(edits, title)
-            })
-            .await;
-        assert!(has_text(&edits, "Normal mode"));
-        let tickets = app.fleet.tickets.peek();
-        let ticket = tickets
-            .values()
-            .find(|ticket| ticket.title == title)
+        if repo == &second {
+            ui_app::project_switch::send_select_project(&endpoint, repo, DEADLINE)
+                .await
+                .unwrap();
+            app.until(|app, _| app.fleet.selected_project_revision() == Some(revision))
+                .await;
+        }
+        for (headless, mode, expected_prompt) in [
+            (false, "interactive", "{prompt}"),
+            (true, "headless", PROMPT),
+        ] {
+            let title = format!("{base} {mode} ticket");
+            let form = app.open(false);
+            assert!(
+                form.iter()
+                    .any(|edit| attribute(edit, "value").is_some_and(|(_, value)| value == base))
+            );
+            app.fill(&form, harness, &title, headless);
+            app.submit(&form);
+            let edits = app
+                .until(|app, edits| {
+                    *app.mode.peek() == InputMode::Normal && has_text(edits, &title)
+                })
+                .await;
+            assert!(edits.iter().any(|edit| {
+                attribute(edit, "aria-current").is_some_and(|(_, value)| value == "true")
+            }));
+            let request = timeout(DEADLINE, commands.recv()).await.unwrap().unwrap();
+            assert!(matches!(request, ClientRequest::CreateTicket {
+                base_branch, harness_id, expected_project_revision: Some(observed), ..
+            } if base_branch == base && harness_id == harness && observed == revision));
+
+            let ticket = app
+                .fleet
+                .tickets
+                .peek()
+                .values()
+                .find(|ticket| ticket.title == title)
+                .unwrap()
+                .clone();
+            assert_eq!(ticket.lane, WORKING);
+            let path = ticket.worktree_path.as_ref().unwrap();
+            let worktrees = git(repo, &["worktree", "list", "--porcelain"]);
+            assert!(
+                worktrees
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("worktree "))
+                    .any(|entry| Path::new(entry).canonicalize().ok().as_ref() == Some(path))
+            );
+            let spec = fs::read_to_string(
+                state
+                    .join(".fleet/artifacts")
+                    .join(ticket.id)
+                    .join("spec.md"),
+            )
             .unwrap();
-        assert_eq!(ticket.lane, WORKING);
-        let path = ticket.worktree_path.as_ref().unwrap().clone();
-        let id = ticket.id.clone();
-        drop(tickets);
-        assert!(path.join(".git").is_file());
-        let spec =
-            fs::read_to_string(state.join(".fleet/artifacts").join(id).join("spec.md")).unwrap();
-        assert!(spec.contains(PROMPT));
-        let argv = path.join("modal-argv.json");
-        timeout(DEADLINE, async {
-            while !argv.is_file() {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let actual: Vec<String> = serde_json::from_slice(&fs::read(argv).unwrap()).unwrap();
-        assert_eq!(actual, expected);
+            assert!(spec.contains(PROMPT));
+            let argv = path.join("modal-argv.json");
+            timeout(DEADLINE, async {
+                while !argv.is_file() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let actual: Vec<String> = serde_json::from_slice(&fs::read(argv).unwrap()).unwrap();
+            assert_eq!(actual, [harness, mode, expected_prompt]);
+        }
     }
-    assert_eq!(
-        git(&repo, &["worktree", "list", "--porcelain"])
-            .lines()
-            .filter(|line| line.starts_with("worktree "))
-            .count(),
-        3
-    );
     drop(app);
     stop.send(true).unwrap();
-    for task in [dispatcher, server_task] {
+    for task in [dispatcher, server_task, relay] {
         timeout(DEADLINE, task).await.unwrap().unwrap().unwrap();
     }
 }
 
-async fn accept_subscription(wire: &mut Wire, app: &mut MountedApp) -> WireStream {
+fn creation_project_event() -> ServerEvent {
+    fixtures::project_event(Some(fixtures::project_info("fixture", "main")), vec![], 1)
+}
+
+async fn connect_subscription(wire: &mut Wire, app: &mut MountedApp) -> WireStream {
     let (subscriber, _) = tokio::join!(
         timeout(DEADLINE, wire.accept()),
         app.until(|app, _| *app.fleet.daemon_connected.peek())
@@ -836,13 +940,30 @@ async fn accept_subscription(wire: &mut Wire, app: &mut MountedApp) -> WireStrea
     subscriber.unwrap()
 }
 
+async fn accept_subscription(wire: &mut Wire, app: &mut MountedApp) -> WireStream {
+    let mut subscriber = connect_subscription(wire, app).await;
+    frame(
+        &mut subscriber,
+        json!(ControlMessage::new(ServerEvent::ActiveWorktreeCount {
+            count: 0
+        })),
+    )
+    .await;
+    frame(
+        &mut subscriber,
+        json!(ControlMessage::new(creation_project_event())),
+    )
+    .await;
+    app.until(|app, _| app.fleet.selected_project_revision().is_some())
+        .await;
+    subscriber
+}
+
 #[tokio::test]
 async fn unavailable_harness_warns_and_blocks_submit_until_an_installed_harness_is_selected() {
     let (_temp, endpoint) = private_endpoint();
     let mut context = with_all_harnesses_available(SpawnContext::from_dirs(None, None));
-    context
-        .available_harnesses
-        .insert("claude-code".into(), false);
+    context.profiles.get_mut("claude-code").unwrap().available = false;
     let mut wire = Wire::bind(&endpoint);
     let mut app = MountedApp::new(&endpoint, context);
     let _subscriber = accept_subscription(&mut wire, &mut app).await;
@@ -901,7 +1022,7 @@ async fn unavailable_harness_warns_and_blocks_submit_until_an_installed_harness_
     app.submit(&form);
     app.dom.render_immediate_to_vec();
     let (_command, actual) = wire.request().await;
-    assert_eq!(actual, request(create_key(actual.clone())));
+    assert_eq!(actual, request(create_key(actual.clone()), Some(1)));
 }
 
 #[tokio::test]
@@ -1189,19 +1310,7 @@ async fn check_status_after_daemon_replacement_cannot_create_a_duplicate() {
         subscriber,
         app,
     } = fixture;
-    #[cfg(windows)]
-    let retiring_client = {
-        use tokio::net::windows::named_pipe::ClientOptions;
-
-        // Occupy the retiring listening instance before dropping it so the UI
-        // cannot connect to it while Mio finishes cancelling its pending accept.
-        ClientOptions::new()
-            .open(&endpoint)
-            .expect("connect to retiring command listener")
-    };
-    drop(wire);
-    #[cfg(windows)]
-    drop(retiring_client);
+    wire.retire(&endpoint);
     let wire = Wire::bind(&endpoint);
     let mut fixture = RecoveryFixture {
         _temp,

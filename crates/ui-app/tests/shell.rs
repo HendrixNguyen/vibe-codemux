@@ -77,12 +77,21 @@ fn fleet_css_covers_every_token_class() {
     ]
     .map(|id| harness_style(id).1);
 
-    for class in [BADGE, NEUTRAL, SHELL_CLASS]
-        .into_iter()
-        .chain(lane_colors)
-        .chain(indicators)
-        .chain(harness_colors)
-        .flat_map(str::split_whitespace)
+    for class in [
+        BADGE,
+        NEUTRAL,
+        SHELL_CLASS,
+        ui_app::shell::OPEN_PROJECT_CLASS,
+        ui_app::shell::PROJECT_STATUS_CLASS,
+        ui_app::chrome::PROJECT_TRIGGER_CLASS,
+        ui_app::chrome::PROJECT_MENU_CLASS,
+        ui_app::chrome::PROJECT_ACTION_CLASS,
+    ]
+    .into_iter()
+    .chain(lane_colors)
+    .chain(indicators)
+    .chain(harness_colors)
+    .flat_map(str::split_whitespace)
     {
         css::assert_class(class);
     }

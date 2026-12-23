@@ -9,13 +9,14 @@ use tokio::{
 };
 
 use crate::{
-    admission::{HarnessUnavailableError, TrustedProject},
+    admission::HarnessUnavailableError,
     local_ipc::{EventPublisher, RoutedRequest, viewport::ViewportRegistry},
+    project_state::{PreparedSelection, ProjectState},
     ticket_session::{AdmissionSnapshotError, CreateSessionParams, TicketSession},
 };
 
 pub struct DispatchConfig {
-    pub project: Option<TrustedProject>,
+    pub projects: ProjectState,
     pub worktree_root: PathBuf,
     pub ipc_endpoint: OsString,
 }
@@ -36,7 +37,7 @@ pub async fn run(
         events,
         shutdown,
         #[cfg(test)]
-        None,
+        DispatchHooks::default(),
     )
     .await
 }
@@ -48,228 +49,446 @@ async fn run_inner(
     mut requests: mpsc::Receiver<RoutedRequest>,
     events: EventPublisher,
     shutdown: impl Future<Output = ()>,
-    #[cfg(test)] admission_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)] hooks: DispatchHooks,
 ) -> io::Result<()> {
-    let DispatchConfig {
-        project,
-        worktree_root,
-        ipc_endpoint,
-    } = config;
-    // Snapshot trusted configuration at dispatcher startup; zero disables admission.
-    let limit = project
-        .as_ref()
-        .map(|project| project.config())
-        .transpose()
-        .map_err(io::Error::other)?
-        .map(|config| u64::from(config.max_concurrent_workers));
-    let (stop, _) = watch::channel(false);
-    let mut workers = JoinSet::new();
-    type AdmissionResult = Result<
-        crate::admission::Admission<TicketSession>,
-        Box<dyn std::error::Error + Send + Sync>,
-    >;
-    let mut admissions: JoinSet<(
-        tokio::sync::oneshot::Sender<ControlReply>,
-        Option<String>,
-        AdmissionResult,
-    )> = JoinSet::new();
-    // Never evict: otherwise an old key could silently launch a second worker.
-    let mut receipts: HashMap<String, ([u8; 32], Option<ControlReply>)> = HashMap::new();
-    let mut routes = HashMap::new();
+    let mut dispatch = Dispatcher {
+        config,
+        registry,
+        events,
+        selection: None,
+        stop: watch::channel(false).0,
+        workers: JoinSet::new(),
+        admissions: JoinSet::new(),
+        receipts: HashMap::new(),
+        routes: HashMap::new(),
+        #[cfg(test)]
+        hooks,
+    };
     if let Some(session) = initial {
-        add(session, &events, &stop, &mut workers, &mut routes);
+        dispatch.add_worker(session);
     }
     tokio::pin!(shutdown);
     let result = loop {
-        tokio::select! {
+        let step = tokio::select! {
             biased;
             () = &mut shutdown => break Ok(()),
-            finished = workers.join_next(), if !workers.is_empty() => {
-                match finished {
-                    Some(Ok((id, result))) => {
-                        routes.remove(&id);
-                        if let Err(error) = result {
-                            eprintln!("event=ticket_session_failed ticket={id:?} message={:?}", error.to_string());
-                            if let Err(error) = events.fail_ticket(&id) {
-                                break Err(error);
-                            }
-                        }
-                        if let Err(error) = events.complete_ticket(&id) {
-                            break Err(error);
-                        }
-                    }
-                    Some(Err(error)) => break Err(io::Error::other(error)),
-                    None => {}
-                }
+            finished = dispatch.workers.join_next(), if !dispatch.workers.is_empty() => {
+                dispatch.finish_worker(finished.expect("worker completed"))
             }
-            completed = admissions.join_next(), if !admissions.is_empty() => {
-                match completed {
-                    Some(Ok((reply, key, outcome))) => {
-                        let response = match outcome {
-                            Ok(admission) => {
-                                let id = admission.ticket;
-                                events.register_ticket_workspace(&id, admission.worktree.path);
-                                add(admission.session, &events, &stop, &mut workers, &mut routes);
-                                ControlReply::Ok { ticket_id: Some(id) }
-                            }
-                            Err(error) => admission_failure(error.as_ref()),
-                        };
-                        if let Some(key) = key {
-                            receipts.get_mut(&key).expect("admission receipt exists").1 = Some(response.clone());
-                        }
-                        let _ = reply.send(response);
-                    }
-                    Some(Err(error)) => break Err(io::Error::other(error)),
-                    None => {}
-                }
+            completed = dispatch.admissions.join_next(), if !dispatch.admissions.is_empty() => {
+                completed.expect("admission completed").map(|admission| {
+                    dispatch.finish_admission(admission);
+                }).map_err(io::Error::other)
+            }
+            outcome = wait_for_selection(&mut dispatch.selection) => {
+                dispatch.complete_selection(outcome);
+                Ok(())
             }
             request = requests.recv() => {
                 let Some(request) = request else { break Ok(()); };
-                if request.reply.is_closed() { continue; }
-                match &request.request {
-                    ClientRequest::LookupCreateTicket { client_request_key } => {
-                        let response = if is_valid_request_key(client_request_key) {
-                            receipts.get(client_request_key).map_or(
-                                ControlReply::Error { code: RequestError::NotFound },
-                                |(_, reply)| receipt_reply(reply.as_ref()),
-                            )
-                        } else {
-                            ControlReply::Error { code: RequestError::InvalidRequest }
-                        };
-                        let _ = request.reply.send(response);
-                    }
-                    ClientRequest::CreateTicket {
-                        title, harness_id, base_branch, parent_id, prompt, mode, client_request_key,
-                    } => {
-                        if let Some(key) = client_request_key {
-                            if !is_valid_request_key(key) {
-                                let _ = request.reply.send(ControlReply::Error { code: RequestError::InvalidRequest });
-                                continue;
-                            }
-                            if let Some((original, response)) = receipts.get(key) {
-                                let response = if *original != fingerprint(&request.request) {
-                                    ControlReply::Error { code: RequestError::InvalidRequest }
-                                } else {
-                                    receipt_reply(response.as_ref())
-                                };
-                                let _ = request.reply.send(response);
-                                continue;
-                            }
-                            if receipts.len() >= 256 {
-                                let _ = request.reply.send(ControlReply::Error { code: RequestError::Busy });
-                                continue;
-                            }
-                        }
-                        let error = if title.trim().is_empty()
-                            || title.len() > 256
-                            || title.chars().any(char::is_control)
-                            || parent_id.is_some()
-                            || prompt.len() > 8192
-                            || prompt.contains('\0')
-                            || (*mode == CreateTicketMode::Headless && prompt.trim().is_empty())
-                        {
-                            Some(RequestError::InvalidRequest)
-                        } else if let Some(limit) = limit {
-                            if !has_capacity(limit, routes.len(), admissions.len()) || !admissions.is_empty() {
-                                Some(RequestError::Busy)
-                            } else { None }
-                        } else {
-                            Some(RequestError::UnsupportedRequest)
-                        };
-                        if let Some(code) = error {
-                            let _ = request.reply.send(ControlReply::Error { code });
-                        } else {
-                            let key = client_request_key.clone();
-                            if let Some(key) = &key {
-                                receipts.insert(key.clone(), (fingerprint(&request.request), None));
-                            }
-                            let project = project.as_ref().unwrap().clone();
-                            let base = base_branch.clone();
-                            let harness = harness_id.clone();
-                            let title = title.clone();
-                            let prompt = prompt.clone();
-                            let mode = *mode;
-                            let root = worktree_root.clone();
-                            let ipc_endpoint = ipc_endpoint.clone();
-                            let registry = registry.clone();
-                            let events = events.clone();
-                            #[cfg(test)]
-                            let admission_hook = admission_hook.clone();
-                            admissions.spawn_blocking(move || {
-                                #[cfg(test)]
-                                if let Some(hook) = admission_hook { hook(); }
-                                let outcome = if key.is_none() && request.reply.is_closed() {
-                                    Err(io::Error::new(io::ErrorKind::Interrupted, "admission requester disconnected").into())
-                                } else {
-                                    TicketSession::provision_and_start(
-                                        &project,
-                                        CreateSessionParams {
-                                            base: &base,
-                                            harness: &harness,
-                                            title: &title,
-                                            prompt: &prompt,
-                                            mode,
-                                            root: Some(&root),
-                                        },
-                                        (registry, &events, &ipc_endpoint),
-                                    )
-                                };
-                                (request.reply, key, outcome)
-                            });
-                        }
-                    }
-                    ClientRequest::PtyInputBytes { ticket_id, .. } | ClientRequest::PtyResize { ticket_id, .. } | ClientRequest::TriageAction { ticket_id, .. } | ClientRequest::HookNotify { ticket_id, .. } => {
-                        if let Some(route) = routes.get(ticket_id) {
-                            if let Err(error) = route.try_send(request) {
-                                let (request, code) = match error {
-                                    mpsc::error::TrySendError::Full(request) => (request, RequestError::Busy),
-                                    mpsc::error::TrySendError::Closed(request) => (request, RequestError::NotFound),
-                                };
-                                let _ = request.reply.send(ControlReply::Error { code });
-                            }
-                        } else {
-                            let _ = request.reply.send(ControlReply::Error { code: RequestError::NotFound });
-                        }
-                    }
+                dispatch.handle(request);
+                Ok(())
+            }
+        };
+        if step.is_err() {
+            break step;
+        }
+    };
+    requests.close();
+    result.and(dispatch.shutdown().await)
+}
+
+type WorkerResult = (String, io::Result<()>);
+type AdmissionResult =
+    Result<crate::admission::Admission<TicketSession>, Box<dyn Error + Send + Sync>>;
+type CompletedAdmission = (ReplySender, Option<String>, AdmissionResult);
+type Receipt = ([u8; 32], Option<ControlReply>);
+
+struct Dispatcher {
+    config: DispatchConfig,
+    registry: ViewportRegistry,
+    events: EventPublisher,
+    selection: Option<PendingSelection>,
+    stop: watch::Sender<bool>,
+    workers: JoinSet<WorkerResult>,
+    admissions: JoinSet<CompletedAdmission>,
+    // Keep old keys reserved for the daemon's lifetime.
+    receipts: HashMap<String, Receipt>,
+    routes: HashMap<String, mpsc::Sender<RoutedRequest>>,
+    #[cfg(test)]
+    hooks: DispatchHooks,
+}
+
+impl Dispatcher {
+    fn handle(&mut self, command: RoutedRequest) {
+        if command.reply.is_closed() {
+            return;
+        }
+        let RoutedRequest { request, reply } = command;
+        match request {
+            ClientRequest::SelectProject { path } => {
+                self.select_project(path, reply);
+            }
+            ClientRequest::LookupCreateTicket { client_request_key } => {
+                let response = self
+                    .receipt(&client_request_key)
+                    .map(|entry| {
+                        entry.map_or(error_reply(RequestError::NotFound), |(_, response)| {
+                            receipt_reply(response.as_ref())
+                        })
+                    })
+                    .unwrap_or_else(error_reply);
+                let _ = reply.send(response);
+            }
+            ClientRequest::CreateTicket { .. } => {
+                self.admit(request, reply);
+            }
+            ClientRequest::PtyInputBytes { ref ticket_id, .. }
+            | ClientRequest::PtyResize { ref ticket_id, .. }
+            | ClientRequest::TriageAction { ref ticket_id, .. }
+            | ClientRequest::HookNotify { ref ticket_id, .. } => {
+                route_request(self.routes.get(ticket_id), RoutedRequest { request, reply });
+            }
+        }
+    }
+
+    fn select_project(&mut self, path: String, reply: ReplySender) {
+        if self.selection.is_some() || !self.admissions.is_empty() {
+            let _ = reply.send(error_reply(RequestError::Busy));
+            return;
+        }
+        self.selection = Some(begin_selection(
+            &self.config.projects,
+            path,
+            reply,
+            #[cfg(test)]
+            self.hooks.selection.clone(),
+        ));
+    }
+
+    fn receipt(&self, key: &str) -> Result<Option<&Receipt>, RequestError> {
+        if !is_valid_request_key(key) {
+            return Err(RequestError::InvalidRequest);
+        }
+        Ok(self.receipts.get(key))
+    }
+
+    fn check_admission(
+        &self,
+        request: &ClientRequest,
+    ) -> Result<&crate::admission::TrustedProject, ControlReply> {
+        let ClientRequest::CreateTicket {
+            title,
+            parent_id,
+            prompt,
+            mode,
+            client_request_key,
+            expected_project_revision,
+            ..
+        } = request
+        else {
+            unreachable!("admission requires CreateTicket");
+        };
+        if let Some(key) = client_request_key
+            && let Some((original, response)) = self.receipt(key).map_err(error_reply)?
+        {
+            return Err(if *original == fingerprint(request) {
+                receipt_reply(response.as_ref())
+            } else {
+                error_reply(RequestError::InvalidRequest)
+            });
+        }
+        if self.selection.is_some() {
+            return Err(error_reply(RequestError::Busy));
+        }
+        check_project_revision(&self.config.projects, *expected_project_revision)
+            .map_err(error_reply)?;
+        if title.trim().is_empty()
+            || title.len() > 256
+            || title.chars().any(char::is_control)
+            || parent_id.is_some()
+            || prompt.len() > 8192
+            || prompt.contains('\0')
+            || (*mode == CreateTicketMode::Headless && prompt.trim().is_empty())
+        {
+            return Err(error_reply(RequestError::InvalidRequest));
+        }
+        let project = self
+            .config
+            .projects
+            .active()
+            .ok_or(error_reply(RequestError::UnsupportedRequest))?;
+        let limit = u64::from(project.config.max_concurrent_workers);
+        if (client_request_key.is_some() && self.receipts.len() >= 256)
+            || !self.admissions.is_empty()
+            || !has_capacity(limit, self.routes.len(), self.admissions.len())
+        {
+            return Err(error_reply(RequestError::Busy));
+        }
+        Ok(&project.trusted)
+    }
+
+    fn admit(&mut self, request: ClientRequest, reply: ReplySender) {
+        let project = match self.check_admission(&request) {
+            Ok(project) => project.clone(),
+            Err(response) => {
+                let _ = reply.send(response);
+                return;
+            }
+        };
+        let hash = match &request {
+            ClientRequest::CreateTicket {
+                client_request_key: Some(_),
+                ..
+            } => Some(fingerprint(&request)),
+            _ => None,
+        };
+        let ClientRequest::CreateTicket {
+            title,
+            harness_id,
+            base_branch,
+            prompt,
+            mode,
+            client_request_key: key,
+            ..
+        } = request
+        else {
+            unreachable!("admission requires CreateTicket");
+        };
+        if let Some((key, hash)) = key.as_ref().zip(hash) {
+            self.receipts.insert(key.clone(), (hash, None));
+        }
+        let root = self.config.worktree_root.clone();
+        let endpoint = self.config.ipc_endpoint.clone();
+        let registry = self.registry.clone();
+        let events = self.events.clone();
+        #[cfg(test)]
+        let hook = self.hooks.admission.clone();
+        self.admissions.spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook();
+            }
+            let outcome = if key.is_none() && reply.is_closed() {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "admission requester disconnected",
+                )
+                .into())
+            } else {
+                TicketSession::provision_and_start(
+                    &project,
+                    CreateSessionParams {
+                        base: &base_branch,
+                        harness: &harness_id,
+                        title: &title,
+                        prompt: &prompt,
+                        mode,
+                        root: Some(&root),
+                    },
+                    (registry, &events, &endpoint),
+                )
+            };
+            (reply, key, outcome)
+        });
+    }
+
+    fn complete_selection(&mut self, outcome: Result<SelectionResult, tokio::task::JoinError>) {
+        let preparing = self.selection.take().expect("selection completed");
+        finish_selection(
+            &mut self.config.projects,
+            &self.events,
+            preparing.reply,
+            outcome,
+        );
+    }
+
+    fn finish_admission(&mut self, (reply, key, outcome): CompletedAdmission) {
+        let response = match outcome {
+            Ok(admission) => {
+                let id = admission.ticket;
+                self.events
+                    .register_ticket_workspace(&id, admission.worktree.path);
+                self.add_worker(admission.session);
+                ControlReply::Ok {
+                    ticket_id: Some(id),
                 }
+            }
+            Err(error) => admission_failure(error.as_ref()),
+        };
+        if let Some(key) = key {
+            self.receipts
+                .get_mut(&key)
+                .expect("admission receipt exists")
+                .1 = Some(response.clone());
+        }
+        let _ = reply.send(response);
+    }
+
+    fn finish_worker(
+        &mut self,
+        finished: Result<WorkerResult, tokio::task::JoinError>,
+    ) -> io::Result<()> {
+        let (id, result) = finished.map_err(io::Error::other)?;
+        self.routes.remove(&id);
+        if let Err(error) = result {
+            eprintln!(
+                "event=ticket_session_failed ticket={id:?} message={:?}",
+                error.to_string()
+            );
+            self.events.fail_ticket(&id)?;
+        }
+        self.events.complete_ticket(&id)
+    }
+
+    fn add_worker(&mut self, session: TicketSession) {
+        let id = session.ticket_id().to_owned();
+        let (sender, receiver) = mpsc::channel(8);
+        self.routes.insert(id.clone(), sender);
+        let mut shutdown = self.stop.subscribe();
+        let events = self.events.clone();
+        self.workers.spawn(async move {
+            let result = session
+                .run(receiver, events, async {
+                    let _ = shutdown.changed().await;
+                })
+                .await;
+            (id, result)
+        });
+    }
+
+    async fn shutdown(mut self) -> io::Result<()> {
+        // Join blocking work before releasing the daemon instance lock.
+        if let Some(preparing) = self.selection.take() {
+            let outcome = preparing.task.await;
+            finish_selection(
+                &mut self.config.projects,
+                &self.events,
+                preparing.reply,
+                outcome,
+            );
+        }
+        self.stop.send_replace(true);
+        let mut result = Ok(());
+        while let Some(joined) = self.admissions.join_next().await {
+            result = result.and(cancel_admission(joined).await);
+        }
+        while let Some(joined) = self.workers.join_next().await {
+            let cleanup = joined
+                .map_err(io::Error::other)
+                .and_then(|(id, stopped)| stopped.and_then(|()| self.events.complete_ticket(&id)));
+            result = result.and(cleanup);
+        }
+        result
+    }
+}
+
+async fn cancel_admission(
+    joined: Result<CompletedAdmission, tokio::task::JoinError>,
+) -> io::Result<()> {
+    let (reply, _, admission) = joined.map_err(io::Error::other)?;
+    match admission {
+        Ok(admission) => {
+            let _ = reply.send(error_reply(RequestError::SessionIo));
+            admission.session.cancel().await
+        }
+        Err(error) => {
+            let _ = reply.send(admission_failure(error.as_ref()));
+            Ok(())
+        }
+    }
+}
+
+fn route_request(route: Option<&mpsc::Sender<RoutedRequest>>, request: RoutedRequest) {
+    let (request, code) = match route {
+        Some(route) => match route.try_send(request) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Full(request)) => (request, RequestError::Busy),
+            Err(mpsc::error::TrySendError::Closed(request)) => (request, RequestError::NotFound),
+        },
+        None => (request, RequestError::NotFound),
+    };
+    let _ = request.reply.send(error_reply(code));
+}
+
+fn error_reply(code: RequestError) -> ControlReply {
+    ControlReply::Error { code }
+}
+
+async fn wait_for_selection(
+    selection: &mut Option<PendingSelection>,
+) -> Result<SelectionResult, tokio::task::JoinError> {
+    match selection {
+        Some(preparing) => (&mut preparing.task).await,
+        None => std::future::pending().await,
+    }
+}
+
+type ReplySender = tokio::sync::oneshot::Sender<ControlReply>;
+type SelectionResult = Result<PreparedSelection, RequestError>;
+
+struct PendingSelection {
+    reply: ReplySender,
+    task: tokio::task::JoinHandle<SelectionResult>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct DispatchHooks {
+    admission: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    selection: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
+fn begin_selection(
+    projects: &ProjectState,
+    path: String,
+    reply: ReplySender,
+    #[cfg(test)] hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> PendingSelection {
+    let projects = projects.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook();
+        }
+        projects.prepare_selection(path)
+    });
+    PendingSelection { reply, task }
+}
+
+fn finish_selection(
+    projects: &mut ProjectState,
+    events: &EventPublisher,
+    reply: ReplySender,
+    result: Result<SelectionResult, tokio::task::JoinError>,
+) {
+    let response = match result {
+        Ok(Ok(prepared)) => {
+            *projects = prepared.state;
+            events.commit_project_frame(prepared.frame);
+            ControlReply::Ok { ticket_id: None }
+        }
+        Ok(Err(code)) => ControlReply::Error { code },
+        Err(_) => {
+            eprintln!("event=project_selection_task_failed");
+            ControlReply::Error {
+                code: RequestError::SessionIo,
             }
         }
     };
-    // Blocking work cannot be cancelled safely: join it and reap any started child.
-    stop.send_replace(true);
-    let mut result = result;
-    while let Some(joined) = admissions.join_next().await {
-        match joined {
-            Ok((reply, _, Ok(admission))) => {
-                let _ = reply.send(ControlReply::Error {
-                    code: RequestError::SessionIo,
-                });
-                if let Err(error) = admission.session.cancel().await
-                    && result.is_ok()
-                {
-                    result = Err(error);
-                }
-            }
-            Ok((reply, _, Err(error))) => {
-                let _ = reply.send(admission_failure(error.as_ref()));
-            }
-            Err(error) => {
-                if result.is_ok() {
-                    result = Err(io::Error::other(error));
-                }
-            }
-        }
+    let _ = reply.send(response);
+}
+
+fn check_project_revision(
+    projects: &ProjectState,
+    expected: Option<u64>,
+) -> Result<(), RequestError> {
+    if expected
+        .is_some_and(|revision| projects.active().is_none() || revision != projects.revision())
+    {
+        return Err(RequestError::InvalidRequest);
     }
-    while let Some(joined) = workers.join_next().await {
-        let cleanup = match joined {
-            Ok((id, result)) => result.and(events.complete_ticket(&id)),
-            Err(error) => Err(io::Error::other(error)),
-        };
-        if result.is_ok() {
-            result = cleanup;
-        }
-    }
-    result
+    Ok(())
 }
 
 fn is_valid_request_key(key: &str) -> bool {
@@ -318,28 +537,6 @@ pub(crate) fn admission_failure(error: &(dyn Error + 'static)) -> ControlReply {
     ControlReply::Error { code }
 }
 
-fn add(
-    session: TicketSession,
-    events: &EventPublisher,
-    stop: &watch::Sender<bool>,
-    workers: &mut JoinSet<(String, io::Result<()>)>,
-    routes: &mut HashMap<String, mpsc::Sender<RoutedRequest>>,
-) {
-    let id = session.ticket_id().to_owned();
-    let (sender, receiver) = mpsc::channel(8);
-    routes.insert(id.clone(), sender);
-    let mut shutdown = stop.subscribe();
-    let events = events.clone();
-    workers.spawn(async move {
-        let result = session
-            .run(receiver, events, async {
-                let _ = shutdown.changed().await;
-            })
-            .await;
-        (id, result)
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::{ClientRequest, fingerprint, has_capacity};
@@ -362,171 +559,6 @@ mod tests {
         assert_ne!(hash(wire), default);
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn pending_receipt_survives_disconnect_over_ipc() {
-        use crate::{
-            admission::TrustedProject,
-            local_ipc::{IpcServer, viewport::ViewportRegistry},
-        };
-        use std::os::unix::fs::PermissionsExt;
-        use std::{
-            sync::{
-                Arc,
-                atomic::{AtomicUsize, Ordering},
-            },
-            time::Duration,
-        };
-        use tokio::{
-            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-            net::UnixStream,
-            sync::{mpsc, oneshot},
-            time::timeout,
-        };
-        let dir = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
-        let repo_path = dir.path().join("repo");
-        std::fs::create_dir_all(repo_path.join(".fleet")).unwrap();
-        std::fs::write(repo_path.join(".fleet/harnesses.toml"), "[harnesses.fixture]\nbinary = '/bin/sleep'\ninteractive_args = ['60']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n").unwrap();
-        let repo = git2::Repository::init(&repo_path).unwrap();
-        repo.set_head("refs/heads/main").unwrap();
-        let mut index = repo.index().unwrap();
-        index
-            .add_all([".fleet/*"], git2::IndexAddOption::DEFAULT, None)
-            .unwrap();
-        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
-            .unwrap();
-        let endpoint = dir.path().join("ipc.sock");
-        let server = IpcServer::bind(&endpoint).unwrap();
-        let events = server.publisher();
-        let (tx, rx) = mpsc::channel(8);
-        let (server_stop, server_stopped) = oneshot::channel::<()>();
-        let server_task = tokio::spawn(server.run_with_requests(
-            async {
-                let _ = server_stopped.await;
-            },
-            Some(tx),
-        ));
-        let (dispatcher_stop, dispatcher_stopped) = oneshot::channel::<()>();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = std::sync::Mutex::new(release_rx);
-        let launches = Arc::new(AtomicUsize::new(0));
-        let count = launches.clone();
-        let hook = Arc::new(move || {
-            count.fetch_add(1, Ordering::SeqCst);
-            entered_tx.send(()).unwrap();
-            release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(15))
-                .unwrap();
-        });
-        let dispatcher = tokio::spawn(super::run_inner(
-            None,
-            super::DispatchConfig {
-                project: Some(TrustedProject::new(&repo_path).unwrap()),
-                worktree_root: dir.path().join("worktrees"),
-                ipc_endpoint: endpoint.clone().into_os_string(),
-            },
-            ViewportRegistry::default(),
-            rx,
-            events.clone(),
-            async {
-                let _ = dispatcher_stopped.await;
-            },
-            Some(hook),
-        ));
-        let request = serde_json::json!({"protocol_version":1,"request":"create_ticket","title":"fixture","harness_id":"fixture","base_branch":"main","prompt":"secret","client_request_key":"key"});
-        let mut first = UnixStream::connect(&endpoint).await.unwrap();
-        first
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .unwrap();
-        timeout(
-            Duration::from_secs(5),
-            tokio::task::spawn_blocking(move || entered_rx.recv().unwrap()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        drop(first);
-        timeout(Duration::from_secs(5), async {
-            while events.client_count() != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        async fn send(
-            endpoint: &std::path::Path,
-            request: &serde_json::Value,
-        ) -> serde_json::Value {
-            timeout(Duration::from_secs(5), async {
-                let mut client = BufReader::new(UnixStream::connect(endpoint).await.unwrap());
-                client
-                    .get_mut()
-                    .write_all(format!("{request}\n").as_bytes())
-                    .await
-                    .unwrap();
-                loop {
-                    let mut line = String::new();
-                    assert_ne!(client.read_line(&mut line).await.unwrap(), 0);
-                    let value: serde_json::Value = serde_json::from_str(&line).unwrap();
-                    if value.get("response").is_some() {
-                        return value;
-                    }
-                }
-            })
-            .await
-            .unwrap()
-        }
-        assert_eq!(send(&endpoint, &request).await["code"], "busy");
-        let lookup = serde_json::json!({"protocol_version":1,"request":"lookup_create_ticket","client_request_key":"key"});
-        assert_eq!(send(&endpoint, &lookup).await["code"], "busy");
-        let mut mismatch = request.clone();
-        mismatch["prompt"] = "different".into();
-        assert_eq!(send(&endpoint, &mismatch).await["code"], "invalid_request");
-        release_tx.send(()).unwrap();
-        // Wait for the worker's published ticket, not a guessed admission duration.
-        let mut subscriber = BufReader::new(UnixStream::connect(&endpoint).await.unwrap());
-        let event = timeout(Duration::from_secs(5), async {
-            let mut line = String::new();
-            loop {
-                assert_ne!(subscriber.read_line(&mut line).await.unwrap(), 0);
-                let event: serde_json::Value = serde_json::from_str(&line).unwrap();
-                if event["event"] == "ticket_updated" {
-                    return event;
-                }
-                line.clear();
-            }
-        })
-        .await
-        .expect("ticket update");
-        let id = event["ticket"]["id"].as_str().unwrap();
-        let reply = send(&endpoint, &request).await;
-        assert_eq!(reply["response"], "ok");
-        assert_eq!(reply["ticket_id"], id);
-        assert_eq!(launches.load(Ordering::SeqCst), 1);
-        assert_eq!(repo.worktrees().unwrap().len(), 1);
-        dispatcher_stop.send(()).unwrap();
-        timeout(Duration::from_secs(5), dispatcher)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        server_stop.send(()).unwrap();
-        timeout(Duration::from_secs(5), server_task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-
     #[test]
     fn configured_limit_counts_reservations_and_zero_disables_admission() {
         assert!(!has_capacity(0, 0, 0));
@@ -535,3 +567,6 @@ mod tests {
         assert!(!has_capacity(3, 3, 0));
     }
 }
+
+#[cfg(test)]
+mod project_tests;

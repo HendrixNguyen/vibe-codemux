@@ -2,7 +2,9 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::time::Duration;
 
-use core_protocol::{TaskTicket, TicketDiff, TicketLane, TicketTelemetry};
+use core_protocol::{
+    ProjectHarness, ProjectInfo, ServerEvent, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
+};
 use daemon::local_ipc::{EventPublisher, IpcServer, RoutedRequest};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -91,4 +93,43 @@ pub fn private_endpoint() -> (tempfile::TempDir, OsString) {
     )
     .into();
     (temp, endpoint)
+}
+
+// Each integration test crate imports this shared fixture module independently.
+#[allow(dead_code)]
+pub fn project_info(name: &str, base: &str) -> ProjectInfo {
+    let path = if cfg!(windows) {
+        format!(r"C:\{name}")
+    } else {
+        format!("/{name}")
+    };
+    ProjectInfo {
+        path,
+        name: name.into(),
+        branch: Some(base.into()),
+        default_base_branch: base.into(),
+        base_branches: vec![base.into()],
+        harnesses: [(
+            "codex".into(),
+            ProjectHarness {
+                binary: "codex".into(),
+                available: true,
+                supports_headless: true,
+            },
+        )]
+        .into(),
+    }
+}
+
+#[allow(dead_code)]
+pub fn project_event(
+    project: Option<ProjectInfo>,
+    recent_projects: Vec<String>,
+    revision: u64,
+) -> ServerEvent {
+    ServerEvent::ProjectChanged {
+        project,
+        recent_projects,
+        revision,
+    }
 }
