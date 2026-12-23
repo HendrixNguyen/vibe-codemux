@@ -1,5 +1,8 @@
 #[path = "support/css.rs"]
 mod css;
+#[allow(dead_code)]
+#[path = "support/ipc.rs"]
+mod ipc_fixture;
 mod support;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -8,11 +11,16 @@ use ui_app::badges::{BADGE, Indicator, LaneBadgeKind, NEUTRAL, harness_style};
 use ui_app::{App, INITIAL_WINDOW_SIZE, MIN_WINDOW_SIZE, SHELL_CLASS, WINDOW_TITLE, styles};
 
 use css::FLEET_CSS;
+use ipc_fixture::private_endpoint;
 use support::render;
+use ui_app::shell::ControlEndpoint;
 
 #[test]
 fn app_shell_renders_dark_canvas_and_title() {
-    let (classes, texts) = render(VirtualDom::new(App));
+    let (_endpoint_dir, endpoint) = private_endpoint();
+    let dom = VirtualDom::new(App);
+    dom.provide_root_context(ControlEndpoint(endpoint));
+    let (classes, texts) = render(dom);
     assert!(classes.iter().any(|class| class == SHELL_CLASS));
     for label in ["All", "Needs You", "In Review", "Working", "Ready to Merge"] {
         assert!(
@@ -83,6 +91,9 @@ fn fleet_css_covers_every_token_class() {
         SHELL_CLASS,
         ui_app::shell::OPEN_PROJECT_CLASS,
         ui_app::shell::PROJECT_STATUS_CLASS,
+        ui_app::chrome::DAEMON_STATUS_CLASS,
+        ui_app::chrome::DAEMON_ERROR_CLASS,
+        ui_app::chrome::START_DAEMON_BUTTON_CLASS,
         ui_app::chrome::PROJECT_TRIGGER_CLASS,
         ui_app::chrome::PROJECT_MENU_CLASS,
         ui_app::chrome::PROJECT_ACTION_CLASS,

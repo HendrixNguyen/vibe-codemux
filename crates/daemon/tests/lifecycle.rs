@@ -1,9 +1,14 @@
+// Exercise the same bounded child cleanup as the UI without a crate dependency.
+#[path = "../../ui-app/src/daemon_launch/child_cleanup.rs"]
+mod child_cleanup;
+
 use std::fs::{self, File, TryLockError};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use child_cleanup::LauncherChild;
 use daemon::Lifecycle;
 
 fn tempdir() -> std::io::Result<tempfile::TempDir> {
@@ -314,4 +319,239 @@ fn shutdown_request_is_shared_and_lock_stays_held_through_teardown() {
 
     drop(lifecycle);
     assert!(Lifecycle::try_acquire(state.path()).unwrap().is_some());
+}
+
+struct DetachedStop<'a> {
+    state_dir: &'a Path,
+    armed: bool,
+}
+
+impl DetachedStop<'_> {
+    fn stop(&self) -> std::io::Result<Output> {
+        bounded_output(daemon(self.state_dir).arg("--stop"))
+    }
+}
+
+impl Drop for DetachedStop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.stop();
+        }
+    }
+}
+
+fn bounded_output(command: &mut Command) -> std::io::Result<Output> {
+    use std::io::{Error, Read, Seek};
+
+    // Files let us collect diagnostics even if a worker inherits a handle.
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let child = LauncherChild::spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?),
+    )?;
+    let (status, cleanup) = child.wait(Duration::from_secs(15));
+    if let Some(cleanup) = cleanup {
+        // Give the reaper time before the fixture proceeds with its own cleanup.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(3), cleanup.wait()).await;
+            });
+    }
+    stdout.rewind()?;
+    stderr.rewind()?;
+    let (mut stdout_bytes, mut stderr_bytes) = (Vec::new(), Vec::new());
+    stdout.read_to_end(&mut stdout_bytes)?;
+    stderr.read_to_end(&mut stderr_bytes)?;
+    let status = status.map_err(|error| {
+        Error::new(
+            error.kind(),
+            format!(
+                "{error}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&stdout_bytes),
+                String::from_utf8_lossy(&stderr_bytes)
+            ),
+        )
+    })?;
+    Ok(Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
+
+#[test]
+fn concurrent_detached_launchers_start_exactly_one_worker() {
+    let state = tempdir().unwrap();
+    let mut cleanup = DetachedStop {
+        state_dir: state.path(),
+        armed: true,
+    };
+    let start = std::sync::Barrier::new(2);
+    let launches = thread::scope(|scope| {
+        let start = &start;
+        let launch = || {
+            let mut command = daemon(state.path());
+            command.args(["--run-for", "30"]);
+            scope.spawn(move || {
+                start.wait();
+                bounded_output(&mut command)
+            })
+        };
+        let first = launch();
+        let second = launch();
+        [first.join(), second.join()]
+    });
+    let startup = launches.map(|launch| {
+        let output = launch.unwrap().unwrap();
+        let text = stdout(&output);
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        assert_eq!(lines.len(), 1, "{output:?}");
+        lines[0].to_owned()
+    });
+    let ready = startup
+        .iter()
+        .filter_map(|line| line.strip_prefix("event=ready pid="))
+        .collect::<Vec<_>>();
+    assert_eq!(ready.len(), 1, "{startup:?}");
+    assert!(
+        ready[0].parse::<u32>().is_ok_and(|pid| pid > 0),
+        "{startup:?}"
+    );
+    assert_eq!(
+        startup
+            .iter()
+            .filter(|line| *line == "event=already_running")
+            .count(),
+        1,
+        "{startup:?}"
+    );
+    assert!(Lifecycle::try_acquire(state.path()).unwrap().is_none());
+
+    let stop = cleanup.stop().unwrap();
+    assert_eq!(stdout(&stop).trim(), "event=shutdown_requested", "{stop:?}");
+    eventually(|| {
+        fs::read_to_string(state.path().join("daemon.log"))
+            .unwrap()
+            .contains("event=shutdown reason=requested")
+            && Lifecycle::try_acquire(state.path()).unwrap().is_some()
+    });
+
+    let again =
+        bounded_output(daemon(state.path()).args(["--foreground", "--run-for", "0"])).unwrap();
+    assert!(stdout(&again).contains("event=ready pid="), "{again:?}");
+    cleanup.armed = false;
+}
+
+struct KillDenied {
+    attempts: std::rc::Rc<std::cell::Cell<usize>>,
+    status: std::rc::Rc<std::cell::Cell<Result<bool, std::io::ErrorKind>>>,
+    status_after_kill: Option<Result<bool, std::io::ErrorKind>>,
+}
+
+impl Default for KillDenied {
+    fn default() -> Self {
+        Self {
+            attempts: Default::default(),
+            status: std::rc::Rc::new(std::cell::Cell::new(Ok(false))),
+            status_after_kill: None,
+        }
+    }
+}
+
+impl child_cleanup::CleanupChild for KillDenied {
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.attempts.set(self.attempts.get() + 1);
+        if let Some(status) = self.status_after_kill {
+            self.status.set(status);
+        }
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn try_reap(&mut self) -> std::io::Result<bool> {
+        self.status.get().map_err(std::io::Error::from)
+    }
+}
+
+#[test]
+fn failed_termination_retains_child_for_retry_and_reap() {
+    let child = KillDenied::default();
+    let attempts = child.attempts.clone();
+    let status = child.status.clone();
+    let mut pending = child_cleanup::bounded_cleanup(child, Duration::ZERO)
+        .expect("the bounded wait must return ownership of the living child");
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(pending.poll(), None);
+    assert_eq!(attempts.get(), 2);
+    status.set(Ok(true));
+    assert_eq!(pending.poll(), Some(child_cleanup::CleanupOutcome::Reaped));
+    assert_eq!(attempts.get(), 2, "a reaped child needs no further kill");
+}
+
+#[test]
+fn exit_racing_with_failed_kill_is_reaped_without_handoff() {
+    let child = KillDenied {
+        status_after_kill: Some(Ok(true)),
+        ..Default::default()
+    };
+    let attempts = child.attempts.clone();
+    assert!(child_cleanup::bounded_cleanup(child, Duration::ZERO).is_none());
+    assert_eq!(attempts.get(), 1);
+}
+
+#[test]
+fn transient_wait_error_defers_kill_until_status_is_known() {
+    use std::io::ErrorKind;
+
+    for error in [ErrorKind::Interrupted, ErrorKind::WouldBlock] {
+        let child = KillDenied::default();
+        let attempts = child.attempts.clone();
+        let status = child.status.clone();
+        status.set(Err(error));
+        let mut pending = child_cleanup::PendingCleanup::new(child);
+
+        assert_eq!(pending.poll(), None);
+        assert_eq!(attempts.get(), 0);
+        status.set(Ok(true));
+        assert_eq!(pending.poll(), Some(child_cleanup::CleanupOutcome::Reaped));
+        assert_eq!(attempts.get(), 0);
+    }
+}
+
+#[tokio::test]
+async fn terminal_wait_error_retires_entry_and_notifies_waiter() {
+    use std::io::ErrorKind;
+
+    for (status, status_after_kill, expected_kills) in [
+        (Err(ErrorKind::NotFound), None, 0),
+        (Ok(false), Some(Err(ErrorKind::InvalidInput)), 1),
+    ] {
+        let child = KillDenied {
+            status_after_kill,
+            ..Default::default()
+        };
+        let attempts = child.attempts.clone();
+        child.status.set(status);
+        let mut entry = child_cleanup::PendingCleanup::new(child);
+        let waiter = entry.track_completion();
+        let mut pending = vec![entry];
+
+        child_cleanup::poll_pending(&mut pending);
+        assert!(pending.is_empty());
+        child_cleanup::poll_pending(&mut pending);
+        assert_eq!(attempts.get(), expected_kills);
+        assert_eq!(
+            tokio::time::timeout(Duration::ZERO, waiter.wait())
+                .await
+                .unwrap(),
+            Some(child_cleanup::CleanupOutcome::OwnershipLost),
+        );
+    }
 }

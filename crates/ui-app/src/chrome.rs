@@ -6,10 +6,15 @@ use core_protocol::ProjectInfo;
 
 use dioxus::prelude::*;
 
+use crate::daemon_launch::DaemonLaunchState;
+
 pub const TOP_HEADER_CLASS: &str =
     "flex h-12 shrink-0 items-center gap-3 border-b border-zinc-800 bg-zinc-900/90 px-4";
 pub const STATUS_FOOTER_CLASS: &str = "flex h-7 shrink-0 items-center gap-4 border-t border-zinc-800 bg-zinc-900/90 px-4 text-xs text-zinc-400";
 pub const NEW_TICKET_BUTTON_CLASS: &str = "shrink-0 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50";
+pub const START_DAEMON_BUTTON_CLASS: &str = "shrink-0 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-800 focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50";
+pub const DAEMON_STATUS_CLASS: &str = "shrink-0 border-b border-zinc-800 px-4 py-2 text-xs";
+pub const DAEMON_ERROR_CLASS: &str = "text-red-300";
 pub const PROJECT_TRIGGER_CLASS: &str =
     "flex min-w-0 items-center gap-2 rounded-md bg-zinc-800 px-2 py-1 text-xs disabled:opacity-50";
 pub const PROJECT_MENU_CLASS: &str = "absolute left-0 top-full z-10 mt-2 w-80 max-w-[80vw] rounded-md border border-zinc-700 bg-zinc-900 p-1 shadow-xl";
@@ -157,9 +162,24 @@ pub fn TopCommandHeader(
     on_open_project: Option<EventHandler<()>>,
     on_select_recent: Option<EventHandler<String>>,
     on_new_ticket: Option<EventHandler<MouseEvent>>,
+    daemon_local: bool,
+    daemon_launch: DaemonLaunchState,
+    #[props(default)] daemon_launcher_busy: bool,
+    on_start_daemon: Option<EventHandler<()>>,
 ) -> Element {
     let button_label = "+ New Ticket";
     let new_ticket_handler = on_new_ticket.filter(|_| connected && can_create);
+    let pending = daemon_launch.pending();
+    let finishing = daemon_launcher_busy && !pending;
+    let start_daemon_handler =
+        on_start_daemon.filter(|_| !connected && daemon_local && !pending && !finishing);
+    let start_label = if finishing {
+        "Finishing…"
+    } else if pending {
+        "Starting…"
+    } else {
+        "Start Daemon"
+    };
     rsx! {
         header { class: "{TOP_HEADER_CLASS}",
             div { class: "flex min-w-0 grow items-center gap-2",
@@ -172,6 +192,21 @@ pub fn TopCommandHeader(
                 }
             }
             DaemonConnectionPill { connected, active_worktrees }
+            if !connected && daemon_local {
+                button {
+                    id: "start-daemon",
+                    r#type: "button",
+                    class: "{START_DAEMON_BUTTON_CLASS}",
+                    aria_label: "Start Daemon",
+                    disabled: start_daemon_handler.is_none(),
+                    onclick: move |_| {
+                        if let Some(start) = start_daemon_handler {
+                            start.call(());
+                        }
+                    },
+                    "{start_label}"
+                }
+            }
             button {
                 r#type: "button",
                 class: "{NEW_TICKET_BUTTON_CLASS}",
@@ -184,6 +219,31 @@ pub fn TopCommandHeader(
                 "{button_label}"
             }
         }
+        if !connected {
+            DaemonRecoveryStatus { local: daemon_local, state: daemon_launch, finishing }
+        }
+    }
+}
+
+#[component]
+fn DaemonRecoveryStatus(local: bool, state: DaemonLaunchState, finishing: bool) -> Element {
+    if local && let DaemonLaunchState::Failed(error) = state {
+        return rsx! {
+            p { role: "alert", class: "{DAEMON_STATUS_CLASS} {DAEMON_ERROR_CLASS}", "{error.message()}" }
+        };
+    }
+    let message = if !local {
+        "Using a custom endpoint. Start the daemon for that endpoint separately."
+    } else {
+        match state {
+            DaemonLaunchState::Starting => "Starting daemon…",
+            DaemonLaunchState::WaitingForConnection => "Waiting for daemon connection…",
+            _ if finishing => "Finishing the previous daemon launch…",
+            _ => return rsx! {},
+        }
+    };
+    rsx! {
+        p { role: "status", aria_live: "polite", class: "{DAEMON_STATUS_CLASS} text-zinc-400", "{message}" }
     }
 }
 

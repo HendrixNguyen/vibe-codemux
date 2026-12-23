@@ -18,6 +18,20 @@ npm run build:css
 
 The binary embeds the stylesheet and the Inter and JetBrains Mono variable fonts. The font files are from `@fontsource-variable/inter@5.3.2` and `@fontsource-variable/jetbrains-mono@5.3.1`, and their licenses are in `assets/fonts`.
 
+## Starting the daemon
+
+Fleet UI tries once to start the local daemon when the default control endpoint
+is unavailable. Install `fleet-daemon` beside `fleet-ui` or add it to `PATH`.
+On Windows, use `fleet-daemon.exe`.
+
+When disconnected, choose **Start Daemon** in the header to retry. Set
+`FLEET_UI_NO_AUTOSTART=1` to disable automatic startup while keeping manual
+startup available. With a custom `FLEET_IPC_ENDPOINT`, start the daemon
+configured for that endpoint separately.
+
+The daemon can start without `--trusted-repo`. Use **Open Project** to select
+a checkout. Closing Fleet UI leaves the daemon running.
+
 ## Mount point and tests
 
 `ui_app::App` in `src/shell.rs` is the root mount point. Register new component modules with `pub mod` in `src/lib.rs` and wire them into `App`.

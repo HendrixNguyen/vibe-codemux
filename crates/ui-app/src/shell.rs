@@ -5,7 +5,8 @@ use dioxus::prelude::*;
 
 use crate::chrome::{InputMode, RepositoryLabel, StatusFooterBar, TopCommandHeader};
 use crate::create_ticket::SubmitState;
-use crate::fleet_state::{FleetUiState, control_endpoint, use_fleet_ui_state};
+use crate::daemon_launch::{DaemonLaunchConfig, launch_policy, use_daemon_launch};
+use crate::fleet_state::{FleetUiState, control_endpoint, use_fleet_ui_state_with_launch};
 use crate::project_picker::ProjectPicker;
 use crate::project_switch::{ProjectSwitchState, use_project_switch};
 use crate::spawn_modal::{ModalKeyAction, SpawnContext, SpawnTicketModal, evaluate_modal_key};
@@ -52,10 +53,17 @@ pub fn styles() -> String {
 
 #[component]
 pub fn App() -> Element {
-    let endpoint = try_use_context::<ControlEndpoint>()
-        .map(|endpoint| endpoint.0)
-        .unwrap_or_else(control_endpoint);
-    let fleet = use_fleet_ui_state(endpoint.clone());
+    let endpoint = use_hook(|| {
+        try_consume_context::<ControlEndpoint>()
+            .map(|endpoint| endpoint.0)
+            .unwrap_or_else(control_endpoint)
+    });
+    let config = use_hook(|| {
+        try_consume_context::<DaemonLaunchConfig>().unwrap_or_else(DaemonLaunchConfig::native)
+    });
+    let policy = launch_policy(&endpoint, config.no_autostart.as_deref());
+    let launch = use_daemon_launch(policy, config);
+    let fleet = use_fleet_ui_state_with_launch(endpoint.clone(), launch);
     use_context_provider(|| fleet);
     let mut input_mode = use_signal(InputMode::default);
     use_context_provider(|| input_mode);
@@ -117,6 +125,14 @@ pub fn App() -> Element {
             });
         }
     });
+    let start_daemon = use_callback(move |()| {
+        if policy.local
+            && *input_mode.peek() == InputMode::Normal
+            && !*fleet.daemon_connected.peek()
+        {
+            launch.start_manual.call(());
+        }
+    });
     let connected = (fleet.daemon_connected)();
     let can_create = connected && creation_ready(revision, &switching.read());
 
@@ -175,6 +191,10 @@ pub fn App() -> Element {
                     }
                 })),
                 active_worktrees: (fleet.active_worktree_count)(),
+                daemon_local: policy.local,
+                daemon_launch: (launch.state)(),
+                daemon_launcher_busy: (launch.launcher_busy)(),
+                on_start_daemon: (policy.local && input_mode() == InputMode::Normal).then_some(start_daemon),
             }
             if unselected {
                 div { class: "{PROJECT_STATUS_CLASS}",

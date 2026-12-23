@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use core_protocol::{ProjectInfo, TaskTicket};
 use dioxus::prelude::*;
 
+use crate::daemon_launch::DaemonLaunchController;
 use crate::ipc::{self, Update};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +77,20 @@ pub fn control_endpoint() -> OsString {
 /// The subscriber is read-only. Submit `CreateTicket` on a separate one-shot
 /// command connection and never retry the submission on reconnect.
 pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
+    use_fleet_ui_state_inner(endpoint, None)
+}
+
+pub fn use_fleet_ui_state_with_launch(
+    endpoint: OsString,
+    launch: DaemonLaunchController,
+) -> FleetUiState {
+    use_fleet_ui_state_inner(endpoint, Some(launch))
+}
+
+fn use_fleet_ui_state_inner(
+    endpoint: OsString,
+    launch: Option<DaemonLaunchController>,
+) -> FleetUiState {
     let mut daemon_connected = use_signal(|| false);
     let mut connection_generation = use_signal(|| 0_u64);
     let mut active_worktree_count = use_signal(|| 0);
@@ -85,7 +100,15 @@ pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
     use_coroutine(move |_: UnboundedReceiver<()>| {
         let endpoint = endpoint.clone();
         async move {
-            let mut updates = match ipc::subscribe(endpoint) {
+            let mut initial_failure = None;
+            let subscription = if launch.is_some() {
+                let (send, receive) = tokio::sync::oneshot::channel();
+                initial_failure = Some(receive);
+                ipc::subscribe_with_initial_failure(endpoint, Some(send))
+            } else {
+                ipc::subscribe(endpoint)
+            };
+            let mut updates = match subscription {
                 Ok(updates) => updates,
                 Err(error) => {
                     eprintln!("unable to start fleet-ui control subscriber: {error}");
@@ -98,7 +121,19 @@ pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
                 }
             };
             loop {
-                match updates.recv().await {
+                let update = tokio::select! {
+                    // A queued connection supersedes any older failure notification.
+                    biased;
+                    update = updates.recv() => update,
+                    result = async { initial_failure.as_mut().unwrap().await }, if initial_failure.is_some() => {
+                        initial_failure = None;
+                        if result.is_ok() && let Some(launch) = launch {
+                            launch.initial_failure.call(());
+                        }
+                        continue;
+                    }
+                };
+                match update {
                     Some(Update::Connected) => {
                         // The wire replays retained tickets without removals.
                         // Start fresh on each connection so expired IDs cannot
@@ -109,11 +144,17 @@ pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
                         set_worktree_count(0);
                         project_snapshot.set(None);
                         daemon_connected.set(true);
+                        if let Some(launch) = launch {
+                            launch.connected.call(());
+                        }
                     }
                     disconnected @ (Some(Update::Disconnected) | None) => {
                         project_snapshot.set(None);
                         *connection_generation.write() += 1;
                         daemon_connected.set(false);
+                        if let Some(launch) = launch {
+                            launch.disconnected.call(());
+                        }
                         set_worktree_count(0);
                         if disconnected.is_none() {
                             break;

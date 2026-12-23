@@ -1443,7 +1443,10 @@ async fn progressive_reconnect_replay_only_shows_advisory_matches() {
 }
 #[test]
 fn fleet_css_covers_spawn_modal_classes() {
-    let (classes, _) = support::render(VirtualDom::new(App));
+    let (_endpoint_dir, endpoint) = private_endpoint();
+    let dom = VirtualDom::new(App);
+    dom.provide_root_context(ControlEndpoint(endpoint));
+    let (classes, _) = support::render(dom);
     assert!(classes.iter().any(|class| class == ui_app::SHELL_CLASS));
     for utility in [
         MODAL_BACKDROP_CLASS,
