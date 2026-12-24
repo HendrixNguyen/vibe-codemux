@@ -25,3 +25,18 @@
     transform: translateY(0);
   }
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  .terminal-cursor {
+    animation: terminal-cursor-blink 1.1s steps(1, end) infinite;
+  }
+}
+
+@keyframes terminal-cursor-blink {
+  0%, 50% {
+    opacity: 1;
+  }
+  50.01%, 100% {
+    opacity: 0;
+  }
+}
