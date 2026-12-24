@@ -1225,8 +1225,8 @@ async fn drawer_survives_disconnect_and_same_project_replay_then_closes_on_proje
             .peek()
             .as_ref()
             .and_then(|snap| snap.project.as_ref().map(|p| &p.path)),
-        &*inspected.peek(),
-        &*status.peek()
+        *inspected.peek(),
+        *status.peek()
     );
     // The drawer can be idle on its first render, while cancellation still needs a render turn.
     timeout(SLOT_DEADLINE, with_dom_work(&mut app.dom, queued))
