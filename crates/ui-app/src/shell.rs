@@ -9,8 +9,8 @@ use crate::daemon_launch::{DaemonLaunchConfig, launch_policy, use_daemon_launch}
 use crate::fleet_state::{FleetUiState, control_endpoint, use_fleet_ui_state_with_launch};
 use crate::inspection_drawer::{
     DrawerKeyAction, DrawerView, InspectionContext, InspectionDrawer, evaluate_drawer_key,
-    reconcile_project_change,
 };
+use crate::modal_router::{DrawerTerminalBody, use_passthrough_router};
 use crate::project_picker::ProjectPicker;
 use crate::project_switch::{ProjectSwitchState, use_project_switch};
 use crate::spawn_modal::{ModalKeyAction, SpawnContext, SpawnTicketModal, evaluate_modal_key};
@@ -128,20 +128,8 @@ pub fn App() -> Element {
     use_context_provider(|| RowFocus(focused_row));
     let mut inspected_ticket = use_signal(|| None::<String>);
     let mut drawer_view = use_signal(DrawerView::default);
-    let mut last_project_path = use_signal(|| None::<String>);
     let can_navigate = use_memo(move || !visible_tickets.read().is_empty());
 
-    use_effect(move || {
-        let snapshot = fleet.project_snapshot.read();
-        let mut inspected = inspected_ticket.peek().clone();
-        if reconcile_project_change(
-            &mut last_project_path.write(),
-            snapshot.as_ref(),
-            &mut inspected,
-        ) {
-            inspected_ticket.set(inspected);
-        }
-    });
     let viewport = use_viewport_stream(
         endpoint.clone(),
         inspected_ticket.into(),
@@ -163,6 +151,15 @@ pub fn App() -> Element {
             });
         }
     });
+    let passthrough = use_passthrough_router(
+        fleet,
+        endpoint.clone(),
+        input_mode,
+        text_input_focused,
+        inspected_ticket,
+        drawer_view,
+        focus_workspace,
+    );
     let close_modal = use_callback(move |()| {
         submission.set(SubmitState::Idle);
         input_mode.set(InputMode::Normal);
@@ -170,7 +167,11 @@ pub fn App() -> Element {
     });
     let close_drawer = use_callback(move |()| {
         inspected_ticket.set(None);
-        focus_workspace.call(());
+        let was_passthrough = *input_mode.peek() == InputMode::PtyPassthrough;
+        passthrough.reconcile.call(());
+        if !was_passthrough {
+            focus_workspace.call(());
+        }
     });
     let start_daemon = use_callback(move |()| {
         if policy.local
@@ -188,6 +189,9 @@ pub fn App() -> Element {
             class: "{SHELL_CLASS}",
             tabindex: "0",
             onkeydown: move |event: KeyboardEvent| {
+                if passthrough.keydown.call(event.clone()) {
+                    return;
+                }
                 let mode = *input_mode.peek();
                 let in_text_input = *text_input_focused.peek();
                 if !event.is_composing() && !event.is_auto_repeating() {
@@ -204,6 +208,7 @@ pub fn App() -> Element {
                         ModalKeyAction::OpenModal => {
                             event.prevent_default();
                             input_mode.set(InputMode::ModalOpen);
+                            passthrough.reconcile.call(());
                             return;
                         }
                         ModalKeyAction::CloseModal => {
@@ -225,6 +230,7 @@ pub fn App() -> Element {
                         DrawerKeyAction::Open(id) => {
                             event.prevent_default();
                             inspected_ticket.set(Some(id));
+                            passthrough.reconcile.call(());
                             return;
                         }
                         DrawerKeyAction::Close => {
@@ -261,6 +267,7 @@ pub fn App() -> Element {
                 on_new_ticket: Some(EventHandler::new(move |_| {
                     if *input_mode.peek() == InputMode::Normal && can_create_now(fleet, switching) {
                         input_mode.set(InputMode::ModalOpen);
+                            passthrough.reconcile.call(());
                     }
                 })),
                 active_worktrees: (fleet.active_worktree_count)(),
@@ -304,6 +311,7 @@ pub fn App() -> Element {
                         selected_ticket.set(Some(id.clone()));
                         if inspected_ticket.peek().as_ref() != Some(&id) {
                             inspected_ticket.set(Some(id));
+                            passthrough.reconcile.call(());
                         }
                     },
                     on_visible_change: move |ids: Vec<String>| {
@@ -317,16 +325,43 @@ pub fn App() -> Element {
                 if let Some(ticket_id) = inspected_ticket() {
                     InspectionDrawer {
                         ticket: fleet.tickets.read().get(&ticket_id).cloned(),
-                        ticket_id,
+                        ticket_id: ticket_id.clone(),
                         endpoint: endpoint.clone(),
                         mode: input_mode(),
                         snapshot: viewport.snapshot,
                         stream_status: viewport.status,
                         view: drawer_view(),
-                        on_view_change: move |view| drawer_view.set(view),
+                        on_view_change: move |view| {
+                            drawer_view.set(view);
+                            passthrough.reconcile.call(());
+                            if *input_mode.peek() == InputMode::PtyPassthrough {
+                                passthrough.focus_terminal.call(());
+                            }
+                        },
                         on_close: close_drawer,
                         daemon_connected: connected,
-                        body: None,
+                        body: Some(rsx! {
+                            DrawerTerminalBody {
+                                ticket_id: ticket_id.clone(),
+                                connection_generation: generation,
+                                endpoint: endpoint.clone(),
+                                mode: input_mode(),
+                                view: drawer_view(),
+                                daemon_connected: connected,
+                                snapshot: viewport.snapshot,
+                                stream_status: viewport.status,
+                                input_error: passthrough.input_error,
+                                on_canvas_mounted: move |event| {
+                                    passthrough.mounted.call((ticket_id.clone(), generation, event));
+                                },
+                                on_canvas_activate: move |()| passthrough.enter.call(false),
+                                on_canvas_keydown: move |event| {
+                                    if *input_mode.peek() == InputMode::PtyPassthrough {
+                                        passthrough.keydown.call(event);
+                                    }
+                                },
+                            }
+                        }),
                         footer: None,
                     }
                 }

@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::{borrow::Cow, ffi::OsString};
 
 use core_protocol::{TaskTicket, Vt100Snapshot};
 use dioxus::prelude::*;
@@ -20,6 +20,7 @@ pub const DRAWER_VIEW_GROUP_CLASS: &str =
 pub const DRAWER_VIEW_TAB_CLASS: &str = "rounded px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 aria-pressed:bg-zinc-800 aria-pressed:text-zinc-100";
 pub const DRAWER_MODE_BADGE_CLASS: &str =
     "rounded border border-zinc-700 px-2 py-1 font-mono text-xs uppercase text-zinc-300";
+pub const DRAWER_PASSTHROUGH_BADGE_CLASS: &str = "rounded border border-emerald-500/30 bg-emerald-500/15 px-2 py-1 font-mono text-xs uppercase text-emerald-300";
 pub const DRAWER_PANES_SPLIT_CLASS: &str =
     "grid min-h-0 min-w-0 flex-1 grid-rows-[55fr_45fr] overflow-hidden";
 pub const DRAWER_PANES_SINGLE_CLASS: &str =
@@ -28,6 +29,13 @@ pub const DRAWER_PLACEHOLDER_PANE_CLASS: &str =
     "min-h-0 min-w-0 overflow-auto p-3 font-mono text-xs text-zinc-400";
 pub const DRAWER_DIFF_PLACEHOLDER_CLASS: &str = "border-t border-zinc-800";
 pub const DRAWER_FOOTER_CLASS: &str = "shrink-0 border-t border-zinc-800 bg-zinc-900 p-2 sm:px-4";
+
+pub const fn mode_badge_class(mode: InputMode) -> &'static str {
+    match mode {
+        InputMode::PtyPassthrough => DRAWER_PASSTHROUGH_BADGE_CLASS,
+        InputMode::Normal | InputMode::ModalOpen => DRAWER_MODE_BADGE_CLASS,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DrawerView {
@@ -187,7 +195,7 @@ pub fn DrawerToolbar(
                         }
                     }
                 }
-                span { id: "drawer-input-mode", class: "{DRAWER_MODE_BADGE_CLASS}", "{mode.label()}" }
+                span { id: "drawer-input-mode", class: "{mode_badge_class(mode)}", "{mode.label()}" }
             }
         }
     }
@@ -234,6 +242,37 @@ pub fn InspectionDrawer(
     }
 }
 
+pub(crate) fn stream_notice(
+    connected: bool,
+    status: &ViewportStreamStatus,
+) -> Option<Cow<'static, str>> {
+    if !connected {
+        return Some("Daemon disconnected".into());
+    }
+    Some(match status {
+        ViewportStreamStatus::Idle | ViewportStreamStatus::Connecting => "Connecting…".into(),
+        ViewportStreamStatus::Live => return None,
+        ViewportStreamStatus::Closed => "Viewport stream closed".into(),
+        ViewportStreamStatus::Error(message) => format!("Viewport error: {message}").into(),
+    })
+}
+
+#[component]
+pub(crate) fn DrawerDiffPane(view: DrawerView) -> Element {
+    let diff_border = if view == DrawerView::Split {
+        DRAWER_DIFF_PLACEHOLDER_CLASS
+    } else {
+        ""
+    };
+    rsx! {
+        div {
+            id: "drawer-diff-pane",
+            class: "{DRAWER_PLACEHOLDER_PANE_CLASS} {diff_border}",
+            "Git diff unavailable"
+        }
+    }
+}
+
 #[component]
 fn DrawerPlaceholder(
     view: DrawerView,
@@ -241,39 +280,21 @@ fn DrawerPlaceholder(
     stream_status: ReadSignal<ViewportStreamStatus>,
     daemon_connected: bool,
 ) -> Element {
-    let terminal = view != DrawerView::Diff;
-    let diff = view != DrawerView::Terminal;
-    let diff_border = if terminal {
-        DRAWER_DIFF_PLACEHOLDER_CLASS
-    } else {
-        ""
-    };
     rsx! {
-        if terminal {
+        if view != DrawerView::Diff {
             div { id: "drawer-terminal-pane", class: "{DRAWER_PLACEHOLDER_PANE_CLASS}", role: "status",
-                if !daemon_connected {
-                    "Daemon disconnected"
+                if let Some(message) = stream_notice(daemon_connected, &stream_status.read()) {
+                    "{message}"
                 } else {
-                    match &*stream_status.read() {
-                        ViewportStreamStatus::Idle | ViewportStreamStatus::Connecting => rsx! { "Connecting…" },
-                        ViewportStreamStatus::Live => rsx! {
-                            "Live viewport"
-                            if let Some(frame) = snapshot.read().as_ref() {
-                                " · {frame.rows.len()} rows"
-                            }
-                        },
-                        ViewportStreamStatus::Closed => rsx! { "Viewport stream closed" },
-                        ViewportStreamStatus::Error(message) => rsx! { "Viewport error: {message}" },
+                    "Live viewport"
+                    if let Some(frame) = snapshot.read().as_ref() {
+                        " · {frame.rows.len()} rows"
                     }
                 }
             }
         }
-        if diff {
-            div {
-                id: "drawer-diff-pane",
-                class: "{DRAWER_PLACEHOLDER_PANE_CLASS} {diff_border}",
-                "Git diff unavailable"
-            }
+        if view != DrawerView::Terminal {
+            DrawerDiffPane { view }
         }
     }
 }
