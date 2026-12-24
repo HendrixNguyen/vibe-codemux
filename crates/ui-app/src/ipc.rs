@@ -11,7 +11,7 @@ use core_protocol::{
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::fleet_state::ProjectSnapshot;
 
@@ -68,6 +68,13 @@ pub(crate) enum Update {
 /// Keep the native I/O reactor off the UI thread. Dropping the receiver
 /// cancels the subscription even while the daemon is idle or unavailable.
 pub(crate) fn subscribe(endpoint: OsString) -> io::Result<mpsc::Receiver<Update>> {
+    subscribe_with_initial_failure(endpoint, None)
+}
+
+pub(crate) fn subscribe_with_initial_failure(
+    endpoint: OsString,
+    initial_failure: Option<oneshot::Sender<()>>,
+) -> io::Result<mpsc::Receiver<Update>> {
     let (updates, receiver) = mpsc::channel(UPDATE_QUEUE_CAPACITY);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -79,38 +86,64 @@ pub(crate) fn subscribe(endpoint: OsString) -> io::Result<mpsc::Receiver<Update>
             runtime.block_on(async {
                 tokio::select! {
                     () = updates.closed() => {},
-                    () = listen(&endpoint, &updates) => {},
+                    () = listen(&endpoint, &updates, initial_failure) => {},
                 }
             });
         })?;
     Ok(receiver)
 }
 
-async fn listen(endpoint: &OsStr, updates: &mpsc::Sender<Update>) {
+async fn listen(
+    endpoint: &OsStr,
+    updates: &mpsc::Sender<Update>,
+    mut initial_failure: Option<oneshot::Sender<()>>,
+) {
     let mut backoff = Backoff::new();
     loop {
-        if let Ok(stream) = connect(endpoint).await {
-            let connected_at = Instant::now();
-            if updates.send(Update::Connected).await.is_err() {
-                return;
-            }
-            let mut reader = BufReader::new(stream);
-            let mut frame = Vec::new();
-            while let Ok(Some(event)) = read_event(&mut reader, &mut frame).await {
-                let Some(update) = event_update(event) else {
-                    continue;
-                };
-                if updates.send(update).await.is_err() {
+        match connect(endpoint).await {
+            Ok(stream) => {
+                initial_failure = None;
+                let connected_at = Instant::now();
+                if updates.send(Update::Connected).await.is_err() {
                     return;
                 }
+                let mut reader = BufReader::new(stream);
+                let mut frame = Vec::new();
+                while let Ok(Some(event)) = read_event(&mut reader, &mut frame).await {
+                    let Some(update) = event_update(event) else {
+                        continue;
+                    };
+                    if updates.send(update).await.is_err() {
+                        return;
+                    }
+                }
+                if updates.send(Update::Disconnected).await.is_err() {
+                    return;
+                }
+                backoff.on_disconnect(connected_at.elapsed());
             }
-            if updates.send(Update::Disconnected).await.is_err() {
-                return;
+            Err(error) => {
+                if confirms_unreachable(&error)
+                    && let Some(sender) = initial_failure.take()
+                {
+                    let _ = sender.send(());
+                }
             }
-            backoff.on_disconnect(connected_at.elapsed());
         }
         tokio::time::sleep(backoff.next_delay()).await;
     }
+}
+
+fn confirms_unreachable(error: &io::Error) -> bool {
+    // Both a busy pipe and its retry timeout leave availability unresolved.
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(ERROR_PIPE_BUSY) || error.kind() == io::ErrorKind::TimedOut {
+        return false;
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
 }
 
 async fn read_event(

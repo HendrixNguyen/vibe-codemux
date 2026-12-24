@@ -2,6 +2,7 @@ pub mod badges;
 pub mod chrome;
 mod control_command;
 pub mod create_ticket;
+pub mod daemon_launch;
 pub mod fleet_state;
 mod ipc;
 pub mod launch_env;

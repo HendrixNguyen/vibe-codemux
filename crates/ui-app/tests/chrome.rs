@@ -14,16 +14,17 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use core_protocol::{TaskTicket, TicketLane};
-use dioxus::core::{AttributeValue, Mutation, TemplateAttribute, TemplateNode};
+use dioxus::core::{AttributeValue, DynamicNode, Mutation, TemplateAttribute, TemplateNode, VNode};
 use dioxus::prelude::*;
 use tokio::time::{sleep, timeout};
 use ui_app::chrome::{
-    CONNECTED_COLOR_CLASS, CONNECTION_DOT_CLASS, CONNECTION_PILL_CLASS, DISCONNECTED_COLOR_CLASS,
-    DaemonConnectionPill, DaemonConnectionPillProps, InputMode, NEW_TICKET_BUTTON_CLASS,
-    RepositoryLabel, STATUS_FOOTER_CLASS, StatusFooterBar, StatusFooterBarProps, TOP_HEADER_CLASS,
-    TopCommandHeader, TopCommandHeaderProps, WORKTREE_COUNT_CLASS, footer_hints,
-    worktree_count_label,
+    CONNECTED_COLOR_CLASS, CONNECTION_DOT_CLASS, CONNECTION_PILL_CLASS, DAEMON_ERROR_CLASS,
+    DAEMON_STATUS_CLASS, DISCONNECTED_COLOR_CLASS, DaemonConnectionPill, DaemonConnectionPillProps,
+    InputMode, NEW_TICKET_BUTTON_CLASS, RepositoryLabel, START_DAEMON_BUTTON_CLASS,
+    STATUS_FOOTER_CLASS, StatusFooterBar, StatusFooterBarProps, TOP_HEADER_CLASS, TopCommandHeader,
+    TopCommandHeaderProps, WORKTREE_COUNT_CLASS, footer_hints, worktree_count_label,
 };
+use ui_app::daemon_launch::{DaemonLaunchError, DaemonLaunchState};
 use ui_app::fleet_state::FleetUiState;
 use ui_app::{App, ControlEndpoint};
 
@@ -340,7 +341,7 @@ fn daemon_connection_pill_renders_connected_and_disconnected_states() {
 #[component]
 fn HeaderButton(connected: bool, wired: bool, clicks: Rc<Cell<usize>>) -> Element {
     let on_new_ticket = wired.then(|| EventHandler::new(move |_| clicks.set(clicks.get() + 1)));
-    rsx! { TopCommandHeader { connected, active_worktrees: 0, can_create: connected, can_switch: false, recent_projects: vec![], on_new_ticket } }
+    rsx! { TopCommandHeader { connected, active_worktrees: 0, can_create: connected, can_switch: false, recent_projects: vec![], on_new_ticket, daemon_local: false, daemon_launch: DaemonLaunchState::Idle } }
 }
 
 #[test]
@@ -409,6 +410,10 @@ fn header_text(repository: Option<RepositoryLabel>) -> Vec<String> {
             on_open_project: None,
             on_select_recent: None,
             on_new_ticket: None,
+            daemon_local: false,
+            daemon_launch: DaemonLaunchState::Idle,
+            daemon_launcher_busy: false,
+            on_start_daemon: None,
         },
     ))
     .1
@@ -565,9 +570,201 @@ fn fleet_css_covers_all_chrome_classes() {
         CONNECTION_PILL_CLASS,
         CONNECTION_DOT_CLASS,
         WORKTREE_COUNT_CLASS,
+        START_DAEMON_BUTTON_CLASS,
+        DAEMON_STATUS_CLASS,
+        DAEMON_ERROR_CLASS,
     ];
     for class in classes.into_iter().flat_map(str::split_whitespace) {
         css::assert_class(class);
     }
     assert!(!include_str!("../src/chrome.rs").contains("#[cfg(test)]"));
+}
+
+#[component]
+fn RecoveryHeader(
+    connected: bool,
+    local: bool,
+    launch: DaemonLaunchState,
+    wired: bool,
+    clicks: Rc<Cell<usize>>,
+) -> Element {
+    let on_start_daemon = wired.then(|| EventHandler::new(move |_| clicks.set(clicks.get() + 1)));
+    rsx! {
+        TopCommandHeader {
+            connected,
+            active_worktrees: 1,
+            daemon_local: local,
+            daemon_launch: launch,
+            on_start_daemon,
+            can_create: false,
+            can_switch: false,
+            recent_projects: vec![],
+        }
+    }
+}
+
+fn has_element(dom: &VirtualDom, tag: &str, expected: &[(&str, &str)]) -> bool {
+    fn matches(node: &TemplateNode, tag: &str, expected: &[(&str, &str)]) -> bool {
+        let TemplateNode::Element {
+            tag: actual,
+            attrs,
+            children,
+            ..
+        } = node
+        else {
+            return false;
+        };
+        (*actual == tag
+            && expected.iter().all(|(name, value)| {
+                attrs.iter().any(|attr| {
+                    matches!(
+                        attr,
+                        TemplateAttribute::Static { name: actual_name, value: actual_value, .. }
+                            if name == actual_name && value == actual_value
+                    )
+                })
+            }))
+            || children.iter().any(|node| matches(node, tag, expected))
+    }
+    fn matches_vnode(vnode: &VNode, tag: &str, expected: &[(&str, &str)]) -> bool {
+        vnode
+            .template
+            .roots
+            .iter()
+            .any(|node| matches(node, tag, expected))
+            || vnode.dynamic_nodes.iter().any(|node| match node {
+                DynamicNode::Fragment(children) => children
+                    .iter()
+                    .any(|child| matches_vnode(child, tag, expected)),
+                _ => false,
+            })
+    }
+    (0..)
+        .map_while(|id| dom.get_scope(ScopeId(id)))
+        .any(|scope| matches_vnode(scope.root_node(), tag, expected))
+}
+
+struct RecoveryFixture {
+    dom: VirtualDom,
+    edits: Vec<Mutation>,
+    clicks: Rc<Cell<usize>>,
+}
+
+impl RecoveryFixture {
+    fn new(connected: bool, local: bool, launch: DaemonLaunchState, wired: bool) -> Self {
+        let clicks = Rc::new(Cell::new(0));
+        let mut dom = VirtualDom::new_with_props(
+            RecoveryHeader,
+            RecoveryHeaderProps {
+                connected,
+                local,
+                launch,
+                wired,
+                clicks: clicks.clone(),
+            },
+        );
+        let edits = dom.rebuild_to_vec().edits;
+        Self { dom, edits, clicks }
+    }
+
+    fn button(&self) -> Option<dioxus::core::ElementId> {
+        self.edits
+            .iter()
+            .filter_map(class_edit)
+            .find_map(|(id, class)| (class == START_DAEMON_BUTTON_CLASS).then_some(id))
+    }
+
+    fn text(&self, expected: &str) -> bool {
+        self.edits
+            .iter()
+            .filter_map(text_edit)
+            .any(|text| text == expected)
+    }
+
+    fn verify_click(&self, enabled: bool) {
+        let button = self.button().expect("start daemon button");
+        let disabled = self.edits.iter().any(|edit| matches!(
+            edit,
+            Mutation::SetAttribute { name: "disabled", id, value: AttributeValue::Bool(true), .. }
+                if *id == button
+        ));
+        assert_eq!(disabled, !enabled);
+        click_fixture::click(&self.dom, button);
+        assert_eq!(self.clicks.get(), usize::from(enabled));
+    }
+}
+
+#[test]
+fn connected_header_hides_recovery() {
+    let error = DaemonLaunchError::MissingBinary;
+    let f = RecoveryFixture::new(true, true, DaemonLaunchState::Failed(error), true);
+    assert!(f.text("Daemon connected"));
+    assert!(f.text("1 worktree"));
+    assert!(has_element(&f.dom, "div", &[("role", "status")]));
+    assert!(!f.text(error.message()));
+    assert!(f.button().is_none());
+}
+
+#[test]
+fn disconnected_header_starts_daemon() {
+    let f = RecoveryFixture::new(false, true, DaemonLaunchState::Idle, true);
+    assert!(f.text("Daemon disconnected"));
+    assert!(f.text("Start Daemon"));
+    assert!(has_element(
+        &f.dom,
+        "button",
+        &[
+            ("id", "start-daemon"),
+            ("type", "button"),
+            ("aria-label", "Start Daemon")
+        ],
+    ));
+    assert!(START_DAEMON_BUTTON_CLASS.contains("focus-visible:ring-2"));
+    f.verify_click(true);
+
+    let modal = RecoveryFixture::new(false, true, DaemonLaunchState::Idle, false);
+    modal.verify_click(false);
+}
+
+#[test]
+fn pending_daemon_button_is_guarded() {
+    for (launch, progress) in [
+        (DaemonLaunchState::Starting, "Starting daemon…"),
+        (
+            DaemonLaunchState::WaitingForConnection,
+            "Waiting for daemon connection…",
+        ),
+    ] {
+        let f = RecoveryFixture::new(false, true, launch, true);
+        assert!(f.text("Starting…"));
+        assert!(f.text(progress));
+        assert!(has_element(
+            &f.dom,
+            "p",
+            &[("role", "status"), ("aria-live", "polite")]
+        ));
+        f.verify_click(false);
+    }
+}
+
+#[test]
+fn disconnected_header_explains_custom_endpoints_and_launch_failures() {
+    let f = RecoveryFixture::new(false, false, DaemonLaunchState::Idle, true);
+    assert!(f.text("Daemon disconnected"));
+    assert!(f.text("Using a custom endpoint. Start the daemon for that endpoint separately."));
+    assert!(f.button().is_none());
+
+    for error in [
+        DaemonLaunchError::MissingBinary,
+        DaemonLaunchError::SpawnFailed,
+        DaemonLaunchError::ExitFailed,
+        DaemonLaunchError::LaunchTimedOut,
+        DaemonLaunchError::ReconnectTimedOut,
+    ] {
+        let f = RecoveryFixture::new(false, true, DaemonLaunchState::Failed(error), true);
+        assert!(f.text(error.message()));
+        assert!(has_element(&f.dom, "p", &[("role", "alert")]));
+        assert!(f.text("Start Daemon"));
+        f.verify_click(true);
+    }
 }

@@ -47,10 +47,16 @@ jobs:
       - name: Build the workspace
         run: cargo build --workspace --locked
       - name: Test the workspace
+        env:
+          FLEET_UI_NO_AUTOSTART: "1"
         run: cargo test --workspace --locked
       - name: Test headless UI without desktop dependencies
+        env:
+          FLEET_UI_NO_AUTOSTART: "1"
         run: cargo test -p ui-app --no-default-features --locked --offline --lib --tests
       - name: Launch the native Linux window
+        env:
+          FLEET_UI_NO_AUTOSTART: "1"
         if: runner.os == 'Linux'
         run: |
           GDK_BACKEND=x11 xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" bash -e -c '
@@ -66,6 +72,8 @@ jobs:
             exit 1
           '
       - name: Launch the native Windows window
+        env:
+          FLEET_UI_NO_AUTOSTART: "1"
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
