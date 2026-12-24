@@ -32,6 +32,13 @@ pub struct Vt100Snapshot {
     pub rows: Vec<Vec<StyledRun>>,
 }
 
+/// A validated frame prefix, excluding the prefix itself from the length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportFrameHeader {
+    pub payload_len: usize,
+    pub extended: bool,
+}
+
 /// Length-prefixed binary viewport frames for Tokio's framed readers and writers.
 ///
 /// All integers are big-endian. The low 31 bits of the `u32` prefix give the
@@ -56,11 +63,42 @@ impl Default for ViewportCodec {
 }
 
 impl ViewportCodec {
+    pub const PREFIX_LEN: usize = PREFIX_LEN;
+
     /// Set the inclusive payload limit (prefix excluded), capped at 2³¹ - 1.
     pub fn new(max_payload_len: u32) -> Self {
         Self {
             max_payload_len: max_payload_len.min(LENGTH_MASK),
         }
+    }
+
+    /// Validate a wire prefix before reading the advertised payload.
+    pub fn decode_header(&self, prefix: [u8; PREFIX_LEN]) -> Result<ViewportFrameHeader, Error> {
+        let prefix = u32::from_be_bytes(prefix);
+        let extended = prefix & EXTENDED != 0;
+        let size = prefix & LENGTH_MASK;
+        if size > self.max_payload_len {
+            return Err(too_large(ErrorKind::InvalidData));
+        }
+        if size < SNAPSHOT_HEADER_LEN as u32 + u32::from(extended) {
+            return Err(invalid("viewport payload is shorter than its header"));
+        }
+        Ok(ViewportFrameHeader {
+            payload_len: frame_len(size, ErrorKind::InvalidData)? - PREFIX_LEN,
+            extended,
+        })
+    }
+
+    /// Decode one complete payload using its validated frame header.
+    pub fn decode_payload(
+        &self,
+        header: ViewportFrameHeader,
+        payload: &[u8],
+    ) -> Result<Vt100Snapshot, Error> {
+        if payload.len() != header.payload_len {
+            return Err(truncated_frame());
+        }
+        decode_payload(payload, header.extended)
     }
 
     fn encoded_size(&self, snapshot: &Vt100Snapshot, extended: bool) -> Result<u32, Error> {
@@ -128,31 +166,20 @@ impl Decoder for ViewportCodec {
         let Some(prefix) = src.first_chunk::<PREFIX_LEN>() else {
             return Ok(None);
         };
-        let prefix = u32::from_be_bytes(*prefix);
-        let extended = prefix & EXTENDED != 0;
-        let size = prefix & LENGTH_MASK;
-        if size > self.max_payload_len {
-            return Err(too_large(ErrorKind::InvalidData));
-        }
-        if size < SNAPSHOT_HEADER_LEN as u32 + u32::from(extended) {
-            return Err(invalid("viewport payload is shorter than its header"));
-        }
-        let end = frame_len(size, ErrorKind::InvalidData)?;
+        let header = self.decode_header(*prefix)?;
+        let end = PREFIX_LEN + header.payload_len;
         // Do not reserve based on the advertised length. Wait for actual bytes.
         let Some(payload) = src.get(PREFIX_LEN..end) else {
             return Ok(None);
         };
-        let snapshot = decode_payload(payload, extended)?;
+        let snapshot = self.decode_payload(header, payload)?;
         src.advance(end);
         Ok(Some(snapshot))
     }
 
     fn decode_eof(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Error> {
         match self.decode(src)? {
-            None if !src.is_empty() => Err(Error::new(
-                ErrorKind::UnexpectedEof,
-                "truncated viewport frame",
-            )),
+            None if !src.is_empty() => Err(truncated_frame()),
             result => Ok(result),
         }
     }
@@ -256,9 +283,65 @@ fn invalid(message: &'static str) -> Error {
     Error::new(ErrorKind::InvalidData, message)
 }
 
+fn truncated_frame() -> Error {
+    Error::new(ErrorKind::UnexpectedEof, "truncated viewport frame")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slice_helpers_match_stream_decoder() {
+        let mut codec = ViewportCodec::new(7);
+        for (prefix, payload, visible) in [
+            (6_u32, [0, 1, 0, 2, 0, 0].as_slice(), true),
+            (EXTENDED | 7, &[0, 1, 0, 2, 0, 0, HIDDEN_CURSOR], false),
+        ] {
+            let header = codec.decode_header(prefix.to_be_bytes()).unwrap();
+            assert_eq!(header.payload_len, payload.len());
+            assert_eq!(header.extended, !visible);
+            let mut frame = BytesMut::from(&prefix.to_be_bytes()[..]);
+            frame.extend_from_slice(payload);
+            let snapshot = codec.decode_payload(header, payload).unwrap();
+            assert_eq!(snapshot.cursor_visible, visible);
+            assert_eq!(codec.decode(&mut frame).unwrap(), Some(snapshot));
+            let truncated = &payload[..payload.len() - 1];
+            assert_eq!(
+                codec.decode_payload(header, truncated).unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
+        }
+
+        for prefix in [8_u32, 5, EXTENDED | 6] {
+            let prefix = prefix.to_be_bytes();
+            let error = codec.decode_header(prefix).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(
+                codec
+                    .decode(&mut BytesMut::from(&prefix[..]))
+                    .unwrap_err()
+                    .to_string(),
+                error.to_string()
+            );
+        }
+        for (prefix, payload) in [
+            (EXTENDED | 7, [0, 0, 0, 0, 0, 0, 2]),
+            (7, [0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let prefix = prefix.to_be_bytes();
+            let error = codec
+                .decode_payload(codec.decode_header(prefix).unwrap(), &payload)
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            let mut frame = BytesMut::from(&prefix[..]);
+            frame.extend_from_slice(&payload);
+            assert_eq!(
+                codec.decode(&mut frame).unwrap_err().to_string(),
+                error.to_string()
+            );
+        }
+    }
 
     #[test]
     fn accepts_payload_at_limit_and_rejects_one_byte_over() {

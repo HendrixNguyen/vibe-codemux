@@ -6,10 +6,11 @@ use core_protocol::{TaskTicket, TicketLane};
 use dioxus::prelude::*;
 
 use crate::badges::{FAILED_TEXT, LaneBadge, LaneBadgeKind};
+use crate::ticket_navigation::stop_activation_keydown;
 
 pub use model::{ActiveLane, BoardView, toggle_collapsed};
 
-pub const BOARD_SCROLL_CLASS: &str = "min-h-0 flex-1 overflow-x-auto overflow-y-auto";
+pub const BOARD_SCROLL_CLASS: &str = "min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-auto";
 pub const TICKET_ITEM_CLASS: &str = "ticket-lane-item border-b border-zinc-800/80";
 
 /// Props forwarded to each row, including rows in the Failed section.
@@ -110,6 +111,7 @@ fn LaneFilterBar(
             role: "group",
             "aria-label": "Filter tickets by lane",
             class: "flex flex-wrap gap-1 border-b border-zinc-800/80 bg-zinc-900/90 px-3 py-2",
+            onkeydown: stop_activation_keydown,
             for lane in options {
                 {
                     let (label, count) = match lane {
@@ -156,6 +158,7 @@ fn TicketLaneSection(
                     "aria-expanded": "{expanded}",
                     "aria-controls": "{list_id}",
                     class: "flex w-full items-center gap-2 border-b border-zinc-800/80 px-3 py-2 text-left hover:bg-zinc-900/60",
+                    onkeydown: stop_activation_keydown,
                     onclick: move |_| toggle_collapsed(&mut collapsed.write(), lane),
                     span { "aria-hidden": "true", class: "w-3 text-zinc-400", "{chevron}" }
                     LaneBadge { kind: lane.badge() }

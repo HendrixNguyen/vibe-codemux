@@ -4,6 +4,7 @@ mod control_command;
 pub mod create_ticket;
 pub mod daemon_launch;
 pub mod fleet_state;
+pub mod inspection_drawer;
 mod ipc;
 pub mod launch_env;
 pub mod project_picker;
@@ -14,6 +15,8 @@ pub mod spawn_modal;
 pub mod ticket_board;
 pub mod ticket_navigation;
 pub mod ticket_row;
+pub mod viewport_stream;
+mod worker_cleanup;
 
 pub use shell::{
     App, ControlEndpoint, INITIAL_WINDOW_SIZE, MIN_WINDOW_SIZE, SHELL_CLASS, WINDOW_TITLE, styles,

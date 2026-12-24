@@ -7,6 +7,7 @@ use core_protocol::ProjectInfo;
 use dioxus::prelude::*;
 
 use crate::daemon_launch::DaemonLaunchState;
+use crate::ticket_navigation::stop_activation_keydown;
 
 pub const TOP_HEADER_CLASS: &str =
     "flex h-12 shrink-0 items-center gap-3 border-b border-zinc-800 bg-zinc-900/90 px-4";
@@ -181,7 +182,7 @@ pub fn TopCommandHeader(
         "Start Daemon"
     };
     rsx! {
-        header { class: "{TOP_HEADER_CLASS}",
+        header { class: "{TOP_HEADER_CLASS}", onkeydown: stop_activation_keydown,
             div { class: "flex min-w-0 grow items-center gap-2",
                 ProjectSwitcher {
                     repository,

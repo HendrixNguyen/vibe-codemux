@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicU8, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use core_protocol::{ClientRequest, ControlReply, RequestError};
@@ -16,6 +16,7 @@ use dioxus::prelude::*;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::control_command::{CommandError, send_command};
+use crate::worker_cleanup::join_worker_bounded;
 
 /// Maximum raw bytes in one daemon PTY input request.
 pub const MAX_PTY_INPUT_BYTES: usize = 4_096;
@@ -398,21 +399,9 @@ impl Drop for PtyInputDispatcher {
             let _ = cancel.send(());
         }
         drop(self.queue.take());
-        let Some(worker) = self.worker.take() else {
-            return;
-        };
-        let deadline = Instant::now() + Duration::from_millis(250);
-        while !worker.is_finished() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                let _ = thread::Builder::new()
-                    .name("fleet-ui-pty-input-cleanup".into())
-                    .spawn(move || worker.join());
-                return;
-            }
-            thread::sleep(remaining.min(Duration::from_millis(1)));
+        if let Some(worker) = self.worker.take() {
+            join_worker_bounded(worker, "fleet-ui-pty-input-cleanup");
         }
-        let _ = worker.join();
     }
 }
 
