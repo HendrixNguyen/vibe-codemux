@@ -13,6 +13,20 @@ pub enum Direction {
 #[derive(Clone, Copy, PartialEq)]
 pub struct TextInputFocus(pub Signal<bool>);
 
+pub fn is_activation_key(key: &Key) -> bool {
+    *key == Key::Enter || matches!(key, Key::Character(text) if text == " ")
+}
+
+pub(crate) fn has_activation_modifiers(modifiers: Modifiers) -> bool {
+    modifiers.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META | Modifiers::SHIFT)
+}
+
+pub fn stop_activation_keydown(event: KeyboardEvent) {
+    if is_activation_key(&event.key()) {
+        event.stop_propagation();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NavKeyEvent<'a> {
     pub key: &'a str,

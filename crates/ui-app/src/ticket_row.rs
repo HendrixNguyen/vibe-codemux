@@ -9,12 +9,17 @@ use dioxus::{
 use crate::badges::{
     DIFF_ADDED_TEXT, DIFF_REMOVED_TEXT, FAILED_TEXT, HarnessPill, LaneBadge, LaneBadgeKind,
 };
+use crate::chrome::InputMode;
 use crate::ticket_board::{TICKET_ITEM_CLASS, TicketRowProps as BoardRowProps};
+use crate::ticket_navigation::{TextInputFocus, has_activation_modifiers, is_activation_key};
 
 pub const TICKET_ROW_BASE_CLASS: &str = "grid min-h-9 w-full min-w-[46rem] grid-cols-[4.5rem_minmax(8rem,1fr)_7rem_minmax(6rem,1fr)_7rem_8rem] items-center gap-2 border-l-2 px-3 py-1 text-left hover:bg-zinc-900/60 focus-visible:outline focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-indigo-400";
 pub const TICKET_ROW_SELECTED_CLASS: &str = "border-l-indigo-500 bg-zinc-800/80";
 pub const TICKET_ROW_UNSELECTED_CLASS: &str = "border-l-transparent";
 pub const TICKET_DIFF_CLASS: &str = "truncate font-mono text-xs tabular-nums";
+
+#[derive(Clone, Copy)]
+pub(crate) struct RowFocus(pub Signal<Option<String>>);
 
 pub fn row_scroll_options() -> ScrollToOptions {
     ScrollToOptions {
@@ -90,6 +95,12 @@ pub fn TicketRow(
     });
 
     let current = selected();
+    let input_mode = try_use_context::<Signal<InputMode>>();
+    let text_input_focus = try_use_context::<TextInputFocus>();
+    let row_focus = try_use_context::<RowFocus>();
+    let focus_id = ticket_id.clone();
+    let blur_id = ticket_id.clone();
+    let activation_id = ticket_id.clone();
     let selection_class = if current {
         TICKET_ROW_SELECTED_CLASS
     } else {
@@ -112,6 +123,40 @@ pub fn TicketRow(
                 "aria-current": "{current}",
                 class: "{TICKET_ROW_BASE_CLASS} {selection_class}",
                 onmounted: move |event| mounted.set(Some(event.data())),
+                onfocus: move |_| {
+                    if let Some(RowFocus(mut focused)) = row_focus {
+                        focused.set(Some(focus_id.clone()));
+                    }
+                },
+                onblur: move |_| {
+                    if let Some(RowFocus(mut focused)) = row_focus
+                        && focused.peek().as_ref() == Some(&blur_id)
+                    {
+                        focused.set(None);
+                    }
+                },
+                onkeydown: move |event: KeyboardEvent| {
+                    if !is_activation_key(&event.key()) {
+                        return;
+                    }
+                    if has_activation_modifiers(event.modifiers())
+                        || event.is_composing()
+                        || event.is_auto_repeating()
+                        || input_mode.is_some_and(|mode| *mode.peek() != InputMode::Normal)
+                        || text_input_focus.is_some_and(|focus| *focus.0.peek())
+                    {
+                        // Prevent the browser's synthetic click for an ignored shortcut.
+                        event.prevent_default();
+                    } else if !current
+                        && row_focus.is_some_and(|RowFocus(focused)| {
+                            focused.peek().as_ref() == Some(&activation_id)
+                        })
+                    {
+                        event.stop_propagation();
+                        event.prevent_default();
+                        on_select.call(activation_id.clone());
+                    }
+                },
                 onclick: move |_| on_select.call(ticket_id.clone()),
                 span { class: "truncate font-mono text-xs text-zinc-400", "{ticket.id}" }
                 span { title: "{title}", class: "truncate text-sm text-zinc-100", "{title}" }

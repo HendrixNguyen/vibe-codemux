@@ -7,18 +7,28 @@ use crate::chrome::{InputMode, RepositoryLabel, StatusFooterBar, TopCommandHeade
 use crate::create_ticket::SubmitState;
 use crate::daemon_launch::{DaemonLaunchConfig, launch_policy, use_daemon_launch};
 use crate::fleet_state::{FleetUiState, control_endpoint, use_fleet_ui_state_with_launch};
+use crate::inspection_drawer::{
+    DrawerKeyAction, DrawerView, InspectionContext, InspectionDrawer, evaluate_drawer_key,
+    reconcile_project_change,
+};
 use crate::project_picker::ProjectPicker;
 use crate::project_switch::{ProjectSwitchState, use_project_switch};
 use crate::spawn_modal::{ModalKeyAction, SpawnContext, SpawnTicketModal, evaluate_modal_key};
 use crate::ticket_board::TicketBoard;
-use crate::ticket_navigation::{TextInputFocus, handle_navigation_keydown, reconcile_selection};
-use crate::ticket_row::render_ticket_row;
+use crate::ticket_navigation::{
+    TextInputFocus, handle_navigation_keydown, reconcile_selection, stop_activation_keydown,
+};
+use crate::ticket_row::{RowFocus, render_ticket_row};
+use crate::viewport_stream::use_viewport_stream;
 
 pub const WINDOW_TITLE: &str = "VibeCode-Mux";
 pub const INITIAL_WINDOW_SIZE: (f64, f64) = (1440.0, 900.0);
 pub const MIN_WINDOW_SIZE: (f64, f64) = (1024.0, 640.0);
 pub const SHELL_CLASS: &str =
     "flex h-screen flex-col overflow-hidden bg-zinc-950 font-sans text-sm text-zinc-100";
+pub const WORKSPACE_CLOSED_CLASS: &str =
+    "relative grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-1 overflow-hidden outline-none";
+pub const WORKSPACE_SPLIT_CLASS: &str = "relative grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(0,45fr)_minmax(0,55fr)] overflow-hidden outline-none md:grid-cols-[minmax(0,45fr)_minmax(0,55fr)] md:grid-rows-1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlEndpoint(pub OsString);
@@ -114,16 +124,53 @@ pub fn App() -> Element {
     });
     let mut visible_tickets = use_signal(Vec::<String>::new);
     let mut selected_ticket = use_signal(|| None::<String>);
+    let mut focused_row = use_signal(|| None::<String>);
+    use_context_provider(|| RowFocus(focused_row));
+    let mut inspected_ticket = use_signal(|| None::<String>);
+    let mut drawer_view = use_signal(DrawerView::default);
+    let mut last_project_path = use_signal(|| None::<String>);
     let can_navigate = use_memo(move || !visible_tickets.read().is_empty());
 
-    let close_modal = use_callback(move |()| {
-        submission.set(SubmitState::Idle);
-        input_mode.set(InputMode::Normal);
+    use_effect(move || {
+        let snapshot = fleet.project_snapshot.read();
+        let mut inspected = inspected_ticket.peek().clone();
+        if reconcile_project_change(
+            &mut last_project_path.write(),
+            snapshot.as_ref(),
+            &mut inspected,
+        ) {
+            inspected_ticket.set(inspected);
+        }
+    });
+    let viewport = use_viewport_stream(
+        endpoint.clone(),
+        inspected_ticket.into(),
+        fleet.daemon_connected,
+        fleet.connection_generation,
+    );
+    use_context_provider(|| InspectionContext {
+        endpoint: endpoint.clone(),
+        inspected_ticket: inspected_ticket.into(),
+        view: drawer_view,
+        snapshot: viewport.snapshot,
+        stream_status: viewport.status,
+    });
+
+    let focus_workspace = use_callback(move |()| {
         if let Some(element) = workspace_element.peek().clone() {
             spawn(async move {
                 let _ = element.set_focus(true).await;
             });
         }
+    });
+    let close_modal = use_callback(move |()| {
+        submission.set(SubmitState::Idle);
+        input_mode.set(InputMode::Normal);
+        focus_workspace.call(());
+    });
+    let close_drawer = use_callback(move |()| {
+        inspected_ticket.set(None);
+        focus_workspace.call(());
     });
     let start_daemon = use_callback(move |()| {
         if policy.local
@@ -165,17 +212,43 @@ pub fn App() -> Element {
                             return;
                         }
                     }
+                    let action = evaluate_drawer_key(
+                        mode,
+                        &event.key(),
+                        event.modifiers(),
+                        in_text_input,
+                        selected_ticket.peek().as_deref(),
+                        inspected_ticket.peek().as_deref(),
+                    );
+                    match action {
+                        DrawerKeyAction::Ignore => {}
+                        DrawerKeyAction::Open(id) => {
+                            event.prevent_default();
+                            inspected_ticket.set(Some(id));
+                            return;
+                        }
+                        DrawerKeyAction::Close => {
+                            event.prevent_default();
+                            close_drawer.call(());
+                            return;
+                        }
+                    }
                 }
                 let visible = visible_tickets.peek();
                 let current = selected_ticket.peek().clone();
-                handle_navigation_keydown(
+                if handle_navigation_keydown(
                     &event,
                     &visible,
                     current.as_deref(),
                     selected_ticket,
                     mode,
                     in_text_input,
-                );
+                ) {
+                    focused_row.set(None);
+                    if selected_ticket.peek().as_ref() != current.as_ref() {
+                        focus_workspace.call(());
+                    }
+                }
             },
             TopCommandHeader {
                 repository,
@@ -203,6 +276,7 @@ pub fn App() -> Element {
                         class: "{OPEN_PROJECT_CLASS}",
                         r#type: "button",
                         disabled: !can_switch,
+                        onkeydown: stop_activation_keydown,
                         onclick: move |_| open_project.call(()),
                         "Open Project"
                     }
@@ -217,19 +291,21 @@ pub fn App() -> Element {
             main {
                 id: "workspace-shell",
                 aria_label: "Fleet workspace",
-                class: "relative flex min-h-0 flex-1 outline-none",
+                class: if inspected_ticket().is_some() { WORKSPACE_SPLIT_CLASS } else { WORKSPACE_CLOSED_CLASS },
                 tabindex: "-1",
                 onmounted: move |event: MountedEvent| {
-                    let element = event.data();
-                    workspace_element.set(Some(element.clone()));
-                    spawn(async move {
-                        let _ = element.set_focus(true).await;
-                    });
+                    workspace_element.set(Some(event.data()));
+                    focus_workspace.call(());
                 },
                 TicketBoard {
                     tickets: fleet.tickets,
                     selected_ticket,
-                    on_select: move |id| selected_ticket.set(Some(id)),
+                    on_select: move |id: String| {
+                        selected_ticket.set(Some(id.clone()));
+                        if inspected_ticket.peek().as_ref() != Some(&id) {
+                            inspected_ticket.set(Some(id));
+                        }
+                    },
                     on_visible_change: move |ids: Vec<String>| {
                         reconcile_selection(&ids, selected_ticket);
                         if *visible_tickets.peek() != ids {
@@ -237,6 +313,22 @@ pub fn App() -> Element {
                         }
                     },
                     render_row: Some(Callback::new(render_ticket_row)),
+                }
+                if let Some(ticket_id) = inspected_ticket() {
+                    InspectionDrawer {
+                        ticket: fleet.tickets.read().get(&ticket_id).cloned(),
+                        ticket_id,
+                        endpoint: endpoint.clone(),
+                        mode: input_mode(),
+                        snapshot: viewport.snapshot,
+                        stream_status: viewport.status,
+                        view: drawer_view(),
+                        on_view_change: move |view| drawer_view.set(view),
+                        on_close: close_drawer,
+                        daemon_connected: connected,
+                        body: None,
+                        footer: None,
+                    }
                 }
             }
             StatusFooterBar {
