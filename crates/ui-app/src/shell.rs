@@ -1,6 +1,7 @@
 use std::{ffi::OsString, rc::Rc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use core_protocol::KeybindingsLoadResult;
 use dioxus::prelude::*;
 
 use crate::chrome::{InputMode, RepositoryLabel, StatusFooterBar, TopCommandHeader};
@@ -11,7 +12,7 @@ use crate::fleet_state::{FleetUiState, control_endpoint, use_fleet_ui_state_with
 use crate::inspection_drawer::{
     DrawerKeyAction, DrawerView, InspectionContext, InspectionDrawer, evaluate_drawer_key,
 };
-use crate::modal_router::{DrawerTerminalBody, use_passthrough_router};
+use crate::modal_router::{DRAWER_STREAM_STATUS_CLASS, DrawerTerminalBody, use_passthrough_router};
 use crate::project_picker::ProjectPicker;
 use crate::project_switch::{ProjectSwitchState, use_project_switch};
 use crate::spawn_modal::{ModalKeyAction, SpawnContext, SpawnTicketModal, evaluate_modal_key};
@@ -62,8 +63,22 @@ pub fn styles() -> String {
     )
 }
 
+fn native_keybindings() -> KeybindingsLoadResult {
+    #[cfg(feature = "desktop")]
+    if try_consume_context::<dioxus::desktop::DesktopContext>().is_some()
+        && let Some(home) = std::env::home_dir()
+    {
+        return core_protocol::load_keybindings(&home);
+    }
+    KeybindingsLoadResult::default()
+}
+
 #[component]
 pub fn App() -> Element {
+    let keybindings = use_hook(|| {
+        Rc::new(try_consume_context::<KeybindingsLoadResult>().unwrap_or_else(native_keybindings))
+    });
+    use_context_provider(|| Rc::new(keybindings.config.terminal.clone()));
     let endpoint = use_hook(|| {
         try_consume_context::<ControlEndpoint>()
             .map(|endpoint| endpoint.0)
@@ -161,6 +176,7 @@ pub fn App() -> Element {
         drawer_view,
         focus_workspace,
     );
+    use_context_provider(|| passthrough.paste_from_dom);
     let close_modal = use_callback(move |()| {
         submission.set(SubmitState::Idle);
         input_mode.set(InputMode::Normal);
@@ -297,9 +313,16 @@ pub fn App() -> Element {
             }
             if let Some(message) = switching.read().status() {
                 p { id: "project-switch-status", role: "status", class: "{PROJECT_STATUS_CLASS}", "{message}" }
-            }
-            if let ProjectSwitchState::Failed { message } = &*switching.read() {
+            } else if let ProjectSwitchState::Failed { message } = &*switching.read() {
                 p { id: "project-switch-error", role: "alert", class: "{PROJECT_STATUS_CLASS} text-red-300", "{message}" }
+            }
+            if let Some(message) = &keybindings.warning {
+                p {
+                    id: "keybindings-config-warning",
+                    class: DRAWER_STREAM_STATUS_CLASS,
+                    role: "status",
+                    "{message}"
+                }
             }
             main {
                 id: "workspace-shell",
@@ -355,26 +378,38 @@ pub fn App() -> Element {
                                 on_action_triggered: move |_| passthrough.exit_intentionally.call(()),
                             }
                         }),
-                        body: Some(rsx! {
-                            DrawerTerminalBody {
-                                ticket_id: ticket_id.clone(),
-                                connection_generation: generation,
-                                endpoint: endpoint.clone(),
-                                mode: input_mode(),
-                                view: drawer_view(),
-                                daemon_connected: connected,
-                                snapshot: viewport.snapshot,
-                                stream_status: viewport.status,
-                                input_error: passthrough.input_error,
-                                on_canvas_mounted: move |event| {
-                                    passthrough.mounted.call((ticket_id.clone(), generation, event));
-                                },
-                                on_canvas_activate: move |()| passthrough.enter.call(false),
-                                on_canvas_keydown: move |event| {
-                                    if *input_mode.peek() == InputMode::PtyPassthrough {
-                                        passthrough.keydown.call(event);
-                                    }
-                                },
+                        body: Some({
+                            let canvas_ticket = ticket_id.clone();
+                            let paste_ticket = ticket_id.clone();
+                            let context_paste_ticket = ticket_id.clone();
+                            rsx! {
+                                DrawerTerminalBody {
+                                    ticket_id: ticket_id.clone(),
+                                    connection_generation: generation,
+                                    endpoint: endpoint.clone(),
+                                    mode: input_mode(),
+                                    view: drawer_view(),
+                                    daemon_connected: connected,
+                                    snapshot: viewport.snapshot,
+                                    stream_status: viewport.status,
+                                    input_error: passthrough.input_error,
+                                    on_canvas_mounted: move |event| {
+                                        passthrough.mounted.call((canvas_ticket.clone(), generation, event));
+                                    },
+                                    on_canvas_activate: move |()| passthrough.enter.call(false),
+                                    paste_epoch: (passthrough.paste_from_dom.epoch)(),
+                                    on_canvas_paste: Some(Callback::new(move |(epoch, request)| {
+                                        passthrough.paste_from_dom.request.call((paste_ticket.clone(), generation, epoch, request))
+                                    })),
+                                    on_canvas_context_paste: Some(EventHandler::new(move |()| {
+                                        passthrough.paste_from_context_menu.call((context_paste_ticket.clone(), generation));
+                                    })),
+                                    on_canvas_keydown: move |event| {
+                                        if *input_mode.peek() == InputMode::PtyPassthrough {
+                                            passthrough.keydown.call(event);
+                                        }
+                                    },
+                                }
                             }
                         }),
                     }

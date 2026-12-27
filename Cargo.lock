@@ -4719,10 +4719,13 @@ dependencies = [
  "core-protocol",
  "daemon",
  "dioxus",
+ "gdk",
+ "gtk",
  "rfd",
  "serde_json",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -49,6 +49,7 @@ const WINDOWS_RAW_PTY: &str = r#"Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
 public static class FleetRawPty {
@@ -58,9 +59,10 @@ public static class FleetRawPty {
     private static extern bool GetConsoleMode(IntPtr handle, out uint mode);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetConsoleMode(IntPtr handle, uint mode);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool ReadFile(IntPtr handle, [Out] byte[] buffer,
-        uint requested, out uint read, IntPtr overlapped);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool ReadConsoleW(IntPtr handle,
+        [Out, MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U2)] char[] buffer,
+        uint requested, out uint read, IntPtr control);
 
     public static IntPtr Configure() {
         IntPtr input = GetStdHandle(-10);
@@ -84,16 +86,20 @@ public static class FleetRawPty {
         Exception failure = null;
         Thread reader = new Thread(delegate() {
             try {
-                byte[] buffer = new byte[count];
+                // Read UTF-16 directly from ConPTY, regardless of the console code page.
+                // Keep one encoder so a surrogate pair can span console reads.
+                Encoder encoder = new UTF8Encoding(false, true).GetEncoder();
+                char[] buffer = new char[Math.Min(count, 1024)];
                 for (int offset = 0; offset < count;) {
+                    uint requested = (uint)Math.Min(buffer.Length, count - offset);
                     uint read;
-                    if (!ReadFile(input, buffer, (uint)(count - offset), out read, IntPtr.Zero))
-                        throw new Win32Exception(Marshal.GetLastWin32Error(), "ReadFile");
+                    if (!ReadConsoleW(input, buffer, requested, out read, IntPtr.Zero))
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "ReadConsoleW");
                     if (read == 0)
                         throw new InvalidOperationException("PTY input ended before the expected bytes");
-                    Array.Copy(buffer, 0, observed, offset, (int)read);
-                    offset += (int)read;
+                    offset += encoder.GetBytes(buffer, 0, (int)read, observed, offset, false);
                 }
+                encoder.GetBytes(buffer, 0, 0, observed, count, true);
             } catch (Exception error) {
                 failure = error;
             }

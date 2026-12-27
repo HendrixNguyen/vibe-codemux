@@ -5,7 +5,7 @@ version.workspace = true
 
 [features]
 default = ["desktop"]
-desktop = ["dioxus/desktop", "dep:rfd"]
+desktop = ["dioxus/desktop", "dep:rfd", "dep:gtk", "dep:gdk", "dep:windows-sys"]
 
 [dependencies]
 base64 = "0.22"
@@ -14,6 +14,13 @@ dioxus = { version = "0.7.10", default-features = false, features = ["html", "ma
 rfd = { version = "=0.17.2", optional = true, default-features = false, features = ["xdg-portal"] }
 serde_json = "1"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gdk = { version = "=0.18.2", optional = true }
+gtk = { version = "=0.18.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }
 
 [dev-dependencies]
 daemon = { path = "../daemon" }

@@ -528,6 +528,152 @@ pub fn TerminalRow(row_index: usize, runs: Vec<StyledRun>) -> Element {
     }
 }
 
+pub enum DomPasteRequest {
+    Payload(Vec<u8>),
+    DeliveryFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomPasteStatus {
+    Accepted,
+    Invalid,
+    Obsolete,
+}
+
+#[cfg(feature = "desktop")]
+const DOM_PASTE_LISTENER: &str = r#"
+    (() => {
+        const path = '__FLEET_PASTE_PATH__';
+        window.__fleetPasteAbort?.abort();
+        const ac = new AbortController();
+        ac.path = path;
+        window.__fleetPasteAbort = ac;
+        // Delegate so installation can precede the next Dioxus render.
+        document.addEventListener('paste', async (event) => {
+            const canvas = event.target.closest?.('#vt100-terminal-canvas');
+            if (canvas?.dataset.fleetPastePath !== path) return;
+            event.preventDefault();
+            event.stopPropagation();
+            // Use the native DOM event channel so a failed fetch can still
+            // report an error. The event carries only the bridge identity.
+            const reportFailure = () => {
+                if (!ac.signal.aborted && canvas.isConnected && canvas.dataset.fleetPastePath === path) {
+                    canvas.dispatchEvent(new CompositionEvent('compositionend', {
+                        data: path,
+                        bubbles: true,
+                    }));
+                }
+            };
+            try {
+                const text = event.clipboardData?.getData('text/plain') ?? '';
+                if (!text) return;
+                const response = await fetch(new URL('/' + path, window.location.href), {
+                    method: 'POST',
+                    body: text,
+                    signal: ac.signal,
+                });
+                if (!response.ok) reportFailure();
+            } catch (error) {
+                if (error?.name !== 'AbortError' || !ac.signal.aborted) reportFailure();
+            }
+        }, { capture: true, signal: ac.signal });
+        return true;
+    })()
+"#;
+
+#[cfg(feature = "desktop")]
+fn release_dom_paste(desktop: &dioxus::desktop::DesktopContext, path: &str) {
+    desktop.remove_asset_handler(path);
+    let _ = desktop.webview.evaluate_script(&format!(
+        "if (window.__fleetPasteAbort?.path === '{path}') {{
+            window.__fleetPasteAbort.abort();
+            window.__fleetPasteAbort = null;
+        }}"
+    ));
+}
+
+type DomPasteHandler = Callback<(u64, DomPasteRequest), DomPasteStatus>;
+
+#[cfg(feature = "desktop")]
+fn use_dom_paste_bridge(
+    active: bool,
+    epoch: u64,
+    handler: Option<DomPasteHandler>,
+) -> Option<String> {
+    use dioxus::desktop::{AssetRequest, DesktopContext, wry::http};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_MOUNT: AtomicU64 = AtomicU64::new(0);
+    let mount = use_hook(|| NEXT_MOUNT.fetch_add(1, Ordering::Relaxed));
+    let desktop = try_use_context::<DesktopContext>().map(|desktop| Rc::downgrade(&desktop));
+    let path = (active && handler.is_some() && desktop.is_some())
+        .then(|| format!("fleet-terminal-paste-{mount}-{epoch}"));
+    let registered = use_hook(|| Rc::new(RefCell::new(None::<String>)));
+    let receive = use_callback(move |(epoch, request)| {
+        handler.map_or(DomPasteStatus::Obsolete, |handler| {
+            handler.call((epoch, request))
+        })
+    });
+    use_effect(use_reactive((&path, &epoch), {
+        let desktop = desktop.clone();
+        let registered = Rc::clone(&registered);
+        move |(path, epoch)| {
+            let Some(desktop) = desktop.as_ref().and_then(|desktop| desktop.upgrade()) else {
+                return;
+            };
+            if let Some(previous) = registered.replace(path.clone()) {
+                release_dom_paste(&desktop, &previous);
+            }
+            let Some(path) = path else {
+                return;
+            };
+            desktop.register_asset_handler(path.clone(), {
+                let path = path.clone();
+                let registered = Rc::clone(&registered);
+                move |request: AssetRequest, responder| {
+                    let status = if registered.borrow().as_deref() != Some(&path)
+                        || request.uri().path().strip_prefix('/') != Some(&path)
+                    {
+                        http::StatusCode::GONE
+                    } else if request.method() != http::Method::POST {
+                        http::StatusCode::METHOD_NOT_ALLOWED
+                    } else {
+                        match receive.call((epoch, DomPasteRequest::Payload(request.into_body()))) {
+                            DomPasteStatus::Accepted => http::StatusCode::OK,
+                            DomPasteStatus::Invalid => http::StatusCode::BAD_REQUEST,
+                            DomPasteStatus::Obsolete => http::StatusCode::GONE,
+                        }
+                    };
+                    let mut response = http::Response::new(Vec::<u8>::new());
+                    *response.status_mut() = status;
+                    responder.respond(response);
+                }
+            });
+            let script = DOM_PASTE_LISTENER.replace("__FLEET_PASTE_PATH__", &path);
+            let Some(installation) = crate::clipboard::evaluate_webview(&desktop, &script) else {
+                receive.call((epoch, DomPasteRequest::DeliveryFailed));
+                return;
+            };
+            let registered = Rc::clone(&registered);
+            spawn(async move {
+                if installation.await.as_deref() != Some("true")
+                    && registered.borrow().as_deref() == Some(&path)
+                {
+                    receive.call((epoch, DomPasteRequest::DeliveryFailed));
+                }
+            });
+        }
+    }));
+    use_drop(move || {
+        if let Some(path) = registered.take()
+            && let Some(desktop) = desktop.and_then(|desktop| desktop.upgrade())
+        {
+            release_dom_paste(&desktop, &path);
+        }
+    });
+    path
+}
+
 #[component]
 pub fn Vt100TerminalCanvas(
     snapshot: ReadSignal<Option<Vt100Snapshot>>,
@@ -540,7 +686,15 @@ pub fn Vt100TerminalCanvas(
     #[props(default)] on_keydown: Option<EventHandler<KeyboardEvent>>,
     #[props(default)] on_mounted: Option<EventHandler<MountedEvent>>,
     #[props(default)] on_focus: Option<EventHandler<FocusEvent>>,
+    #[props(default)] passthrough_active: bool,
+    #[props(default)] paste_epoch: u64,
+    #[props(default)] on_dom_paste: Option<DomPasteHandler>,
+    #[props(default)] on_context_paste: Option<EventHandler<()>>,
 ) -> Element {
+    #[cfg(feature = "desktop")]
+    let bridge_path = use_dom_paste_bridge(passthrough_active, paste_epoch, on_dom_paste);
+    #[cfg(not(feature = "desktop"))]
+    let bridge_path = None::<String>;
     let controller = use_hook(|| Rc::new(RefCell::new(ResizeController::default())));
     use_drop({
         let controller = Rc::clone(&controller);
@@ -568,6 +722,22 @@ pub fn Vt100TerminalCanvas(
             "data-terminal-canvas": "true",
             "data-ticket-id": "{ticket_id}",
             "data-passthrough-target": "true",
+            "data-fleet-paste-path": bridge_path.clone(),
+            oncompositionend: move |event| {
+                if let Some(path) = &bridge_path
+                    && event.data().data() == *path
+                    && let Some(handler) = on_dom_paste
+                {
+                    handler.call((paste_epoch, DomPasteRequest::DeliveryFailed));
+                }
+            },
+            oncontextmenu: move |event| {
+                if passthrough_active && let Some(handler) = on_context_paste {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    handler.call(());
+                }
+            },
             onmounted: move |event| {
                 if let Some(handler) = on_mounted {
                     handler.call(event);

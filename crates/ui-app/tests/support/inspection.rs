@@ -1,6 +1,6 @@
 use std::{
     any::Any,
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{OsStr, OsString},
     future::Future,
     pin::Pin,
@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use core_protocol::{TaskTicket, TicketLane, Vt100Snapshot};
+use core_protocol::{KeybindingsLoadResult, TaskTicket, TicketLane, Vt100Snapshot};
 use dioxus::{
     core::{
         AttributeValue, DynamicNode, ElementId, Mutations, ScopeId, TemplateAttribute,
@@ -24,6 +24,7 @@ use tokio::{
 use ui_app::{
     App, ControlEndpoint,
     chrome::InputMode,
+    clipboard::{ClipboardAccess, ClipboardError, ClipboardService, SelectionReader},
     fleet_state::FleetUiState,
     inspection_drawer::InspectionContext,
     shell::{WORKSPACE_CLOSED_CLASS, WORKSPACE_SPLIT_CLASS},
@@ -409,6 +410,38 @@ impl RenderedElementBacking for FocusLog {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct MemoryClipboard(Rc<RefCell<Option<String>>>);
+
+impl MemoryClipboard {
+    pub fn service(&self) -> ClipboardService {
+        ClipboardService::from_access(self.clone())
+    }
+
+    pub fn text(&self) -> Option<String> {
+        self.0.borrow().clone()
+    }
+
+    pub fn set(&self, text: Option<String>) {
+        self.0.replace(text);
+    }
+}
+
+impl ClipboardAccess for MemoryClipboard {
+    fn read_text(&self) -> Result<Option<String>, ClipboardError> {
+        Ok(self.text())
+    }
+
+    fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+        self.set(Some(text.into()));
+        Ok(())
+    }
+}
+
+pub fn empty_selection() -> SelectionReader {
+    SelectionReader::from_fn(|| std::future::ready(None))
+}
+
 pub struct MountedApp {
     pub dom: VirtualDom,
     pub inspection: InspectionContext,
@@ -428,6 +461,9 @@ impl MountedApp {
     ) -> Self {
         let mut dom = VirtualDom::new(App);
         dom.provide_root_context(ControlEndpoint(endpoint));
+        dom.provide_root_context(KeybindingsLoadResult::default());
+        dom.provide_root_context(MemoryClipboard::default().service());
+        dom.provide_root_context(empty_selection());
         provide_context(&mut dom);
         dom.rebuild_to_vec();
         let workspace = by_id(&dom, "workspace-shell").element_id(&dom);
@@ -450,15 +486,34 @@ impl MountedApp {
     }
 
     pub async fn connect(endpoint: &OsStr) -> Self {
-        let mut app = Self::mount(endpoint.to_os_string());
-        let fleet = app.fleet;
-        render_until(&mut app.dom, |dom| {
+        Self::mount(endpoint.to_os_string()).wait_connected().await
+    }
+
+    #[allow(dead_code)]
+    pub async fn connect_with(
+        endpoint: &OsStr,
+        keybindings: KeybindingsLoadResult,
+        clipboard: ClipboardService,
+        selection: SelectionReader,
+    ) -> Self {
+        Self::mount_with_context(endpoint.to_os_string(), |dom| {
+            dom.provide_root_context(keybindings);
+            dom.provide_root_context(clipboard);
+            dom.provide_root_context(selection);
+        })
+        .wait_connected()
+        .await
+    }
+
+    async fn wait_connected(mut self) -> Self {
+        let fleet = self.fleet;
+        render_until(&mut self.dom, |dom| {
             fleet.project_ready()
                 && fleet.tickets.peek().len() == 2
                 && find(dom, &[("type", "button"), ("aria-current", "true")]).is_some()
         })
         .await;
-        app
+        self
     }
 
     pub fn row(&self, id: &str) -> ElementId {

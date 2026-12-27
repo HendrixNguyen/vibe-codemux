@@ -1,16 +1,18 @@
 use std::{cell::RefCell, ffi::OsString, rc::Rc};
 
-use core_protocol::{RequestError, Vt100Snapshot};
+use core_protocol::{RequestError, TerminalKeybindings, Vt100Snapshot};
 use dioxus::{core::Task, prelude::*};
 
 use crate::{
     chrome::InputMode,
+    clipboard::{ClipboardError, ClipboardService, SelectionReader},
     fleet_state::FleetUiState,
     inspection_drawer::{DrawerDiffPane, DrawerView, reconcile_project_change, stream_notice},
     pty_input::{
-        PtyInputConfig, PtyInputDispatcher, PtyInputError, encode_key, is_passthrough_exit,
+        MAX_PTY_INPUT_BYTES, PtyInputConfig, PtyInputDispatcher, PtyInputError, encode_key,
+        matches_key_chord, normalize_and_chunk_paste,
     },
-    terminal_canvas::Vt100TerminalCanvas,
+    terminal_canvas::{DomPasteRequest, DomPasteStatus, Vt100TerminalCanvas},
     viewport_stream::ViewportStreamStatus,
 };
 
@@ -35,6 +37,8 @@ pub struct PassthroughContext {
 pub enum PassthroughKeyAction {
     Composing,
     ExitPassthrough,
+    Paste,
+    Copy,
     ForwardBytes(Vec<u8>),
     Swallow,
 }
@@ -78,15 +82,43 @@ pub fn evaluate_passthrough_key(
     is_composing: bool,
     is_auto_repeating: bool,
 ) -> PassthroughKeyAction {
+    evaluate_passthrough_key_with_bindings(
+        key,
+        modifiers,
+        is_composing,
+        is_auto_repeating,
+        &TerminalKeybindings::default(),
+    )
+}
+
+pub fn evaluate_passthrough_key_with_bindings(
+    key: &Key,
+    modifiers: Modifiers,
+    is_composing: bool,
+    is_auto_repeating: bool,
+    bindings: &TerminalKeybindings,
+) -> PassthroughKeyAction {
     if is_composing {
         return PassthroughKeyAction::Composing;
     }
-    if is_passthrough_exit(key, modifiers) {
-        return if is_auto_repeating {
-            PassthroughKeyAction::Swallow
-        } else {
-            PassthroughKeyAction::ExitPassthrough
-        };
+    for (chords, action) in [
+        (
+            &bindings.exit_passthrough,
+            PassthroughKeyAction::ExitPassthrough,
+        ),
+        (&bindings.paste, PassthroughKeyAction::Paste),
+        (&bindings.copy, PassthroughKeyAction::Copy),
+    ] {
+        if chords
+            .iter()
+            .any(|chord| matches_key_chord(chord, key, modifiers))
+        {
+            return if is_auto_repeating {
+                PassthroughKeyAction::Swallow
+            } else {
+                action
+            };
+        }
     }
     encode_key(key, modifiers, false).map_or(
         PassthroughKeyAction::Swallow,
@@ -178,6 +210,31 @@ struct InputWorker {
     draining: bool,
 }
 
+impl InputWorker {
+    fn admit_chunks(
+        &mut self,
+        chunks: impl IntoIterator<Item = Vec<u8>>,
+        seq: &mut u64,
+    ) -> Result<(), PtyInputError> {
+        for chunk in chunks {
+            *seq += 1;
+            match self.dispatcher.try_enqueue(chunk) {
+                Ok(()) => {
+                    self.accepted_seq = *seq;
+                    self.needs_flush = true;
+                }
+                Err(PtyInputError::Closed) => {
+                    // The barrier reports the worker's original terminal error.
+                    self.needs_flush = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
 struct PtyInputController {
     config: PtyInputConfig,
     active_target: Option<(String, u64)>,
@@ -236,6 +293,7 @@ struct TerminalMount {
 struct PassthroughRouter {
     input: Rc<RefCell<PtyInputController>>,
     input_mode: Signal<InputMode>,
+    paste_epoch: Signal<u64>,
     text_input_focused: Signal<bool>,
     inspected_ticket: Signal<Option<String>>,
     drawer_view: Signal<DrawerView>,
@@ -245,6 +303,9 @@ struct PassthroughRouter {
     terminal_element: Signal<Option<TerminalMount>>,
     input_error: Signal<Option<String>>,
     focus_workspace: Callback<()>,
+    bindings: Rc<TerminalKeybindings>,
+    clipboard: ClipboardService,
+    selection_reader: SelectionReader,
 }
 
 impl PassthroughRouter {
@@ -355,6 +416,7 @@ impl PassthroughRouter {
         drop(input);
         self.clear_input_error();
         self.text_input_focused.set(false);
+        *self.paste_epoch.write() += 1;
         self.input_mode.set(InputMode::PtyPassthrough);
         if move_focus {
             self.focus_terminal();
@@ -413,11 +475,107 @@ impl PassthroughRouter {
         }
     }
 
-    fn send(&mut self, bytes: Vec<u8>) {
-        let (seq, result) = {
+    fn active_target(&mut self, expected: Option<(&str, u64)>) -> Option<(String, u64)> {
+        self.reconcile();
+        if *self.input_mode.peek() != InputMode::PtyPassthrough {
+            return None;
+        }
+        self.input
+            .borrow()
+            .active_target
+            .as_ref()
+            .filter(|(id, generation)| {
+                expected.is_none_or(|target| target == (id.as_str(), *generation))
+            })
+            .cloned()
+    }
+
+    fn send_paste_text(&mut self, expected: Option<(&str, u64)>, text: &str) {
+        if self.active_target(expected).is_some() {
+            self.send_chunks(normalize_and_chunk_paste(text, MAX_PTY_INPUT_BYTES));
+        }
+    }
+
+    fn paste_from_clipboard(&mut self, expected: Option<(&str, u64)>) {
+        let Some((id, generation)) = self.active_target(expected) else {
+            return;
+        };
+        let target = Some((id.as_str(), generation));
+        match self.clipboard.read_text() {
+            Ok(Some(text)) => self.send_paste_text(target, &text),
+            Err(error) if self.active_target(target).is_some() => {
+                self.report_clipboard_error(error)
+            }
+            _ => {}
+        }
+    }
+
+    fn copy_selection(&mut self) {
+        let Some((id, generation)) = self.active_target(None) else {
+            return;
+        };
+        let mut router = self.clone();
+        spawn(async move {
+            let target = Some((id.as_str(), generation));
+            if router.active_target(target).is_some()
+                && let Some(text) = router.selection_reader.read_selection().await
+                && !text.is_empty()
+                && router.active_target(target).is_some()
+                && let Err(error) = router.clipboard.write_text(&text)
+            {
+                router.report_clipboard_error(error);
+            }
+        });
+    }
+
+    fn route_dom_paste(
+        &mut self,
+        id: &str,
+        generation: u64,
+        epoch: u64,
+        request: DomPasteRequest,
+    ) -> DomPasteStatus {
+        if epoch != *self.paste_epoch.peek() || self.active_target(Some((id, generation))).is_none()
+        {
+            return DomPasteStatus::Obsolete;
+        }
+        match request {
+            DomPasteRequest::Payload(bytes) => {
+                let Ok(text) = String::from_utf8(bytes) else {
+                    return DomPasteStatus::Invalid;
+                };
+                if text.is_empty() {
+                    return DomPasteStatus::Invalid;
+                }
+                self.send_chunks(normalize_and_chunk_paste(&text, MAX_PTY_INPUT_BYTES));
+            }
+            DomPasteRequest::DeliveryFailed => {
+                self.report_input_error("Terminal paste could not be delivered.".into());
+            }
+        }
+        DomPasteStatus::Accepted
+    }
+
+    fn report_clipboard_error(&mut self, error: ClipboardError) {
+        self.report_input_error(error.to_string());
+    }
+
+    fn report_input_error(&mut self, message: String) {
+        let seq = {
             let mut input = self.input.borrow_mut();
             input.attempt_seq += 1;
-            let seq = input.attempt_seq;
+            input.attempt_seq
+        };
+        self.report_delivery(seq, Err(DispatchErrorPolicy::KeepPassthrough(message)));
+    }
+
+    fn send_chunks(&mut self, chunks: impl IntoIterator<Item = Vec<u8>>) {
+        let mut chunks = chunks.into_iter().peekable();
+        if chunks.peek().is_none() {
+            return;
+        }
+        let (seq, result) = {
+            let mut input = self.input.borrow_mut();
             let Some((ticket_id, connection_generation)) = input.active_target.clone() else {
                 return;
             };
@@ -426,22 +584,21 @@ impl PassthroughRouter {
                 ticket_id,
                 connection_generation,
             };
-            let result = input.worker_for(target).and_then(|worker| {
-                let result = worker.dispatcher.try_enqueue(bytes);
-                if result.is_ok() {
-                    worker.accepted_seq = seq;
-                }
-                if matches!(result, Ok(()) | Err(PtyInputError::Closed)) {
-                    // The barrier also reports the terminal cause if admission closed.
-                    worker.needs_flush = true;
-                    if worker.monitor.is_none() {
+            let mut seq = input.attempt_seq;
+            let result = match input.worker_for(target) {
+                Ok(worker) => {
+                    let result = worker.admit_chunks(chunks, &mut seq);
+                    if worker.needs_flush && worker.monitor.is_none() {
                         worker.monitor = Some(spawn(self.clone().monitor_delivery()));
                     }
-                    Ok(())
-                } else {
                     result
                 }
-            });
+                Err(error) => {
+                    seq += 1;
+                    Err(error)
+                }
+            };
+            input.attempt_seq = seq;
             (seq, result)
         };
         if let Err(error) = result {
@@ -498,11 +655,12 @@ impl PassthroughRouter {
 
         event.stop_propagation();
         self.reconcile();
-        let action = evaluate_passthrough_key(
+        let action = evaluate_passthrough_key_with_bindings(
             &event.key(),
             event.modifiers(),
             event.is_composing(),
             event.is_auto_repeating(),
+            &self.bindings,
         );
         if action == PassthroughKeyAction::Composing {
             return true;
@@ -511,12 +669,20 @@ impl PassthroughRouter {
         if *self.input_mode.peek() == InputMode::PtyPassthrough {
             match action {
                 PassthroughKeyAction::ExitPassthrough => self.exit_intentionally(),
-                PassthroughKeyAction::ForwardBytes(bytes) => self.send(bytes),
+                PassthroughKeyAction::Paste => self.paste_from_clipboard(None),
+                PassthroughKeyAction::Copy => self.copy_selection(),
+                PassthroughKeyAction::ForwardBytes(bytes) => self.send_chunks([bytes]),
                 PassthroughKeyAction::Composing | PassthroughKeyAction::Swallow => {}
             }
         }
         true
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct TerminalPasteDispatcher {
+    pub epoch: ReadSignal<u64>,
+    pub request: Callback<(String, u64, u64, DomPasteRequest), DomPasteStatus>,
 }
 
 #[derive(Clone, Copy)]
@@ -528,6 +694,8 @@ pub(crate) struct PassthroughBindings {
     pub exit_intentionally: Callback<()>,
     pub keydown: Callback<KeyboardEvent, bool>,
     pub mounted: Callback<(String, u64, MountedEvent)>,
+    pub paste_from_dom: TerminalPasteDispatcher,
+    pub paste_from_context_menu: Callback<(String, u64)>,
 }
 
 pub(crate) fn use_passthrough_router(
@@ -540,10 +708,12 @@ pub(crate) fn use_passthrough_router(
     focus_workspace: Callback<()>,
 ) -> PassthroughBindings {
     let input_error = use_signal(|| None);
+    let paste_epoch = use_signal(|| 0);
     let mut terminal_element = use_signal(|| None);
     let router = PassthroughRouter {
         input: use_input_controller(),
         input_mode,
+        paste_epoch,
         text_input_focused,
         inspected_ticket,
         drawer_view,
@@ -553,6 +723,9 @@ pub(crate) fn use_passthrough_router(
         terminal_element,
         input_error,
         focus_workspace,
+        bindings: use_context(),
+        clipboard: try_use_context().unwrap_or_else(ClipboardService::native),
+        selection_reader: try_use_context().unwrap_or_else(SelectionReader::native),
     };
     let reconcile = use_target_reconciliation(&router);
 
@@ -573,6 +746,21 @@ pub(crate) fn use_passthrough_router(
                 if *input_mode.peek() == InputMode::PtyPassthrough {
                     router.exit_intentionally();
                 }
+            }
+        }),
+        paste_from_dom: TerminalPasteDispatcher {
+            epoch: paste_epoch.into(),
+            request: use_callback({
+                let mut router = router.clone();
+                move |(id, generation, epoch, request): (String, _, _, _)| {
+                    router.route_dom_paste(&id, generation, epoch, request)
+                }
+            }),
+        },
+        paste_from_context_menu: use_callback({
+            let mut router = router.clone();
+            move |(id, generation): (String, u64)| {
+                router.paste_from_clipboard(Some((&id, generation)))
             }
         }),
         keydown: use_callback({
@@ -668,6 +856,9 @@ pub fn DrawerTerminalBody(
     on_canvas_mounted: EventHandler<MountedEvent>,
     on_canvas_activate: EventHandler<()>,
     on_canvas_keydown: EventHandler<KeyboardEvent>,
+    #[props(default)] paste_epoch: u64,
+    #[props(default)] on_canvas_paste: Option<Callback<(u64, DomPasteRequest), DomPasteStatus>>,
+    #[props(default)] on_canvas_context_paste: Option<EventHandler<()>>,
 ) -> Element {
     let active = mode == InputMode::PtyPassthrough;
     let pane_class = if active {
@@ -705,6 +896,10 @@ pub fn DrawerTerminalBody(
                             on_click: Some(EventHandler::new(move |_| on_canvas_activate.call(()))),
                             on_focus: Some(EventHandler::new(move |_| on_canvas_activate.call(()))),
                             on_keydown: Some(on_canvas_keydown),
+                            passthrough_active: active,
+                            paste_epoch,
+                            on_dom_paste: on_canvas_paste,
+                            on_context_paste: on_canvas_context_paste,
                         }
                     }
                 }
