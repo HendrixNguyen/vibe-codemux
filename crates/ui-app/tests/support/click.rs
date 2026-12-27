@@ -2,7 +2,7 @@ use std::any::Any;
 use std::rc::Rc;
 
 use dioxus::core::{ElementId, Event, VirtualDom};
-use dioxus::html::geometry::{ClientPoint, ElementPoint, PagePoint, ScreenPoint};
+use dioxus::html::geometry::{ClientPoint, ElementPoint, PagePoint, PixelsSize, ScreenPoint};
 use dioxus::html::input_data::{MouseButton, MouseButtonSet};
 use dioxus::html::*;
 
@@ -63,6 +63,10 @@ impl HtmlEventConverter for TestEventConverter {
         FocusData::new(TestFocus)
     }
 
+    fn convert_resize_data(&self, data: &PlatformEventData) -> ResizeData {
+        ResizeData::new(*data.downcast::<ResizeMeasurements>().unwrap())
+    }
+
     unused_events! {
         convert_animation_data -> AnimationData,
         convert_cancel_data -> CancelData,
@@ -72,7 +76,6 @@ impl HtmlEventConverter for TestEventConverter {
         convert_image_data -> ImageData,
         convert_media_data -> MediaData,
         convert_pointer_data -> PointerData,
-        convert_resize_data -> ResizeData,
         convert_scroll_data -> ScrollData,
         convert_selection_data -> SelectionData,
         convert_toggle_data -> ToggleData,
@@ -193,4 +196,38 @@ impl HasFocusData for TestFocus {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+#[derive(Clone, Copy)]
+struct ResizeMeasurements {
+    content: Option<PixelsSize>,
+    border: PixelsSize,
+}
+
+impl HasResizeData for ResizeMeasurements {
+    fn get_content_box_size(&self) -> ResizeResult<PixelsSize> {
+        self.content.ok_or(ResizeError::NotSupported)
+    }
+
+    fn get_border_box_size(&self) -> ResizeResult<PixelsSize> {
+        Ok(self.border)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[allow(dead_code)]
+pub fn resize_event(
+    dom: &VirtualDom,
+    grid: ElementId,
+    content: Option<(f64, f64)>,
+    border: (f64, f64),
+) {
+    let measurements = ResizeMeasurements {
+        content: content.map(|(w, h)| PixelsSize::new(w, h)),
+        border: PixelsSize::new(border.0, border.1),
+    };
+    dispatch(dom, grid, "resize", measurements, false);
 }

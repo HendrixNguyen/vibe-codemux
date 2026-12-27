@@ -1,12 +1,10 @@
 use std::{
-    any::Any,
     cell::RefCell,
     collections::BTreeMap,
     ffi::OsString,
     future::Future,
     io,
     rc::Rc,
-    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -18,7 +16,7 @@ use dioxus::{
     core::{
         AttributeValue, DynamicNode, ElementId, Mutation, TemplateAttribute, TemplateNode, VNode,
     },
-    html::{self, geometry::PixelsSize},
+    html,
     prelude::*,
 };
 use tokio::{
@@ -47,7 +45,6 @@ const TICKET: &str = "T-33";
 const OK: ControlReply = ControlReply::Ok { ticket_id: None };
 const FULL: (u16, u16) = (40, 120);
 const NO_CONNECTION: Duration = Duration::from_millis(100);
-static EVENT_CONVERTER: Mutex<()> = Mutex::new(());
 
 fn plain(text: impl Into<String>) -> StyledRun {
     StyledRun {
@@ -433,7 +430,6 @@ fn tc_33_06_accessible_focus_target_forwards_events() {
     let section = listener(&edits, "click");
     assert_eq!(section, listener(&edits, "keydown"));
     assert_ne!(section, listener(&edits, "resize"));
-    let _converter = EVENT_CONVERTER.lock().unwrap();
     click::click(&dom, section);
     click::dispatch(&dom, section, "keydown", html::Key::ArrowUp, true);
     assert_eq!(
@@ -656,95 +652,15 @@ fn tc_33_12_grid_respects_cell_cap_and_preserves_proportions() {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ResizeMeasurements {
-    content: Option<PixelsSize>,
-    border: PixelsSize,
-}
-
-impl html::HasResizeData for ResizeMeasurements {
-    fn get_content_box_size(&self) -> html::ResizeResult<PixelsSize> {
-        self.content.ok_or(html::ResizeError::NotSupported)
-    }
-
-    fn get_border_box_size(&self) -> html::ResizeResult<PixelsSize> {
-        Ok(self.border)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-struct ResizeEventConverter;
-
-macro_rules! unsupported_events {
-    ($($convert:ident -> $data:ident),+ $(,)?) => {
-        $(
-            fn $convert(&self, _: &html::PlatformEventData) -> html::$data {
-                unreachable!("only resize is supported by this fixture")
-            }
-        )+
-    };
-}
-
-impl html::HtmlEventConverter for ResizeEventConverter {
-    fn convert_resize_data(&self, data: &html::PlatformEventData) -> html::ResizeData {
-        html::ResizeData::new(*data.downcast::<ResizeMeasurements>().unwrap())
-    }
-
-    unsupported_events! {
-        convert_animation_data -> AnimationData,
-        convert_cancel_data -> CancelData,
-        convert_clipboard_data -> ClipboardData,
-        convert_composition_data -> CompositionData,
-        convert_drag_data -> DragData,
-        convert_focus_data -> FocusData,
-        convert_form_data -> FormData,
-        convert_image_data -> ImageData,
-        convert_keyboard_data -> KeyboardData,
-        convert_media_data -> MediaData,
-        convert_mounted_data -> MountedData,
-        convert_mouse_data -> MouseData,
-        convert_pointer_data -> PointerData,
-        convert_scroll_data -> ScrollData,
-        convert_selection_data -> SelectionData,
-        convert_toggle_data -> ToggleData,
-        convert_touch_data -> TouchData,
-        convert_transition_data -> TransitionData,
-        convert_visible_data -> VisibleData,
-        convert_wheel_data -> WheelData,
-    }
-}
-
-fn resize_event(
-    dom: &VirtualDom,
-    grid: ElementId,
-    content: Option<(f64, f64)>,
-    border: (f64, f64),
-) {
-    let _converter = EVENT_CONVERTER.lock().unwrap();
-    html::set_event_converter(Box::new(ResizeEventConverter));
-    let measurements = ResizeMeasurements {
-        content: content.map(|(w, h)| PixelsSize::new(w, h)),
-        border: PixelsSize::new(border.0, border.1),
-    };
-    let event = dioxus::core::Event::new(
-        Rc::new(html::PlatformEventData::new(Box::new(measurements))),
-        false,
-    );
-    dom.runtime().handle_event("resize", event.into_any(), grid);
-}
-
 #[tokio::test]
 async fn tc_33_13_content_box_fallback_and_ticket_switch() {
     let (mut dom, probe) = fixture(None, OsString::new());
     let grid = listener(&dom.rebuild_to_vec().edits, "resize");
-    resize_event(&dom, grid, Some((0.0, 0.0)), (800.0, 480.0));
+    click::resize_event(&dom, grid, Some((0.0, 0.0)), (800.0, 480.0));
     assert!(probe.events.borrow().is_empty());
-    resize_event(&dom, grid, Some((800.0, 480.0)), (1000.0, 600.0));
-    resize_event(&dom, grid, Some((809.0, 499.0)), (1000.0, 600.0));
-    resize_event(&dom, grid, None, (1000.0, 600.0));
+    click::resize_event(&dom, grid, Some((800.0, 480.0)), (1000.0, 600.0));
+    click::resize_event(&dom, grid, Some((809.0, 499.0)), (1000.0, 600.0));
+    click::resize_event(&dom, grid, None, (1000.0, 600.0));
     assert_eq!(
         *probe.events.borrow(),
         [
@@ -758,12 +674,12 @@ async fn tc_33_13_content_box_fallback_and_ticket_switch() {
     let grid = listener(&dom.rebuild_to_vec().edits, "resize");
     ipc.no_connection().await;
 
-    resize_event(&dom, grid, Some((800.0, 480.0)), (1000.0, 600.0));
+    click::resize_event(&dom, grid, Some((800.0, 480.0)), (1000.0, 600.0));
     ipc.acknowledge(TICKET, (24, 80)).await;
-    resize_event(&dom, grid, Some((809.0, 499.0)), (1000.0, 600.0));
+    click::resize_event(&dom, grid, Some((809.0, 499.0)), (1000.0, 600.0));
     ipc.no_connection().await;
 
-    resize_event(&dom, grid, None, (1000.0, 600.0));
+    click::resize_event(&dom, grid, None, (1000.0, 600.0));
     ipc.acknowledge(TICKET, (30, 100)).await;
 
     let mut signals = probe.signals.borrow().unwrap();
@@ -1436,12 +1352,7 @@ while (-not [IO.File]::Exists((Join-Path $PSScriptRoot 'release'))) {
 #[test]
 fn tc_33_21_compiled_css_preserves_ticket_animation_and_covers_canvas() {
     let css = css::FLEET_CSS;
-    assert!(css.contains("@media (prefers-reduced-motion:no-preference){.ticket-lane-item{animation:ticket-lane-enter .16s ease-out}}"));
-    let lane = css.find("@keyframes ticket-lane-enter").unwrap();
-    let blink = css.find("@media (prefers-reduced-motion:no-preference){.terminal-cursor{animation:terminal-cursor-blink 1.1s step-end infinite}}").unwrap();
-    let keyframes = css.find("@keyframes terminal-cursor-blink").unwrap();
-    assert!(lane < blink && blink < keyframes);
-    assert_eq!(css.matches("animation:terminal-cursor-blink").count(), 1);
+    css::assert_terminal_animations();
 
     for class in [
         TERMINAL_CANVAS_CLASS,

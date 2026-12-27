@@ -41,6 +41,24 @@ pub struct TestServer {
 }
 
 impl TestServer {
+    #[allow(dead_code)]
+    pub async fn next_request(&mut self) -> RoutedRequest {
+        timeout(DEADLINE, self.requests.recv())
+            .await
+            .expect("expected a control request")
+            .expect("control server is running")
+    }
+
+    #[allow(dead_code)]
+    pub async fn assert_quiet(&mut self) {
+        assert!(
+            timeout(Duration::from_millis(120), self.requests.recv())
+                .await
+                .is_err(),
+            "unexpected control request"
+        );
+    }
+
     /// Stop the daemon and check that the subscriber sent no control requests.
     pub async fn shutdown(mut self) {
         self.stop.send(()).unwrap();

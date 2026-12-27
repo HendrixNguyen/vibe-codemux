@@ -12,6 +12,8 @@ use crate::ticket_navigation::stop_activation_keydown;
 pub const TOP_HEADER_CLASS: &str =
     "flex h-12 shrink-0 items-center gap-3 border-b border-zinc-800 bg-zinc-900/90 px-4";
 pub const STATUS_FOOTER_CLASS: &str = "flex h-7 shrink-0 items-center gap-4 border-t border-zinc-800 bg-zinc-900/90 px-4 text-xs text-zinc-400";
+pub const FOOTER_MODE_CLASS: &str = "font-medium text-zinc-300";
+pub const FOOTER_PASSTHROUGH_MODE_CLASS: &str = "rounded border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 font-mono font-medium text-emerald-300";
 pub const NEW_TICKET_BUTTON_CLASS: &str = "shrink-0 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50";
 pub const START_DAEMON_BUTTON_CLASS: &str = "shrink-0 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-800 focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50";
 pub const DAEMON_STATUS_CLASS: &str = "shrink-0 border-b border-zinc-800 px-4 py-2 text-xs";
@@ -35,6 +37,8 @@ pub enum InputMode {
     Normal,
     /// A modal dialog holds focus and suppresses global board hotkeys.
     ModalOpen,
+    /// The inspected terminal receives keystrokes instead of global shortcuts.
+    PtyPassthrough,
 }
 
 impl InputMode {
@@ -42,6 +46,7 @@ impl InputMode {
         match self {
             Self::Normal => "Normal mode",
             Self::ModalOpen => "Modal open",
+            Self::PtyPassthrough => "PASSTHROUGH PTY MODE",
         }
     }
 }
@@ -63,6 +68,7 @@ pub fn footer_hints(
             hints
         }
         InputMode::ModalOpen => vec![("Esc", "Close")],
+        InputMode::PtyPassthrough => vec![("Ctrl+\\", "Exit"), ("Ctrl+Space", "Exit")],
     }
 }
 
@@ -366,9 +372,13 @@ fn ProjectSwitcher(
 
 #[component]
 pub fn StatusFooterBar(mode: InputMode, can_navigate: bool, can_create: bool) -> Element {
+    let mode_class = match mode {
+        InputMode::PtyPassthrough => FOOTER_PASSTHROUGH_MODE_CLASS,
+        _ => FOOTER_MODE_CLASS,
+    };
     rsx! {
         footer { class: "{STATUS_FOOTER_CLASS}",
-            span { class: "font-medium text-zinc-300", "{mode.label()}" }
+            span { class: "{mode_class}", "{mode.label()}" }
             for (keys, action) in footer_hints(mode, can_navigate, can_create) {
                 span {
                     kbd { class: "font-mono", "{keys}" }

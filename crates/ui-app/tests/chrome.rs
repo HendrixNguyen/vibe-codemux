@@ -20,9 +20,10 @@ use tokio::time::{sleep, timeout};
 use ui_app::chrome::{
     CONNECTED_COLOR_CLASS, CONNECTION_DOT_CLASS, CONNECTION_PILL_CLASS, DAEMON_ERROR_CLASS,
     DAEMON_STATUS_CLASS, DISCONNECTED_COLOR_CLASS, DaemonConnectionPill, DaemonConnectionPillProps,
-    InputMode, NEW_TICKET_BUTTON_CLASS, RepositoryLabel, START_DAEMON_BUTTON_CLASS,
-    STATUS_FOOTER_CLASS, StatusFooterBar, StatusFooterBarProps, TOP_HEADER_CLASS, TopCommandHeader,
-    TopCommandHeaderProps, WORKTREE_COUNT_CLASS, footer_hints, worktree_count_label,
+    FOOTER_MODE_CLASS, FOOTER_PASSTHROUGH_MODE_CLASS, InputMode, NEW_TICKET_BUTTON_CLASS,
+    RepositoryLabel, START_DAEMON_BUTTON_CLASS, STATUS_FOOTER_CLASS, StatusFooterBar,
+    StatusFooterBarProps, TOP_HEADER_CLASS, TopCommandHeader, TopCommandHeaderProps,
+    WORKTREE_COUNT_CLASS, footer_hints, worktree_count_label,
 };
 use ui_app::daemon_launch::{DaemonLaunchError, DaemonLaunchState};
 use ui_app::fleet_state::FleetUiState;
@@ -541,9 +542,23 @@ fn status_footer_switches_hints_by_input_mode_and_capabilities() {
             "Modal open",
             &[("Esc", "Close")],
         ),
+        (
+            InputMode::PtyPassthrough,
+            true,
+            true,
+            "PASSTHROUGH PTY MODE",
+            &[("Ctrl+\\", "Exit"), ("Ctrl+Space", "Exit")],
+        ),
+        (
+            InputMode::PtyPassthrough,
+            false,
+            false,
+            "PASSTHROUGH PTY MODE",
+            &[("Ctrl+\\", "Exit"), ("Ctrl+Space", "Exit")],
+        ),
     ] {
         assert_eq!(footer_hints(mode, can_navigate, can_create), hints);
-        let (_, texts) = render(VirtualDom::new_with_props(
+        let (classes, texts) = render(VirtualDom::new_with_props(
             StatusFooterBar,
             StatusFooterBarProps {
                 mode,
@@ -559,6 +574,12 @@ fn status_footer_switches_hints_by_input_mode_and_capabilities() {
             )
             .collect::<Vec<_>>();
         assert_texts(texts, expected);
+        assert!(classes.iter().any(|class| class
+            == if mode == InputMode::PtyPassthrough {
+                FOOTER_PASSTHROUGH_MODE_CLASS
+            } else {
+                FOOTER_MODE_CLASS
+            }));
     }
 }
 
@@ -567,6 +588,8 @@ fn fleet_css_covers_all_chrome_classes() {
     let classes = [
         TOP_HEADER_CLASS,
         STATUS_FOOTER_CLASS,
+        FOOTER_MODE_CLASS,
+        FOOTER_PASSTHROUGH_MODE_CLASS,
         NEW_TICKET_BUTTON_CLASS,
         CONNECTED_COLOR_CLASS,
         DISCONNECTED_COLOR_CLASS,

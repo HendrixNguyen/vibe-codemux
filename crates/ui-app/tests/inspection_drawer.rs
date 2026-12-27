@@ -5,43 +5,36 @@ mod events;
 #[path = "support/ipc.rs"]
 mod ipc;
 
+#[path = "support/inspection.rs"]
+mod fixture;
+
 use std::{
-    any::Any,
-    cell::Cell,
     ffi::{OsStr, OsString},
-    future::Future,
     io::{self, ErrorKind},
-    pin::Pin,
-    rc::Rc,
     time::Duration,
 };
 
-use core_protocol::{TaskTicket, TicketLane, ViewportCodec, Vt100Snapshot};
+use core_protocol::{TaskTicket, ViewportCodec, Vt100Snapshot};
 use daemon::local_ipc::viewport::{ViewportInput, ViewportRegistry, ViewportServer};
 use dioxus::{
-    core::{
-        AttributeValue, DynamicNode, ElementId, ScopeId, TemplateAttribute, TemplateNode, VNode,
-    },
-    events::{HasKeyboardData, MountedResult, RenderedElementBacking},
+    core::{ElementId, ScopeId},
     prelude::*,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     sync::oneshot,
     task::JoinHandle,
     time::{sleep, timeout},
 };
 use ui_app::{
-    App, ControlEndpoint,
     badges::LaneBadgeKind,
     chrome::{InputMode, NEW_TICKET_BUTTON_CLASS},
-    fleet_state::FleetUiState,
     inspection_drawer::{
         DRAWER_CLOSE_BUTTON_CLASS, DRAWER_DIFF_PLACEHOLDER_CLASS, DRAWER_FOOTER_CLASS,
         DRAWER_MODE_BADGE_CLASS, DRAWER_PANES_SINGLE_CLASS, DRAWER_PANES_SPLIT_CLASS,
-        DRAWER_PLACEHOLDER_PANE_CLASS, DRAWER_SHELL_CLASS, DRAWER_TOOLBAR_CLASS,
-        DRAWER_VIEW_GROUP_CLASS, DRAWER_VIEW_TAB_CLASS, DrawerKeyAction, DrawerView,
-        InspectionContext, InspectionDrawer, evaluate_drawer_key, worktree_display,
+        DRAWER_PASSTHROUGH_BADGE_CLASS, DRAWER_PLACEHOLDER_PANE_CLASS, DRAWER_SHELL_CLASS,
+        DRAWER_TOOLBAR_CLASS, DRAWER_VIEW_GROUP_CLASS, DRAWER_VIEW_TAB_CLASS, DrawerKeyAction,
+        DrawerView, InspectionDrawer, evaluate_drawer_key, worktree_display,
     },
     shell::{WORKSPACE_CLOSED_CLASS, WORKSPACE_SPLIT_CLASS},
     ticket_board::BOARD_SCROLL_CLASS,
@@ -52,16 +45,13 @@ use ui_app::{
     },
 };
 
-use ipc::{
-    DEADLINE, TestServer, private_endpoint, project_event, project_info, start_server, ticket,
-};
+use fixture::*;
+use ipc::{DEADLINE, private_endpoint, project_event, project_info, start_server};
 
-#[cfg(windows)]
-use tokio::net::windows::named_pipe::{
-    ClientOptions, NamedPipeClient as Client, NamedPipeServer, ServerOptions,
-};
 #[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream as Client};
+use tokio::net::UnixStream as Client;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient as Client};
 
 const FIRST: &str = "T-001";
 const SECOND: &str = "T-002";
@@ -69,13 +59,41 @@ const SLOT_DEADLINE: Duration = Duration::from_secs(1);
 const QUIET_WINDOW: Duration = Duration::from_millis(300);
 const EMPTY_FRAME: [u8; 10] = [0, 0, 0, 6, 0, 0, 0, 0, 0, 0];
 
-fn working_ticket(number: usize) -> TaskTicket {
-    ticket(
-        number,
-        TicketLane::Working {
-            activity_summary: None,
-        },
-    )
+struct RunningViewport {
+    registry: ViewportRegistry,
+    stop: oneshot::Sender<()>,
+    worker: JoinHandle<io::Result<()>>,
+}
+
+impl RunningViewport {
+    fn start(endpoint: &OsStr) -> Self {
+        let server = ViewportServer::bind(endpoint).unwrap();
+        let registry = server.registry();
+        let (stop, stopped) = oneshot::channel();
+        let worker = tokio::spawn(server.run(async {
+            let _ = stopped.await;
+        }));
+        Self {
+            registry,
+            stop,
+            worker,
+        }
+    }
+
+    fn register(&self, id: &str, text: &str) -> ViewportInput {
+        let input = self.registry.register(id, 4, 80).unwrap();
+        input.feed(text.as_bytes()).unwrap();
+        input
+    }
+
+    async fn shutdown(self) {
+        self.stop.send(()).unwrap();
+        timeout(DEADLINE, self.worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 }
 
 async fn connect_client(endpoint: &OsStr) -> Client {
@@ -117,94 +135,6 @@ async fn raw_subscriber(endpoint: &OsStr, id: &str) -> Client {
     client
 }
 
-struct RunningViewport {
-    registry: ViewportRegistry,
-    stop: oneshot::Sender<()>,
-    worker: JoinHandle<io::Result<()>>,
-}
-
-impl RunningViewport {
-    fn start(endpoint: &OsStr) -> Self {
-        let server = ViewportServer::bind(endpoint).unwrap();
-        let registry = server.registry();
-        let (stop, stopped) = oneshot::channel();
-        let worker = tokio::spawn(server.run(async {
-            let _ = stopped.await;
-        }));
-        Self {
-            registry,
-            stop,
-            worker,
-        }
-    }
-
-    fn register(&self, id: &str, text: &str) -> ViewportInput {
-        let input = self.registry.register(id, 4, 80).unwrap();
-        input.feed(text.as_bytes()).unwrap();
-        input
-    }
-
-    async fn shutdown(self) {
-        self.stop.send(()).unwrap();
-        timeout(DEADLINE, self.worker)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-}
-
-struct MockViewport {
-    #[cfg(unix)]
-    listener: UnixListener,
-    #[cfg(windows)]
-    endpoint: OsString,
-    #[cfg(windows)]
-    listener: NamedPipeServer,
-}
-
-impl MockViewport {
-    fn bind(control_endpoint: &OsStr) -> Self {
-        let endpoint = viewport_endpoint(control_endpoint);
-        #[cfg(unix)]
-        let listener = UnixListener::bind(&endpoint).unwrap();
-        #[cfg(windows)]
-        let listener = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&endpoint)
-            .unwrap();
-        Self {
-            #[cfg(windows)]
-            endpoint,
-            listener,
-        }
-    }
-
-    async fn accept(&mut self) -> impl AsyncRead + AsyncWrite + Unpin + use<> {
-        #[cfg(unix)]
-        {
-            self.listener.accept().await.unwrap().0
-        }
-        #[cfg(windows)]
-        {
-            self.listener.connect().await.unwrap();
-            let next = ServerOptions::new().create(&self.endpoint).unwrap();
-            std::mem::replace(&mut self.listener, next)
-        }
-    }
-
-    async fn subscriber(&mut self, id: &str) -> impl AsyncRead + AsyncWrite + Unpin + use<> {
-        let mut client = BufReader::new(timeout(DEADLINE, self.accept()).await.unwrap());
-        let mut handshake = String::new();
-        timeout(DEADLINE, client.read_line(&mut handshake))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(handshake, format!("{id}\n"));
-        client
-    }
-}
-
 async fn stream_frame(
     subscription: &mut ViewportSubscription,
     ready: impl Fn(&ViewportStreamFrame) -> bool,
@@ -223,329 +153,6 @@ async fn stream_frame(
     })
     .await
     .expect("viewport frame deadline exceeded")
-}
-
-fn snapshot_text(snapshot: Option<&Vt100Snapshot>) -> String {
-    snapshot
-        .into_iter()
-        .flat_map(|frame| frame.rows.iter().flatten())
-        .map(|run| run.text.as_str())
-        .collect::<String>()
-        .trim_end()
-        .to_owned()
-}
-
-fn flush(dom: &mut VirtualDom) {
-    dom.render_immediate_to_vec();
-    dom.render_immediate_to_vec();
-}
-
-async fn with_dom_work<T>(dom: &mut VirtualDom, future: impl Future<Output = T>) -> T {
-    tokio::pin!(future);
-    loop {
-        tokio::select! {
-            result = &mut future => return result,
-            () = dom.wait_for_work() => flush(dom),
-        }
-    }
-}
-
-async fn render_until(dom: &mut VirtualDom, ready: impl Fn(&VirtualDom) -> bool) {
-    timeout(DEADLINE, async {
-        flush(dom);
-        while !ready(dom) {
-            // Context signals may change after the components that render them unmount.
-            tokio::select! {
-                () = dom.wait_for_work() => {}
-                () = sleep(Duration::from_millis(5)) => {}
-            }
-            flush(dom);
-        }
-    })
-    .await
-    .expect("App did not reach the expected viewport state");
-}
-
-#[derive(Clone, Copy)]
-struct DomNode<'a> {
-    vnode: &'a VNode,
-    node: &'a TemplateNode,
-}
-
-impl<'a> DomNode<'a> {
-    fn attr(self, name: &str) -> Option<&'a str> {
-        let TemplateNode::Element { attrs, .. } = self.node else {
-            return None;
-        };
-        attrs.iter().find_map(|attr| match attr {
-            TemplateAttribute::Static {
-                name: key, value, ..
-            } if name == *key => Some(*value),
-            TemplateAttribute::Dynamic { id } => {
-                self.vnode.dynamic_attrs[*id]
-                    .iter()
-                    .find_map(|attr| match &attr.value {
-                        AttributeValue::Text(value) if name == attr.name => Some(value.as_str()),
-                        _ => None,
-                    })
-            }
-            _ => None,
-        })
-    }
-
-    fn element_id(self, dom: &VirtualDom) -> ElementId {
-        let TemplateNode::Element { attrs, .. } = self.node else {
-            panic!("expected element")
-        };
-        attrs
-            .iter()
-            .find_map(|attr| match attr {
-                TemplateAttribute::Dynamic { id } => self.vnode.mounted_dynamic_attribute(*id, dom),
-                _ => None,
-            })
-            .expect("expected a mounted element with a dynamic attribute")
-    }
-
-    fn text(self) -> Option<&'a str> {
-        match self.node {
-            TemplateNode::Text { text } => Some(text),
-            TemplateNode::Dynamic { id } => match &self.vnode.dynamic_nodes[*id] {
-                DynamicNode::Text(text) => Some(&text.value),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn find(self, dom: &'a VirtualDom, matches: &impl Fn(Self) -> bool) -> Option<Self> {
-        if matches(self) {
-            return Some(self);
-        }
-        match self.node {
-            TemplateNode::Element { children, .. } => children
-                .iter()
-                .find_map(|node| Self { node, ..self }.find(dom, matches)),
-            TemplateNode::Dynamic { id } => match &self.vnode.dynamic_nodes[*id] {
-                DynamicNode::Component(child) => {
-                    let scope = child.mounted_scope(*id, self.vnode, dom)?;
-                    find_in_vnode(scope.root_node(), dom, matches)
-                }
-                DynamicNode::Fragment(children) => children
-                    .iter()
-                    .find_map(|child| find_in_vnode(child, dom, matches)),
-                _ => None,
-            },
-            TemplateNode::Text { .. } => None,
-        }
-    }
-}
-
-fn find_in_vnode<'a>(
-    vnode: &'a VNode,
-    dom: &'a VirtualDom,
-    matches: &impl Fn(DomNode<'a>) -> bool,
-) -> Option<DomNode<'a>> {
-    vnode
-        .template
-        .roots
-        .iter()
-        .find_map(|node| DomNode { node, vnode }.find(dom, matches))
-}
-
-fn find<'a>(dom: &'a VirtualDom, attrs: &[(&str, &str)]) -> Option<DomNode<'a>> {
-    find_in_vnode(dom.base_scope().root_node(), dom, &|node| {
-        attrs
-            .iter()
-            .all(|(name, value)| node.attr(name) == Some(*value))
-    })
-}
-
-fn by_id<'a>(dom: &'a VirtualDom, id: &str) -> DomNode<'a> {
-    find(dom, &[("id", id)]).unwrap_or_else(|| panic!("missing #{id}"))
-}
-
-fn has_text(dom: &VirtualDom, expected: &str) -> bool {
-    find_in_vnode(dom.base_scope().root_node(), dom, &|node| {
-        node.text() == Some(expected)
-    })
-    .is_some()
-}
-
-#[derive(Clone)]
-struct KeyData {
-    key: Key,
-    modifiers: Modifiers,
-    composing: bool,
-    repeating: bool,
-}
-
-impl From<Key> for KeyData {
-    fn from(key: Key) -> Self {
-        Self {
-            key,
-            modifiers: Modifiers::empty(),
-            composing: false,
-            repeating: false,
-        }
-    }
-}
-
-impl ModifiersInteraction for KeyData {
-    fn modifiers(&self) -> Modifiers {
-        self.modifiers
-    }
-}
-
-impl HasKeyboardData for KeyData {
-    fn key(&self) -> Key {
-        self.key.clone()
-    }
-    fn code(&self) -> Code {
-        Code::Unidentified
-    }
-    fn location(&self) -> Location {
-        Location::Standard
-    }
-    fn is_auto_repeating(&self) -> bool {
-        self.repeating
-    }
-    fn is_composing(&self) -> bool {
-        self.composing
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-fn press(dom: &mut VirtualDom, target: ElementId, key: impl Into<KeyData>) -> bool {
-    let data = key.into();
-    let payload: Box<dyn Fn() -> KeyboardData> = Box::new(move || KeyboardData::new(data.clone()));
-    let prevented =
-        !events::dispatch(dom, target, "keydown", payload, true).default_action_enabled();
-    flush(dom);
-    prevented
-}
-
-#[derive(Clone, Default)]
-struct FocusLog(Rc<Cell<usize>>);
-
-impl RenderedElementBacking for FocusLog {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn set_focus(&self, focus: bool) -> Pin<Box<dyn Future<Output = MountedResult<()>>>> {
-        assert!(focus);
-        self.0.set(self.0.get() + 1);
-        Box::pin(async { Ok(()) })
-    }
-}
-
-struct MountedApp {
-    dom: VirtualDom,
-    inspection: InspectionContext,
-    fleet: FleetUiState,
-    workspace: ElementId,
-    focus: FocusLog,
-}
-
-impl MountedApp {
-    fn mount(endpoint: OsString) -> Self {
-        let mut dom = VirtualDom::new(App);
-        dom.provide_root_context(ControlEndpoint(endpoint));
-        dom.rebuild_to_vec();
-        let workspace = by_id(&dom, "workspace-shell").element_id(&dom);
-        let focus = FocusLog::default();
-        let log = focus.clone();
-        let payload: Box<dyn Fn() -> MountedData> = Box::new(move || MountedData::new(log.clone()));
-        events::dispatch(&dom, workspace, "mounted", payload, false);
-        let (inspection, fleet) =
-            dom.in_scope(ScopeId::APP, || (consume_context(), consume_context()));
-        Self {
-            dom,
-            inspection,
-            fleet,
-            workspace,
-            focus,
-        }
-    }
-
-    async fn hydrate(endpoint: &OsStr, project: Option<&str>) -> (Self, TestServer) {
-        let server = start_server(endpoint, |events| {
-            events
-                .publish(project_event(
-                    project.map(|name| project_info(name, "main")),
-                    vec![],
-                    1,
-                ))
-                .unwrap();
-            for number in 1..=2 {
-                events
-                    .publish_current_ticket(working_ticket(number))
-                    .unwrap();
-            }
-        });
-        let mut app = Self::mount(endpoint.to_os_string());
-        let fleet = app.fleet;
-        render_until(&mut app.dom, |dom| {
-            fleet.project_ready()
-                && fleet.tickets.peek().len() == 2
-                && find(dom, &[("type", "button"), ("aria-current", "true")]).is_some()
-        })
-        .await;
-        (app, server)
-    }
-
-    fn row(&self, id: &str) -> ElementId {
-        find(&self.dom, &[("data-ticket-id", id), ("type", "button")])
-            .expect("ticket row")
-            .element_id(&self.dom)
-    }
-
-    fn click(&mut self, target: ElementId) {
-        events::click(&self.dom, target);
-        flush(&mut self.dom);
-    }
-
-    fn click_row(&mut self, id: &str) {
-        self.click(self.row(id));
-    }
-
-    fn key(&mut self, key: Key) -> bool {
-        press(&mut self.dom, self.workspace, key)
-    }
-
-    fn assert_inspected(&self, ticket_id: Option<&str>) {
-        let drawer = find(&self.dom, &[("id", "inspection-drawer")]);
-        assert_eq!(drawer.is_some(), ticket_id.is_some());
-        assert_eq!(
-            self.inspection.inspected_ticket.peek().as_deref(),
-            ticket_id
-        );
-        assert_eq!(
-            by_id(&self.dom, "workspace-shell").attr("class"),
-            Some(if ticket_id.is_some() {
-                WORKSPACE_SPLIT_CLASS
-            } else {
-                WORKSPACE_CLOSED_CLASS
-            })
-        );
-        if let Some(id) = ticket_id {
-            assert_eq!(
-                by_id(&self.dom, "drawer-panes").attr("data-ticket-id"),
-                Some(id)
-            );
-        }
-    }
-
-    async fn wait_for_snapshot(&mut self, text: &str) {
-        let inspection = self.inspection.clone();
-        render_until(&mut self.dom, |_| {
-            *inspection.stream_status.peek() == ViewportStreamStatus::Live
-                && snapshot_text(inspection.snapshot.peek().as_ref()) == text
-        })
-        .await;
-    }
 }
 
 #[test]
@@ -579,7 +186,8 @@ async fn opening_drawer_receives_initial_and_live_frames() {
     app.wait_for_snapshot("first").await;
     input.feed(b"\rsecond-frame").unwrap();
     app.wait_for_snapshot("second-frame").await;
-    assert!(has_text(&app.dom, "Live viewport"));
+    assert!(find(&app.dom, &[("id", "vt100-terminal-canvas")]).is_some());
+    assert!(canvas_has_text(&app.dom, "second-frame"));
 
     drop(app);
     control.shutdown().await;
@@ -1044,7 +652,7 @@ async fn drawer_shortcuts_respect_focus_modifiers_and_other_controls() {
 }
 
 #[component]
-fn DrawerFixture(ticket: TaskTicket, slots: bool) -> Element {
+fn DrawerFixture(ticket: TaskTicket, slots: bool, mode: InputMode) -> Element {
     let snapshot = use_signal(|| None::<Vt100Snapshot>);
     let status = use_signal(|| ViewportStreamStatus::Connecting);
     let mut view = use_signal(DrawerView::default);
@@ -1053,7 +661,7 @@ fn DrawerFixture(ticket: TaskTicket, slots: bool) -> Element {
             ticket_id: ticket.id.clone(),
             ticket: Some(ticket),
             endpoint: OsString::new(),
-            mode: InputMode::Normal,
+            mode,
             snapshot,
             stream_status: status,
             view: view(),
@@ -1066,8 +674,15 @@ fn DrawerFixture(ticket: TaskTicket, slots: bool) -> Element {
     }
 }
 
-fn drawer_fixture(ticket: TaskTicket, slots: bool) -> VirtualDom {
-    let mut dom = VirtualDom::new_with_props(DrawerFixture, DrawerFixtureProps { ticket, slots });
+fn drawer_fixture(ticket: TaskTicket, slots: bool, mode: InputMode) -> VirtualDom {
+    let mut dom = VirtualDom::new_with_props(
+        DrawerFixture,
+        DrawerFixtureProps {
+            ticket,
+            slots,
+            mode,
+        },
+    );
     dom.rebuild_to_vec();
     dom
 }
@@ -1076,7 +691,7 @@ fn drawer_fixture(ticket: TaskTicket, slots: bool) -> VirtualDom {
 fn toolbar_exposes_ticket_mode_and_view_tabs_and_drawer_accepts_slots() {
     let mut ticket = working_ticket(1);
     assert_eq!(worktree_display(&ticket), "Worktree unavailable");
-    let dom = drawer_fixture(ticket.clone(), false);
+    let dom = drawer_fixture(ticket.clone(), false, InputMode::Normal);
     assert_eq!(
         by_id(&dom, "drawer-path").attr("title"),
         Some("Worktree unavailable")
@@ -1089,7 +704,11 @@ fn toolbar_exposes_ticket_mode_and_view_tabs_and_drawer_accepts_slots() {
     };
     ticket.worktree_path = Some(path.into());
     assert_eq!(worktree_display(&ticket), path);
-    let mut dom = drawer_fixture(ticket.clone(), false);
+    let mut dom = drawer_fixture(ticket.clone(), false, InputMode::Normal);
+    assert_eq!(
+        by_id(&dom, "drawer-input-mode").attr("class"),
+        Some(DRAWER_MODE_BADGE_CLASS)
+    );
     assert_eq!(by_id(&dom, "drawer-heading").attr("tabindex"), Some("-1"));
     for text in [
         "Inspection drawer",
@@ -1137,7 +756,12 @@ fn toolbar_exposes_ticket_mode_and_view_tabs_and_drawer_accepts_slots() {
         );
     }
 
-    let custom = drawer_fixture(ticket, true);
+    let custom = drawer_fixture(ticket, true, InputMode::PtyPassthrough);
+    assert_eq!(
+        by_id(&custom, "drawer-input-mode").attr("class"),
+        Some(DRAWER_PASSTHROUGH_BADGE_CLASS)
+    );
+    assert!(has_text(&custom, "PASSTHROUGH PTY MODE"));
     for (container, content) in [
         ("drawer-panes", "custom-body"),
         ("drawer-footer", "custom-footer"),
@@ -1276,6 +900,7 @@ fn css_covers_the_drawer_split_and_bounded_board() {
         DRAWER_VIEW_GROUP_CLASS,
         DRAWER_VIEW_TAB_CLASS,
         DRAWER_MODE_BADGE_CLASS,
+        DRAWER_PASSTHROUGH_BADGE_CLASS,
         DRAWER_PANES_SPLIT_CLASS,
         DRAWER_PANES_SINGLE_CLASS,
         DRAWER_PLACEHOLDER_PANE_CLASS,

@@ -1,3 +1,5 @@
+#[path = "support/css.rs"]
+mod css;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -559,24 +561,14 @@ fn custom_row_slot_and_horizontal_scroll_container() {
 
 #[test]
 fn fleet_css_covers_ticket_board_and_arrival_animation() {
-    let css = include_str!("../assets/fleet.css");
-    assert!(css.contains("@media (prefers-reduced-motion:no-preference){.ticket-lane-item{animation:ticket-lane-enter .16s ease-out}}"));
-    assert!(css.contains("@keyframes ticket-lane-enter"));
+    css::assert_ticket_lane_animation();
 
     let (dom, _) = mount_fixture(false);
     let board = Node::snapshot(&dom);
     let mut classes = vec![BOARD_SCROLL_CLASS, TICKET_ITEM_CLASS, FAILED_TEXT];
     board.classes(&mut classes);
-    let css = css.replace('\\', "");
     for token in classes.into_iter().flat_map(str::split_whitespace) {
-        // Pseudo-class and attribute variants append their condition to the selector.
-        let selector = format!(".{token}");
-        assert!(
-            css.match_indices(&selector).any(|(index, _)| {
-                css[index + selector.len()..].starts_with(['{', ':', '[', ','])
-            }),
-            "missing selector for {token}",
-        );
+        css::assert_class(token);
     }
     assert!(board.find_tag("style").is_none());
 }

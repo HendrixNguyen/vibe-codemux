@@ -496,6 +496,7 @@ fn navigation_ignores_events_while_text_input_is_focused() {
 #[test]
 fn navigation_is_suppressed_when_input_mode_is_not_normal() {
     assert_navigation_guard(InputMode::ModalOpen, false);
+    assert_navigation_guard(InputMode::PtyPassthrough, false);
 }
 
 fn assert_navigation_guard(mode: InputMode, in_text_input: bool) {

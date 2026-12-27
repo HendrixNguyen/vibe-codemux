@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use core_protocol::{ClientRequest, ControlReply, RequestError, StyledRun, Vt100Snapshot};
@@ -353,18 +353,7 @@ impl Drop for PtyResizeDispatcher {
             let _ = cancel.send(());
         }
         self.close_admission();
-        let deadline = Instant::now() + Duration::from_millis(250);
-        while !worker.is_finished() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                let _ = thread::Builder::new()
-                    .name("fleet-ui-pty-resize-cleanup".into())
-                    .spawn(move || worker.join());
-                return;
-            }
-            thread::sleep(remaining.min(Duration::from_millis(1)));
-        }
-        let _ = worker.join();
+        crate::worker_cleanup::join_worker_bounded(worker, "fleet-ui-pty-resize-cleanup");
     }
 }
 
@@ -549,6 +538,8 @@ pub fn Vt100TerminalCanvas(
     #[props(default)] on_resize: Option<EventHandler<(u16, u16)>>,
     #[props(default)] on_click: Option<EventHandler<MouseEvent>>,
     #[props(default)] on_keydown: Option<EventHandler<KeyboardEvent>>,
+    #[props(default)] on_mounted: Option<EventHandler<MountedEvent>>,
+    #[props(default)] on_focus: Option<EventHandler<FocusEvent>>,
 ) -> Element {
     let controller = use_hook(|| Rc::new(RefCell::new(ResizeController::default())));
     use_drop({
@@ -577,6 +568,16 @@ pub fn Vt100TerminalCanvas(
             "data-terminal-canvas": "true",
             "data-ticket-id": "{ticket_id}",
             "data-passthrough-target": "true",
+            onmounted: move |event| {
+                if let Some(handler) = on_mounted {
+                    handler.call(event);
+                }
+            },
+            onfocus: move |event| {
+                if let Some(handler) = on_focus {
+                    handler.call(event);
+                }
+            },
             onclick: move |event| {
                 if let Some(handler) = on_click {
                     handler.call(event);

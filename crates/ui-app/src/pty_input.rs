@@ -3,6 +3,7 @@
 use std::{
     ffi::OsString,
     fmt,
+    future::Future,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -339,7 +340,7 @@ impl PtyInputDispatcher {
         if !(1..=MAX_PTY_INPUT_BYTES).contains(&bytes.len()) {
             return Err(PtyInputError::InvalidInput);
         }
-        if self.terminal_error().is_some() {
+        if Self::terminal_error(&self.status).is_some() {
             return Err(PtyInputError::Closed);
         }
         self.queue()
@@ -357,16 +358,25 @@ impl PtyInputDispatcher {
 
     /// Waits for preceding accepted input and reports its first unreported error.
     pub async fn flush(&self) -> InputResult {
-        if let Some(error) = self.terminal_error() {
-            return Err(error);
+        self.flush_future().await
+    }
+
+    /// Owns only the queue and status handles so the UI can still cancel the dispatcher.
+    pub(crate) fn flush_future(&self) -> impl Future<Output = InputResult> + 'static {
+        let queue = self.queue().clone();
+        let status = Arc::clone(&self.status);
+        async move {
+            if let Some(error) = Self::terminal_error(&status) {
+                return Err(error);
+            }
+            let (reply, received) = oneshot::channel();
+            if queue.send(Work::Flush(reply)).await.is_ok()
+                && let Ok(result) = received.await
+            {
+                return result;
+            }
+            Err(Self::terminal_error(&status).unwrap_or(PtyInputError::Closed))
         }
-        let (reply, received) = oneshot::channel();
-        if self.queue().send(Work::Flush(reply)).await.is_ok()
-            && let Ok(result) = received.await
-        {
-            return result;
-        }
-        Err(self.terminal_error().unwrap_or(PtyInputError::Closed))
     }
 
     /// Drains accepted input and joins the worker. Dropping this future cancels delivery.
@@ -388,8 +398,9 @@ impl PtyInputDispatcher {
         self.queue.as_ref().expect("dispatcher owns its queue")
     }
 
-    fn terminal_error(&self) -> Option<PtyInputError> {
-        self.last_error().filter(|error| !error.is_recoverable())
+    fn terminal_error(status: &AtomicU8) -> Option<PtyInputError> {
+        PtyInputError::from_status_code(status.load(Ordering::Acquire))
+            .filter(|error| !error.is_recoverable())
     }
 }
 

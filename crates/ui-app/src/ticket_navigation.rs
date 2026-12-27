@@ -22,6 +22,11 @@ pub(crate) fn has_activation_modifiers(modifiers: Modifiers) -> bool {
 }
 
 pub fn stop_activation_keydown(event: KeyboardEvent) {
+    if try_consume_context::<Signal<InputMode>>()
+        .is_some_and(|mode| *mode.peek() == InputMode::PtyPassthrough)
+    {
+        return;
+    }
     if is_activation_key(&event.key()) {
         event.stop_propagation();
     }
