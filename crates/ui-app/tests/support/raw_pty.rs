@@ -45,11 +45,7 @@ timeout 30s sh -c 'until [ -f release ]; do sleep 0.05; done'
 }
 
 #[cfg(windows)]
-fn native_harness(workspace: &Path, count: usize) -> (&'static str, Vec<String>) {
-    let script = workspace.join("fixture.ps1");
-    fs::write(&script, r#"param([int]$Count)
-$ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @'
+const WINDOWS_RAW_PTY: &str = r#"Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -111,7 +107,22 @@ public static class FleetRawPty {
         return observed;
     }
 }
-'@
+'@"#;
+
+#[cfg(windows)]
+pub fn with_windows_raw_pty(script: &str) -> String {
+    script.replace("# Load FleetRawPty", WINDOWS_RAW_PTY)
+}
+
+#[cfg(windows)]
+fn native_harness(workspace: &Path, count: usize) -> (&'static str, Vec<String>) {
+    let script = workspace.join("fixture.ps1");
+    fs::write(
+        &script,
+        with_windows_raw_pty(
+            r#"param([int]$Count)
+$ErrorActionPreference = 'Stop'
+# Load FleetRawPty
 $inputHandle = [FleetRawPty]::Configure()
 Write-Output 'PTY ready'
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'ready'), '')
@@ -124,7 +135,10 @@ while (-not [IO.File]::Exists((Join-Path $PSScriptRoot 'release'))) {
     if ($timer.Elapsed.TotalSeconds -ge 30) { throw 'Fixture release timed out' }
     Start-Sleep -Milliseconds 50
 }
-"#).unwrap();
+"#,
+        ),
+    )
+    .unwrap();
     let args = [
         "-NoLogo",
         "-NoProfile",
@@ -150,34 +164,33 @@ async fn wait_for_marker(path: &Path, deadline: Duration) {
     .unwrap_or_else(|_| panic!("native fixture timed out waiting for {}", path.display()));
 }
 
-async fn stop_when_signaled(mut stop: watch::Receiver<bool>) {
+pub async fn stop_when_signaled(mut stop: watch::Receiver<bool>) {
     let _ = stop.wait_for(|stopped| *stopped).await;
 }
 
-async fn record_requests(
+pub async fn forward_requests(
     mut requests: mpsc::Receiver<RoutedRequest>,
     forward: mpsc::Sender<RoutedRequest>,
-    observed: mpsc::UnboundedSender<ClientRequest>,
+    mut observe: impl FnMut(&ClientRequest),
     stop: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let shutdown = stop_when_signaled(stop);
     tokio::pin!(shutdown);
     loop {
+        let request = tokio::select! {
+            biased;
+            () = &mut shutdown => return Ok(()),
+            request = requests.recv() => {
+                let Some(request) = request else { return Ok(()) };
+                request
+            }
+        };
+        observe(&request.request);
         tokio::select! {
             biased;
             () = &mut shutdown => return Ok(()),
-            command = requests.recv() => {
-                let Some(command) = command else { return Ok(()) };
-                if matches!(command.request, ClientRequest::PtyInputBytes { .. }) {
-                    let _ = observed.send(command.request.clone());
-                }
-                tokio::select! {
-                    biased;
-                    () = &mut shutdown => return Ok(()),
-                    result = forward.send(command) => {
-                        result.map_err(|_| io::Error::other("live router stopped receiving"))?;
-                    }
-                }
+            result = forward.send(request) => {
+                result.map_err(|_| io::Error::other("live router stopped receiving"))?;
             }
         }
     }
@@ -230,10 +243,14 @@ impl LiveDaemon {
         let (to_router, from_relay) = mpsc::channel(8);
         let (record, observed) = mpsc::unbounded_channel();
         let (stop, stopped) = watch::channel(false);
-        let relay = tokio::spawn(record_requests(
+        let relay = tokio::spawn(forward_requests(
             from_server,
             to_router,
-            record,
+            move |request| {
+                if matches!(request, ClientRequest::PtyInputBytes { .. }) {
+                    let _ = record.send(request.clone());
+                }
+            },
             stopped.clone(),
         ));
         let server_task = tokio::spawn(

@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use core_protocol::{ClientRequest, ControlReply, RequestError, ServerEvent};
+use core_protocol::{ClientRequest, ControlReply, RequestError, ServerEvent, TriageAction};
 use daemon::local_ipc::RoutedRequest;
 use dioxus::{
     core::{ElementId, Mutation, ScopeId},
@@ -48,7 +48,6 @@ use ipc::{TestServer, private_endpoint, project_event, project_info, start_serve
 
 const FIRST: &str = "T-001";
 const SECOND: &str = "T-002";
-const CANVAS: &str = "vt100-terminal-canvas";
 const NONE: Modifiers = Modifiers::empty();
 const CTRL: Modifiers = Modifiers::CONTROL;
 const LOCKS: Modifiers = Modifiers::CAPS_LOCK
@@ -491,20 +490,12 @@ async fn setup(endpoint: &OsStr) -> (MountedApp, TestServer) {
     MountedApp::hydrate(endpoint, Some("repo-a")).await
 }
 
-fn id(app: &MountedApp, name: &str) -> ElementId {
-    by_id(&app.dom, name).element_id(&app.dom)
-}
-
 fn canvas_exists(app: &MountedApp) -> bool {
     find(&app.dom, &[("id", CANVAS)]).is_some()
 }
 
-fn mode_signal(app: &MountedApp) -> Signal<InputMode> {
-    app.dom.in_scope(ScopeId::APP, consume_context)
-}
-
 fn assert_mode(app: &MountedApp, expected: InputMode) {
-    assert_eq!(*mode_signal(app).peek(), expected);
+    assert_eq!(*input_mode(app).peek(), expected);
     assert!(has_text(&app.dom, expected.label()));
 }
 
@@ -520,23 +511,13 @@ fn change_view(app: &mut MountedApp, view: DrawerView) {
 }
 
 fn enter_by_click(app: &mut MountedApp) {
-    app.click(id(app, CANVAS));
+    app.click(dom_id(app, CANVAS));
     assert_mode(app, PASSTHROUGH);
 }
 
 fn enter_by_key(app: &mut MountedApp) {
     assert!(app.key(char_key("i")));
     assert_mode(app, PASSTHROUGH);
-}
-
-fn check_consumed(app: &mut MountedApp, target: ElementId, key: impl Into<KeyData>) {
-    let result = dispatch_key(&mut app.dom, target, key);
-    assert!(!result.propagates());
-    assert!(!result.default_action_enabled());
-}
-
-fn canvas_key(app: &mut MountedApp, key: impl Into<KeyData>) {
-    check_consumed(app, id(app, CANVAS), key);
 }
 
 fn reply_ok(command: RoutedRequest) {
@@ -574,7 +555,7 @@ async fn tc_35_13_key_entry_focuses_canvas_from_both_views() {
     let (mut app, mut server) = setup(&endpoint).await;
     app.click_row(FIRST);
     let focus = FocusLog::default();
-    mount_element(&app.dom, id(&app, CANVAS), focus.clone());
+    mount_element(&app.dom, dom_id(&app, CANVAS), focus.clone());
     let TextInputFocus(text_input) = app.dom.in_scope(ScopeId::APP, consume_context);
     for (index, view) in [DrawerView::Split, DrawerView::Terminal]
         .into_iter()
@@ -635,7 +616,7 @@ async fn tc_35_14_click_focus_and_guarded_entry() {
     assert!(app.key(char_key("n")));
     assert_mode(&app, InputMode::ModalOpen);
     assert!(!app.key(char_key("i")));
-    app.click(id(&app, CANVAS));
+    app.click(dom_id(&app, CANVAS));
     assert_mode(&app, InputMode::ModalOpen);
     assert!(app.key(Key::Escape));
 
@@ -648,14 +629,14 @@ async fn tc_35_14_click_focus_and_guarded_entry() {
             ..char_key(" ").into()
         },
     );
-    events::dispatch(&app.dom, id(&app, CANVAS), "focus", (), false);
+    events::dispatch(&app.dom, dom_id(&app, CANVAS), "focus", (), false);
     flush(&mut app.dom);
     assert_mode(&app, PASSTHROUGH);
     server.assert_quiet().await;
     server.shutdown().await;
     let connected = app.fleet.daemon_connected;
     render_until(&mut app.dom, |_| !*connected.peek()).await;
-    app.click(id(&app, CANVAS));
+    app.click(dom_id(&app, CANVAS));
     assert!(!app.key(char_key("i")));
     assert_mode(&app, InputMode::Normal);
 }
@@ -678,7 +659,7 @@ async fn modified_activation_keys_keep_their_mode_specific_routing() {
     app.click_row(FIRST);
     let [header, filter, collapse] = activation_controls(&app);
     for mode in [InputMode::Normal, InputMode::ModalOpen] {
-        mode_signal(&app).set(mode);
+        input_mode(&app).set(mode);
         flush(&mut app.dom);
         for target in [header, filter, collapse] {
             for key in [Key::Enter, char_key(" ")] {
@@ -729,7 +710,7 @@ async fn tc_35_15_hotkeys_forward_once_from_canvas_workspace_and_controls() {
     let (mut app, mut server) = setup(&endpoint).await;
     app.click_row(FIRST);
     enter_by_key(&mut app);
-    for target in [id(&app, CANVAS), app.workspace]
+    for target in [dom_id(&app, CANVAS), app.workspace]
         .into_iter()
         .chain(activation_controls(&app))
     {
@@ -901,7 +882,7 @@ async fn tc_35_17_drawer_close_cancels_old_target() {
         }
         let focus = app.focus.0.get();
         assert!(!in_flight.reply.is_closed());
-        app.click(id(&app, "drawer-close"));
+        app.click(dom_id(&app, "drawer-close"));
         app.assert_inspected(None);
         assert_mode(&app, InputMode::Normal);
         assert_eq!(app.focus.0.get(), focus + 1);
@@ -930,7 +911,7 @@ async fn tc_35_18_disconnect_restores_workspace_focus() {
             .unwrap();
     }
     with_dom_work(&mut app.dom, assert_cancelled_input(input)).await;
-    let mode = mode_signal(&app);
+    let mode = input_mode(&app);
     render_until(&mut app.dom, |_| *mode.peek() == InputMode::Normal).await;
     assert!(has_text(&app.dom, "Daemon disconnected"));
     assert_eq!(
@@ -999,10 +980,10 @@ async fn tc_35_21_terminal_tab_preserves_mode_and_diff_exits() {
     let (_dir, endpoint) = private_endpoint();
     let (mut app, mut server) = setup(&endpoint).await;
     let input = active_input(&mut app, &mut server).await;
-    let canvas = id(&app, CANVAS);
+    let canvas = dom_id(&app, CANVAS);
     change_view(&mut app, DrawerView::Terminal);
     assert_mode(&app, PASSTHROUGH);
-    assert_eq!(id(&app, CANVAS), canvas);
+    assert_eq!(dom_id(&app, CANVAS), canvas);
     check_consumed(&mut app, canvas, char_key("y"));
     assert!(!input.reply.is_closed());
     let focus = app.focus.0.get();
@@ -1025,7 +1006,7 @@ async fn tc_35_22_modal_open_and_unmount_cancel_pending_input() {
     canvas_key(&mut app, char_key("y"));
     assert!(!input.reply.is_closed());
     let start = Instant::now();
-    mode_signal(&app).set(InputMode::ModalOpen);
+    input_mode(&app).set(InputMode::ModalOpen);
     flush(&mut app.dom);
     assert!(start.elapsed() < Duration::from_secs(1));
     assert_mode(&app, InputMode::ModalOpen);
@@ -1059,7 +1040,7 @@ async fn tc_35_23_body_status_layout_and_resize_after_reconnect() {
     drop(stream);
     render_until(&mut app.dom, |dom| has_text(dom, "Viewport stream closed")).await;
     let first_focus = FocusLog::default();
-    let first_canvas = id(&app, CANVAS);
+    let first_canvas = dom_id(&app, CANVAS);
     mount_element(&app.dom, first_canvas, first_focus.clone());
     expect_resize(&app, &mut server).await;
 
@@ -1076,7 +1057,7 @@ async fn tc_35_23_body_status_layout_and_resize_after_reconnect() {
         },
     )
     .await;
-    let new_canvas = id(&app, CANVAS);
+    let new_canvas = dom_id(&app, CANVAS);
     assert_ne!(
         first_canvas, new_canvas,
         "the generation must replace the canvas"
@@ -1124,7 +1105,7 @@ async fn tc_35_23_body_status_layout_and_resize_after_reconnect() {
     );
     let new_focus = FocusLog::default();
     assert_eq!(
-        id(&app, CANVAS),
+        dom_id(&app, CANVAS),
         new_canvas,
         "reconnect keeps the new-generation mount"
     );
@@ -1426,4 +1407,86 @@ async fn tc_35_26_mounted_app_round_trip_through_native_daemon_pty() {
     live.assert_quiet().await;
     drop(app);
     live.stop().await;
+}
+
+async fn expect_footer_abort(server: &mut TestServer) {
+    let request = server.next_request().await;
+    assert_eq!(
+        request.request,
+        ClientRequest::TriageAction {
+            ticket_id: FIRST.into(),
+            action: TriageAction::AbortTicket,
+        },
+    );
+    reply_ok(request);
+}
+
+#[tokio::test]
+async fn tc_37_03_exit_intentionally_callback_is_guarded_to_passthrough() {
+    let (_dir, endpoint) = private_endpoint();
+    let (mut app, mut server) = setup(&endpoint).await;
+    app.click_row(FIRST);
+    let abort = "drawer-action-abort";
+    let focus = app.focus.0.get();
+
+    for mode in [InputMode::Normal, InputMode::ModalOpen] {
+        // Deliver the click even with the modal overlay present to exercise the router guard.
+        input_mode(&app).set(mode);
+        flush(&mut app.dom);
+        app.click(dom_id(&app, abort));
+        assert_eq!(*input_mode(&app).peek(), mode);
+        assert_eq!(app.focus.0.get(), focus);
+        expect_footer_abort(&mut server).await;
+        render_until(&mut app.dom, |dom| has_text(dom, "Abort requested.")).await;
+    }
+
+    input_mode(&app).set(InputMode::Normal);
+    flush(&mut app.dom);
+    enter_by_click(&mut app);
+    canvas_key(&mut app, char_key("x"));
+    let input = server.next_request().await;
+    assert_eq!(assert_input(input.request, FIRST), b"x");
+    let code = RequestError::Busy;
+    input.reply.send(ControlReply::Error { code }).unwrap();
+    let warning = PtyInputError::Rejected(code).to_string();
+    render_until(&mut app.dom, |dom| has_text(dom, &warning)).await;
+    assert_mode(&app, PASSTHROUGH);
+    let focus = app.focus.0.get();
+
+    app.click(dom_id(&app, abort));
+    assert_mode(&app, InputMode::Normal);
+    assert_eq!(app.focus.0.get(), focus + 1);
+    assert!(find(&app.dom, &[("id", "drawer-input-error")]).is_none());
+    expect_footer_abort(&mut server).await;
+    drop(app);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn tc_37_04_footer_click_exit_drains_queued_pty_bytes_and_suppresses_stale_alert() {
+    for first_reply in [
+        ControlReply::Ok { ticket_id: None },
+        ControlReply::Error {
+            code: RequestError::Busy,
+        },
+    ] {
+        let (_dir, endpoint) = private_endpoint();
+        let (mut app, mut server) = setup(&endpoint).await;
+        let first = active_input(&mut app, &mut server).await;
+        for key in ["queue", "d"] {
+            canvas_key(&mut app, char_key(key));
+        }
+
+        events::click(&app.dom, dom_id(&app, "drawer-action-abort"));
+        assert_eq!(*input_mode(&app).peek(), InputMode::Normal);
+        flush(&mut app.dom);
+        expect_footer_abort(&mut server).await;
+        first.reply.send(first_reply).unwrap();
+        expect_bytes(&mut server, FIRST, b"queued").await;
+        with_dom_work(&mut app.dom, server.assert_quiet()).await;
+        assert_mode(&app, InputMode::Normal);
+        assert!(find(&app.dom, &[("id", "drawer-input-error")]).is_none());
+        drop(app);
+        server.shutdown().await;
+    }
 }

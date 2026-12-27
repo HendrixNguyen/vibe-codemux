@@ -6,6 +6,7 @@ use dioxus::prelude::*;
 use crate::chrome::{InputMode, RepositoryLabel, StatusFooterBar, TopCommandHeader};
 use crate::create_ticket::SubmitState;
 use crate::daemon_launch::{DaemonLaunchConfig, launch_policy, use_daemon_launch};
+use crate::drawer_footer::DrawerActionFooter;
 use crate::fleet_state::{FleetUiState, control_endpoint, use_fleet_ui_state_with_launch};
 use crate::inspection_drawer::{
     DrawerKeyAction, DrawerView, InspectionContext, InspectionDrawer, evaluate_drawer_key,
@@ -182,6 +183,11 @@ pub fn App() -> Element {
         }
     });
     let connected = (fleet.daemon_connected)();
+    let inspected = inspected_ticket().map(|id| {
+        let ticket = fleet.tickets.read().get(&id).cloned();
+        (id, ticket)
+    });
+    let drawer_open = inspected.is_some();
     let can_create = connected && creation_ready(revision, &switching.read());
 
     rsx! {
@@ -267,7 +273,7 @@ pub fn App() -> Element {
                 on_new_ticket: Some(EventHandler::new(move |_| {
                     if *input_mode.peek() == InputMode::Normal && can_create_now(fleet, switching) {
                         input_mode.set(InputMode::ModalOpen);
-                            passthrough.reconcile.call(());
+                        passthrough.reconcile.call(());
                     }
                 })),
                 active_worktrees: (fleet.active_worktree_count)(),
@@ -298,7 +304,7 @@ pub fn App() -> Element {
             main {
                 id: "workspace-shell",
                 aria_label: "Fleet workspace",
-                class: if inspected_ticket().is_some() { WORKSPACE_SPLIT_CLASS } else { WORKSPACE_CLOSED_CLASS },
+                class: if drawer_open { WORKSPACE_SPLIT_CLASS } else { WORKSPACE_CLOSED_CLASS },
                 tabindex: "-1",
                 onmounted: move |event: MountedEvent| {
                     workspace_element.set(Some(event.data()));
@@ -322,9 +328,9 @@ pub fn App() -> Element {
                     },
                     render_row: Some(Callback::new(render_ticket_row)),
                 }
-                if let Some(ticket_id) = inspected_ticket() {
+                if let Some((ticket_id, ticket)) = inspected {
                     InspectionDrawer {
-                        ticket: fleet.tickets.read().get(&ticket_id).cloned(),
+                        ticket: ticket.clone(),
                         ticket_id: ticket_id.clone(),
                         endpoint: endpoint.clone(),
                         mode: input_mode(),
@@ -340,6 +346,15 @@ pub fn App() -> Element {
                         },
                         on_close: close_drawer,
                         daemon_connected: connected,
+                        footer: Some(rsx! {
+                            DrawerActionFooter {
+                                endpoint: endpoint.clone(),
+                                ticket_id: ticket_id.clone(),
+                                ticket,
+                                daemon_connected: connected,
+                                on_action_triggered: move |_| passthrough.exit_intentionally.call(()),
+                            }
+                        }),
                         body: Some(rsx! {
                             DrawerTerminalBody {
                                 ticket_id: ticket_id.clone(),
@@ -362,7 +377,6 @@ pub fn App() -> Element {
                                 },
                             }
                         }),
-                        footer: None,
                     }
                 }
             }

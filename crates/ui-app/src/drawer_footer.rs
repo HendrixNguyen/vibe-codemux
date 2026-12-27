@@ -283,6 +283,7 @@ impl FooterState {
         endpoint: &OsStr,
         ticket: &TaskTicket,
         action: FooterAction,
+        on_action_triggered: Option<EventHandler<FooterAction>>,
         on_action_result: Option<EventHandler<TriageActionOutcome>>,
     ) {
         // The guard also covers clicks dispatched before the buttons rerender.
@@ -299,6 +300,9 @@ impl FooterState {
         let ticket_id = ticket.id.clone();
         self.pending.write().insert(ticket_id.clone(), pending);
         let endpoint = endpoint.to_owned();
+        if let Some(handler) = on_action_triggered {
+            handler.call(action);
+        }
 
         spawn(async move {
             let result = send_triage_action_from_ui(endpoint, ticket_id.clone(), wire_action).await;
@@ -348,6 +352,7 @@ pub fn DrawerActionFooter(
     ticket_id: String,
     ticket: Option<TaskTicket>,
     daemon_connected: bool,
+    #[props(default)] on_action_triggered: Option<EventHandler<FooterAction>>,
     #[props(default)] on_action_result: Option<EventHandler<TriageActionOutcome>>,
 ) -> Element {
     let state = use_footer_state(&ticket_id);
@@ -359,7 +364,13 @@ pub fn DrawerActionFooter(
     let feedback_kind = state.feedback(pending_action);
     let trigger = use_callback(move |action| {
         if daemon_connected && let Some(ticket) = &ticket {
-            state.submit(&endpoint, ticket, action, on_action_result);
+            state.submit(
+                &endpoint,
+                ticket,
+                action,
+                on_action_triggered,
+                on_action_result,
+            );
         }
     });
 

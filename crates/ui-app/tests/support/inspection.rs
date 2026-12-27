@@ -5,13 +5,14 @@ use std::{
     future::Future,
     pin::Pin,
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use core_protocol::{TaskTicket, TicketLane, Vt100Snapshot};
 use dioxus::{
     core::{
-        AttributeValue, DynamicNode, ElementId, ScopeId, TemplateAttribute, TemplateNode, VNode,
+        AttributeValue, DynamicNode, ElementId, Mutations, ScopeId, TemplateAttribute,
+        TemplateNode, VNode,
     },
     events::{HasKeyboardData, MountedResult, RenderedElementBacking},
     prelude::*,
@@ -22,6 +23,7 @@ use tokio::{
 };
 use ui_app::{
     App, ControlEndpoint,
+    chrome::InputMode,
     fleet_state::FleetUiState,
     inspection_drawer::InspectionContext,
     shell::{WORKSPACE_CLOSED_CLASS, WORKSPACE_SPLIT_CLASS},
@@ -109,8 +111,11 @@ pub fn snapshot_text(snapshot: Option<&Vt100Snapshot>) -> String {
 }
 
 pub fn flush(dom: &mut VirtualDom) {
-    dom.render_immediate_to_vec();
-    dom.render_immediate_to_vec();
+    render_twice(dom);
+}
+
+fn render_twice(dom: &mut VirtualDom) -> [Mutations; 2] {
+    [dom.render_immediate_to_vec(), dom.render_immediate_to_vec()]
 }
 
 pub async fn with_dom_work<T>(dom: &mut VirtualDom, future: impl Future<Output = T>) -> T {
@@ -130,21 +135,61 @@ pub async fn render_until(dom: &mut VirtualDom, ready: impl Fn(&VirtualDom) -> b
 pub async fn render_until_with(
     dom: &mut VirtualDom,
     ready: impl Fn(&VirtualDom) -> bool,
-    mut render: impl FnMut(&mut VirtualDom),
+    render: impl FnMut(&mut VirtualDom),
 ) {
-    timeout(DEADLINE, async {
-        render(dom);
-        while !ready(dom) {
+    render_until_with_deadline(
+        dom,
+        DEADLINE,
+        "App did not reach the expected viewport state",
+        ready,
+        render,
+    )
+    .await;
+}
+
+#[allow(dead_code)]
+pub async fn render_until_measured(
+    dom: &mut VirtualDom,
+    deadline: Duration,
+    condition: &str,
+    ready: impl Fn(&VirtualDom) -> bool,
+) -> (Duration, [Mutations; 2]) {
+    render_until_with_deadline(
+        dom,
+        deadline,
+        &format!("timed out waiting for {condition}"),
+        ready,
+        |dom| {
+            let started = Instant::now();
+            let edits = render_twice(dom);
+            (started.elapsed(), edits)
+        },
+    )
+    .await
+}
+
+async fn render_until_with_deadline<T>(
+    dom: &mut VirtualDom,
+    deadline: Duration,
+    failure: &str,
+    ready: impl Fn(&VirtualDom) -> bool,
+    mut render: impl FnMut(&mut VirtualDom) -> T,
+) -> T {
+    timeout(deadline, async {
+        loop {
+            let rendered = render(dom);
+            if ready(dom) {
+                return rendered;
+            }
             // Context signals may change after the components that render them unmount.
             tokio::select! {
                 () = dom.wait_for_work() => {}
                 () = sleep(Duration::from_millis(5)) => {}
             }
-            render(dom);
         }
     })
     .await
-    .expect("App did not reach the expected viewport state");
+    .expect(failure)
 }
 
 #[derive(Clone, Copy)]
@@ -322,6 +367,31 @@ pub fn dispatch_key(
     let event = events::dispatch(dom, target, "keydown", payload, true);
     flush(dom);
     event
+}
+
+#[allow(dead_code)]
+pub const CANVAS: &str = "vt100-terminal-canvas";
+
+#[allow(dead_code)]
+pub fn dom_id(app: &MountedApp, id: &str) -> ElementId {
+    by_id(&app.dom, id).element_id(&app.dom)
+}
+
+#[allow(dead_code)]
+pub fn input_mode(app: &MountedApp) -> Signal<InputMode> {
+    app.dom.in_scope(ScopeId::APP, consume_context)
+}
+
+#[allow(dead_code)]
+pub fn check_consumed(app: &mut MountedApp, target: ElementId, key: impl Into<KeyData>) {
+    let event = dispatch_key(&mut app.dom, target, key);
+    assert!(!event.propagates());
+    assert!(!event.default_action_enabled());
+}
+
+#[allow(dead_code)]
+pub fn canvas_key(app: &mut MountedApp, key: impl Into<KeyData>) {
+    check_consumed(app, dom_id(app, CANVAS), key);
 }
 
 #[derive(Clone, Default)]
