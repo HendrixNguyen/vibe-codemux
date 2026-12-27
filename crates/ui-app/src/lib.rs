@@ -3,6 +3,7 @@ pub mod chrome;
 mod control_command;
 pub mod create_ticket;
 pub mod daemon_launch;
+pub mod drawer_footer;
 pub mod fleet_state;
 pub mod inspection_drawer;
 mod ipc;
