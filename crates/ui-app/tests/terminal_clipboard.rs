@@ -104,7 +104,7 @@ async fn tc_109_10_multi_chunk_fifo_and_queue_full_error_without_retry() {
     assert!(chunks.next().is_none());
 
     let mut held = Some(held);
-    for expected in [b'a', b'b', b'c'] {
+    for expected in *b"abc" {
         let command = match held.take() {
             Some(command) => command,
             None => server.next_request().await,
