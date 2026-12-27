@@ -1,5 +1,6 @@
 pub mod badges;
 pub mod chrome;
+pub mod clipboard;
 mod control_command;
 pub mod create_ticket;
 pub mod daemon_launch;

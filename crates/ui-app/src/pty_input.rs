@@ -12,7 +12,9 @@ use std::{
     time::Duration,
 };
 
-use core_protocol::{ClientRequest, ControlReply, RequestError};
+use core_protocol::{
+    ClientRequest, ControlReply, KeyChord, KeyChordKey, KeyChordModifiers, RequestError,
+};
 use dioxus::prelude::*;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
@@ -36,6 +38,80 @@ const INPUT_MODIFIERS: Modifiers = Modifiers::SHIFT
     .union(Modifiers::CONTROL)
     .union(Modifiers::ALT_GRAPH);
 const CTRL_ALT: Modifiers = Modifiers::CONTROL.union(Modifiers::ALT);
+
+/// Normalizes pasted line endings and splits at UTF-8 character boundaries.
+pub fn normalize_and_chunk_paste(text: &str, max_chunk_bytes: usize) -> Vec<Vec<u8>> {
+    if text.is_empty() || max_chunk_bytes == 0 {
+        return Vec::new();
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            chars.next_if_eq(&'\n');
+        }
+        normalized.push(if ch == '\n' { '\r' } else { ch });
+    }
+
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < normalized.len() {
+        let limit = start.saturating_add(max_chunk_bytes).min(normalized.len());
+        let mut end = normalized.floor_char_boundary(limit);
+        if end == start {
+            // A synthetic limit can be smaller than the next scalar.
+            end = normalized.ceil_char_boundary(limit);
+        }
+        chunks.push(normalized.as_bytes()[start..end].to_vec());
+        start = end;
+    }
+    chunks
+}
+
+/// Matches a configured chord against the logical key and exact modifiers.
+pub fn matches_key_chord(chord: &KeyChord, key: &Key, modifiers: Modifiers) -> bool {
+    let supported =
+        Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT | Modifiers::META | Modifiers::SUPER;
+    if !supported.contains(modifiers.difference(LOCKS)) {
+        return false;
+    }
+    let actual = KeyChordModifiers {
+        ctrl: modifiers.ctrl(),
+        shift: modifiers.shift(),
+        alt: modifiers.alt(),
+        meta: modifiers.intersects(Modifiers::META | Modifiers::SUPER),
+    };
+    if chord.modifiers != actual {
+        return false;
+    }
+    use KeyChordKey::*;
+    match (chord.key, key) {
+        (Char(expected), Key::Character(text)) => {
+            let mut chars = text.chars();
+            chars
+                .next()
+                .is_some_and(|ch| ch.to_ascii_lowercase() == expected)
+                && chars.next().is_none()
+        }
+        (Space, Key::Character(text)) => text == " " || text == "Space",
+        (Backslash, Key::Character(text)) => text == "\\",
+        (Insert, Key::Insert)
+        | (Enter, Key::Enter)
+        | (Tab, Key::Tab)
+        | (Escape, Key::Escape)
+        | (Backspace, Key::Backspace)
+        | (Delete, Key::Delete)
+        | (Home, Key::Home)
+        | (End, Key::End)
+        | (PageUp, Key::PageUp)
+        | (PageDown, Key::PageDown)
+        | (ArrowUp, Key::ArrowUp)
+        | (ArrowDown, Key::ArrowDown)
+        | (ArrowLeft, Key::ArrowLeft)
+        | (ArrowRight, Key::ArrowRight) => true,
+        _ => false,
+    }
+}
 
 /// Identifies the reserved passthrough exit chords. The caller owns composition handling.
 pub fn is_passthrough_exit(key: &Key, modifiers: Modifiers) -> bool {

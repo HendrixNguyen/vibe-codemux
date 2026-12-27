@@ -533,7 +533,7 @@ fn assert_input(request: ClientRequest, target: &str) -> Vec<u8> {
         raw_bytes,
     } = request
     else {
-        panic!("expected PTY input, got {request:?}");
+        panic!("expected PTY input");
     };
     assert_eq!(ticket_id, target);
     raw_bytes
@@ -1489,4 +1489,375 @@ async fn tc_37_04_footer_click_exit_drains_queued_pty_bytes_and_suppresses_stale
         drop(app);
         server.shutdown().await;
     }
+}
+
+#[test]
+fn tc_109_12_evaluate_passthrough_key_chords_precedence_and_defaults() {
+    use PassthroughKeyAction::*;
+    use core_protocol::{KeyChord, parse_keybindings_toml};
+    use ui_app::modal_router::evaluate_passthrough_key_with_bindings;
+
+    let shift = Modifiers::SHIFT;
+    for (key, modifiers, expected) in [
+        (char_key("V"), CTRL | shift | LOCKS, Paste),
+        (Key::Insert, shift, Paste),
+        (char_key("v"), Modifiers::META, Paste),
+        (char_key("C"), CTRL | shift, Copy),
+        (char_key("c"), Modifiers::SUPER, Copy),
+        (char_key("v"), CTRL, ForwardBytes(vec![0x16])),
+        (char_key(" "), CTRL, ExitPassthrough),
+    ] {
+        assert_eq!(
+            evaluate_passthrough_key(&key, modifiers, false, false),
+            expected
+        );
+        assert_eq!(
+            evaluate_passthrough_key(&key, modifiers, true, false),
+            Composing
+        );
+        if !matches!(expected, ForwardBytes(_)) {
+            assert_eq!(
+                evaluate_passthrough_key(&key, modifiers, false, true),
+                Swallow
+            );
+        }
+    }
+
+    let mut custom =
+        parse_keybindings_toml("[terminal]\npaste = ['Ctrl+V']\nexit_passthrough = ['Alt+X']")
+            .unwrap()
+            .terminal;
+    let evaluate = |key, modifiers, bindings: &core_protocol::TerminalKeybindings| {
+        evaluate_passthrough_key_with_bindings(&char_key(key), modifiers, false, false, bindings)
+    };
+    assert_eq!(evaluate("v", CTRL, &custom), Paste);
+    assert_eq!(evaluate(" ", CTRL, &custom), Swallow);
+    assert_eq!(evaluate("x", Modifiers::ALT, &custom), ExitPassthrough);
+    custom
+        .exit_passthrough
+        .push(KeyChord::parse("Ctrl+V").unwrap());
+    assert_eq!(evaluate("v", CTRL, &custom), ExitPassthrough);
+    custom.exit_passthrough.pop();
+    custom.copy.push(KeyChord::parse("Ctrl+V").unwrap());
+    assert_eq!(evaluate("v", CTRL, &custom), Paste);
+}
+
+fn clipboard_key(key: &str) -> KeyData {
+    KeyData {
+        modifiers: CTRL | Modifiers::SHIFT,
+        ..char_key(key).into()
+    }
+}
+
+async fn receive_paste(server: &mut TestServer) -> Vec<u8> {
+    let RoutedRequest { request, reply } = server.next_request().await;
+    let raw_bytes = assert_input(request, FIRST);
+    assert!(raw_bytes.len() <= ui_app::pty_input::MAX_PTY_INPUT_BYTES);
+    reply.send(ControlReply::Ok { ticket_id: None }).unwrap();
+    raw_bytes
+}
+
+#[tokio::test]
+async fn tc_109_13_mounted_app_keyboard_paste_and_copy_with_injectable_clipboard() {
+    use ui_app::clipboard::SelectionReader;
+
+    let (_dir, endpoint) = private_endpoint();
+    let mut server = start_server(&endpoint, |events| seed_project(events, Some("repo-a")));
+    let clipboard = MemoryClipboard::default();
+    let selection = MemoryClipboard::default();
+    let reader = SelectionReader::from_fn({
+        let selection = selection.clone();
+        move || std::future::ready(selection.text())
+    });
+    let mut app =
+        MountedApp::connect_with(&endpoint, Default::default(), clipboard.service(), reader).await;
+    app.click_row(FIRST);
+    enter_by_click(&mut app);
+
+    let prefix = "a".repeat(4095);
+    clipboard.set(Some([prefix.as_str(), "é\r\nend\n"].concat()));
+    canvas_key(&mut app, clipboard_key("V"));
+    assert!(receive_paste(&mut server).await == prefix.as_bytes());
+    assert!(receive_paste(&mut server).await == "é\rend\r".as_bytes());
+
+    for empty in [None, Some(String::new())] {
+        clipboard.set(empty);
+        canvas_key(&mut app, clipboard_key("V"));
+        with_dom_work(&mut app.dom, server.assert_quiet()).await;
+        assert!(find(&app.dom, &[("id", "drawer-input-error")]).is_none());
+    }
+
+    selection.set(Some("selection fixture".into()));
+    canvas_key(&mut app, clipboard_key("C"));
+    render_until(&mut app.dom, |_| {
+        clipboard.text().as_deref() == Some("selection fixture")
+    })
+    .await;
+    selection.set(Some(String::new()));
+    canvas_key(&mut app, clipboard_key("C"));
+    with_dom_work(&mut app.dom, server.assert_quiet()).await;
+    assert!(clipboard.text().as_deref() == Some("selection fixture"));
+
+    let first = active_input(&mut app, &mut server).await;
+    let blocks: Vec<_> = ('A'..='Z')
+        .cycle()
+        .take(67)
+        .map(|ch| ch.to_string().repeat(4096))
+        .collect();
+    clipboard.set(Some(blocks.concat()));
+    canvas_key(&mut app, clipboard_key("V"));
+    let warning = PtyInputError::QueueFull.to_string();
+    assert!(has_text(&app.dom, &warning));
+    assert_eq!(
+        by_id(&app.dom, "drawer-input-error").attr("role"),
+        Some("alert")
+    );
+    assert_mode(&app, PASSTHROUGH);
+    reply_ok(first);
+
+    let mut accepted = 0;
+    while let Ok(bytes) =
+        tokio::time::timeout(Duration::from_secs(1), receive_paste(&mut server)).await
+    {
+        assert!(
+            bytes == blocks[accepted].as_bytes(),
+            "paste chunk out of order"
+        );
+        accepted += 1;
+    }
+    assert!(
+        (63..=64).contains(&accepted),
+        "unexpected number of admitted chunks"
+    );
+    flush(&mut app.dom);
+    assert!(has_text(&app.dom, &warning));
+    drop(app);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn tc_109_14_dom_paste_guard_isolation_and_abort_controller_cleanup() {
+    use ui_app::{
+        modal_router::TerminalPasteDispatcher,
+        terminal_canvas::{DomPasteRequest, DomPasteStatus},
+    };
+
+    let (_dir, endpoint) = private_endpoint();
+    let (mut app, mut server) = MountedApp::hydrate(&endpoint, Some("repo-a")).await;
+    app.click_row(FIRST);
+    let paste = app
+        .dom
+        .in_scope(ScopeId::APP, consume_context::<TerminalPasteDispatcher>);
+    let generation = 0_u64; // This fixture has never reconnected.
+    let emit = |ticket: &str, listener_generation, epoch| {
+        paste.request.call((
+            ticket.into(),
+            listener_generation,
+            epoch,
+            DomPasteRequest::Payload(b"dom\r\npaste".to_vec()),
+        ))
+    };
+
+    assert_eq!(
+        emit(FIRST, generation, *paste.epoch.peek()),
+        DomPasteStatus::Obsolete
+    );
+    enter_by_click(&mut app);
+    let first_epoch = *paste.epoch.peek();
+    assert_eq!(
+        emit(SECOND, generation, first_epoch),
+        DomPasteStatus::Obsolete
+    );
+    assert_eq!(
+        emit(FIRST, generation + 1, first_epoch),
+        DomPasteStatus::Obsolete
+    );
+
+    canvas_key(
+        &mut app,
+        KeyData {
+            modifiers: CTRL,
+            ..char_key(" ").into()
+        },
+    );
+    assert_eq!(
+        emit(FIRST, generation, first_epoch),
+        DomPasteStatus::Obsolete
+    );
+    input_mode(&app).set(InputMode::ModalOpen);
+    flush(&mut app.dom);
+    assert_eq!(
+        emit(FIRST, generation, first_epoch),
+        DomPasteStatus::Obsolete
+    );
+    input_mode(&app).set(InputMode::Normal);
+    flush(&mut app.dom);
+    enter_by_click(&mut app);
+    let second_epoch = *paste.epoch.peek();
+    assert_ne!(first_epoch, second_epoch);
+    assert_eq!(
+        emit(FIRST, generation, first_epoch),
+        DomPasteStatus::Obsolete
+    );
+
+    app.click_row(SECOND);
+    enter_by_click(&mut app);
+    assert_eq!(
+        emit(FIRST, generation, second_epoch),
+        DomPasteStatus::Obsolete
+    );
+    app.click_row(FIRST);
+    enter_by_click(&mut app);
+    assert_eq!(
+        emit(FIRST, generation, second_epoch),
+        DomPasteStatus::Obsolete
+    );
+
+    let before_unmount = *paste.epoch.peek();
+    app.click(dom_id(&app, "drawer-close"));
+    assert!(find(&app.dom, &[("id", CANVAS)]).is_none());
+    assert_eq!(
+        emit(FIRST, generation, before_unmount),
+        DomPasteStatus::Obsolete
+    );
+    app.click_row(FIRST);
+    enter_by_click(&mut app);
+    assert_eq!(
+        emit(FIRST, generation, before_unmount),
+        DomPasteStatus::Obsolete
+    );
+    with_dom_work(&mut app.dom, server.assert_quiet()).await;
+
+    assert_eq!(
+        emit(FIRST, generation, *paste.epoch.peek()),
+        DomPasteStatus::Accepted
+    );
+    assert!(receive_paste(&mut server).await == b"dom\rpaste");
+    drop(app);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn dom_paste_rejections_and_transport_errors_are_payload_free() {
+    use ui_app::{
+        modal_router::TerminalPasteDispatcher,
+        terminal_canvas::{DomPasteRequest, DomPasteStatus},
+    };
+
+    let (_dir, endpoint) = private_endpoint();
+    let (mut app, mut server) = MountedApp::hydrate(&endpoint, Some("repo-a")).await;
+    app.click_row(FIRST);
+    enter_by_click(&mut app);
+    let paste = app
+        .dom
+        .in_scope(ScopeId::APP, consume_context::<TerminalPasteDispatcher>);
+    let epoch = *paste.epoch.peek();
+    let request = |epoch, message| paste.request.call((FIRST.into(), 0, epoch, message));
+    let mut invalid = b"synthetic-private-token".to_vec();
+    invalid.push(0xff);
+    for body in [Vec::new(), invalid] {
+        assert_eq!(
+            request(epoch, DomPasteRequest::Payload(body)),
+            DomPasteStatus::Invalid
+        );
+    }
+    assert_eq!(
+        request(epoch.wrapping_sub(1), DomPasteRequest::DeliveryFailed),
+        DomPasteStatus::Obsolete
+    );
+    flush(&mut app.dom);
+    assert!(find(&app.dom, &[("id", "drawer-input-error")]).is_none());
+
+    assert_eq!(
+        request(epoch, DomPasteRequest::DeliveryFailed),
+        DomPasteStatus::Accepted
+    );
+    flush(&mut app.dom);
+    assert_eq!(
+        by_id(&app.dom, "drawer-input-error").attr("role"),
+        Some("alert")
+    );
+    assert!(has_text(&app.dom, "Terminal paste could not be delivered."));
+    assert!(!has_text(&app.dom, "synthetic-private-token"));
+    assert_mode(&app, PASSTHROUGH);
+    with_dom_work(&mut app.dom, server.assert_quiet()).await;
+    drop(app);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn tc_109_15_malformed_keybindings_renders_non_blocking_status_warning() {
+    use core_protocol::load_keybindings_with_reader;
+
+    let (_dir, endpoint) = private_endpoint();
+    let mut server = start_server(&endpoint, |events| seed_project(events, Some("repo-a")));
+    let result = load_keybindings_with_reader(std::path::Path::new("fixture-home"), |_| {
+        Ok(Some("[terminal]\npaste = [!".into()))
+    });
+    let clipboard = MemoryClipboard::default();
+    clipboard.set(Some("default paste".into()));
+    let mut app =
+        MountedApp::connect_with(&endpoint, result, clipboard.service(), empty_selection()).await;
+    let warning = by_id(&app.dom, "keybindings-config-warning");
+    assert_eq!(warning.attr("role"), Some("status"));
+    assert_eq!(warning.attr("class"), Some(DRAWER_STREAM_STATUS_CLASS));
+    app.click_row(FIRST);
+    enter_by_click(&mut app);
+    canvas_key(&mut app, clipboard_key("V"));
+    assert!(receive_paste(&mut server).await == b"default paste");
+    canvas_key(
+        &mut app,
+        KeyData {
+            modifiers: CTRL,
+            ..char_key(" ").into()
+        },
+    );
+    assert_mode(&app, InputMode::Normal);
+    drop(app);
+    server.shutdown().await;
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn tc_109_16_live_daemon_pty_multi_chunk_paste_round_trip() {
+    let prefix = "a".repeat(4095);
+    let suffix = "🔑".repeat(260);
+    let expected = [prefix.as_str(), "é\r", suffix.as_str(), "\rz"].concat();
+    let clipboard = MemoryClipboard::default();
+    clipboard.set(Some(
+        [prefix.as_str(), "é\r\n", suffix.as_str(), "\nz"].concat(),
+    ));
+    let mut live =
+        raw_pty::LiveDaemon::start(private_endpoint(), FIRST, expected.len(), |events| {
+            seed_project(events, Some("repo-a"));
+        })
+        .await;
+    let mut app = MountedApp::connect_with(
+        &live.endpoint,
+        Default::default(),
+        clipboard.service(),
+        empty_selection(),
+    )
+    .await;
+    app.click_row(FIRST);
+    render_until(&mut app.dom, |dom| canvas_has_text(dom, "PTY ready")).await;
+    enter_by_key(&mut app);
+    canvas_key(&mut app, clipboard_key("V"));
+    let bytes = with_dom_work(&mut app.dom, live.observed_bytes()).await;
+    assert!(
+        bytes == expected.as_bytes(),
+        "native PTY received different bytes"
+    );
+    let requests = live.requests();
+    assert_eq!(requests.len(), 2);
+    let mut forwarded = Vec::new();
+    for request in requests {
+        let raw_bytes = assert_input(request, FIRST);
+        assert!(str::from_utf8(&raw_bytes).is_ok());
+        forwarded.extend(raw_bytes);
+    }
+    assert!(forwarded == expected.as_bytes());
+    live.assert_quiet().await;
+    drop(app);
+    live.stop().await;
 }
