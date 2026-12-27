@@ -3,9 +3,12 @@ use std::io;
 use std::time::Duration;
 
 use core_protocol::{
-    ProjectHarness, ProjectInfo, ServerEvent, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
+    ClientRequest, ControlMessage, ControlReply, MAX_CONTROL_EVENT_BYTES,
+    MAX_CONTROL_REQUEST_BYTES, PROTOCOL_VERSION, ProjectHarness, ProjectInfo, ServerEvent,
+    TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
 };
 use daemon::local_ipc::{EventPublisher, IpcServer, RoutedRequest};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -43,10 +46,14 @@ pub struct TestServer {
 impl TestServer {
     #[allow(dead_code)]
     pub async fn next_request(&mut self) -> RoutedRequest {
+        self.next_request_for("control request").await
+    }
+
+    pub async fn next_request_for(&mut self, context: &str) -> RoutedRequest {
         timeout(DEADLINE, self.requests.recv())
             .await
-            .expect("expected a control request")
-            .expect("control server is running")
+            .unwrap_or_else(|_| panic!("timed out waiting for {context}"))
+            .unwrap_or_else(|| panic!("control server stopped while waiting for {context}"))
     }
 
     #[allow(dead_code)]
@@ -79,7 +86,7 @@ pub fn start_server(endpoint: &OsStr, seed: impl FnOnce(&EventPublisher)) -> Tes
     let events = server.publisher();
     seed(&events);
     let (stop, stopped) = oneshot::channel();
-    let (requests_tx, requests) = mpsc::channel(1);
+    let (requests_tx, requests) = mpsc::channel(16);
     let shutdown = async {
         let _ = stopped.await;
     };
@@ -150,4 +157,84 @@ pub fn project_event(
         recent_projects,
         revision,
     }
+}
+
+#[cfg(unix)]
+type Client = tokio::net::UnixStream;
+#[cfg(windows)]
+type Client = tokio::net::windows::named_pipe::NamedPipeClient;
+
+#[allow(dead_code)]
+pub async fn connect_client(endpoint: &OsStr, deadline: Duration) -> io::Result<Client> {
+    #[cfg(unix)]
+    let connect = Client::connect(endpoint);
+    #[cfg(windows)]
+    let connect = async {
+        let options = tokio::net::windows::named_pipe::ClientOptions::new();
+        loop {
+            match options.open(endpoint) {
+                Err(error) if error.raw_os_error() == Some(231) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => return result,
+            }
+        }
+    };
+    timeout(deadline, connect).await?
+}
+
+async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<serde_json::Value> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_CONTROL_EVENT_BYTES as u64 + 1)
+        .read_until(b'\n', &mut bytes)
+        .await?;
+    if bytes.pop() != Some(b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incomplete control frame",
+        ));
+    }
+    let frame: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if frame["protocol_version"] != PROTOCOL_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected control protocol version",
+        ));
+    }
+    Ok(frame)
+}
+
+#[allow(dead_code)]
+pub async fn read_event(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<ServerEvent> {
+    Ok(serde_json::from_value::<ControlMessage<ServerEvent>>(read_frame(reader).await?)?.payload)
+}
+
+#[allow(dead_code)]
+pub async fn send_command(
+    endpoint: &OsStr,
+    request: &ClientRequest,
+    deadline: Duration,
+) -> io::Result<ControlReply> {
+    timeout(deadline, async {
+        let mut bytes = serde_json::to_vec(&ControlMessage::new(request))?;
+        if bytes.len() > MAX_CONTROL_REQUEST_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "oversized control request",
+            ));
+        }
+        bytes.push(b'\n');
+        let mut client = connect_client(endpoint, deadline).await?;
+        client.write_all(&bytes).await?;
+        let mut reader = BufReader::new(client);
+        loop {
+            let frame = read_frame(&mut reader).await?;
+            if frame.get("response").is_some() {
+                return Ok(serde_json::from_value::<ControlMessage<ControlReply>>(frame)?.payload);
+            }
+            serde_json::from_value::<ControlMessage<ServerEvent>>(frame)?;
+        }
+    })
+    .await?
 }

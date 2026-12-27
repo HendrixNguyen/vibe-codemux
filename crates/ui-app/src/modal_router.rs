@@ -525,6 +525,7 @@ pub(crate) struct PassthroughBindings {
     pub reconcile: Callback<()>,
     pub focus_terminal: Callback<()>,
     pub enter: Callback<bool>,
+    pub exit_intentionally: Callback<()>,
     pub keydown: Callback<KeyboardEvent, bool>,
     pub mounted: Callback<(String, u64, MountedEvent)>,
 }
@@ -565,6 +566,14 @@ pub(crate) fn use_passthrough_router(
         enter: use_callback({
             let mut router = router.clone();
             move |move_focus| router.enter(move_focus)
+        }),
+        exit_intentionally: use_callback({
+            let mut router = router.clone();
+            move |()| {
+                if *input_mode.peek() == InputMode::PtyPassthrough {
+                    router.exit_intentionally();
+                }
+            }
         }),
         keydown: use_callback({
             let mut router = router;

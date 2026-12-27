@@ -3,17 +3,23 @@ mod css;
 #[path = "support/click.rs"]
 mod events;
 #[allow(dead_code)]
+#[path = "support/git_fixture.rs"]
+mod git_fixture;
+#[allow(dead_code)]
 #[path = "support/ipc.rs"]
 mod ipc;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "support/raw_pty.rs"]
+mod raw_pty;
 
 use std::{
     cell::RefCell,
     ffi::{OsStr, OsString},
     fs,
     future::Future,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     rc::Rc,
     time::Duration,
 };
@@ -56,12 +62,11 @@ use ui_app::{
     viewport_stream::ViewportStreamStatus,
 };
 
+use git_fixture::init_fixture_repo;
 use ipc::{DEADLINE, private_endpoint, ticket};
 
 #[cfg(windows)]
-use tokio::net::windows::named_pipe::{
-    ClientOptions, NamedPipeClient as Client, NamedPipeServer, ServerOptions,
-};
+use tokio::net::windows::named_pipe::{NamedPipeClient as Client, NamedPipeServer, ServerOptions};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream as Client};
 
@@ -476,6 +481,7 @@ struct FooterFixture {
     endpoint: OsString,
     selection: Rc<RefCell<(String, Option<TaskTicket>, bool)>>,
     outcomes: Rc<RefCell<Vec<TriageActionOutcome>>>,
+    triggered: Rc<RefCell<Vec<FooterAction>>>,
     keys: Rc<RefCell<Vec<Key>>>,
     in_drawer: bool,
 }
@@ -483,6 +489,7 @@ struct FooterFixture {
 fn footer_root(fixture: FooterFixture) -> Element {
     let (ticket_id, ticket, daemon_connected) = fixture.selection.borrow().clone();
     let outcomes = fixture.outcomes;
+    let triggered = fixture.triggered;
     let keys = fixture.keys;
     let footer = rsx! {
         DrawerActionFooter {
@@ -491,6 +498,7 @@ fn footer_root(fixture: FooterFixture) -> Element {
             ticket: ticket.clone(),
             daemon_connected,
             on_action_result: move |outcome| outcomes.borrow_mut().push(outcome),
+            on_action_triggered: move |action| triggered.borrow_mut().push(action),
         }
     };
     let snapshot = use_signal(|| None);
@@ -531,6 +539,7 @@ impl FooterDom {
             endpoint: endpoint.to_owned(),
             selection: Rc::new(RefCell::new((ticket.id.clone(), Some(ticket), connected))),
             outcomes: Rc::default(),
+            triggered: Rc::default(),
             keys: Rc::default(),
             in_drawer,
         };
@@ -963,88 +972,8 @@ Start-Sleep -Seconds 2
     }
 }
 
-fn fixture_git(workspace: &Path, args: &[&str], input: Option<&[u8]>) -> Vec<u8> {
-    let mut command = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key
-            .as_encoded_bytes()
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"GIT_"))
-        {
-            command.env_remove(key);
-        }
-    }
-    let mut git = command
-        .current_dir(workspace)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", ".git/no-global-config")
-        .args([
-            "--git-dir=.git",
-            "--work-tree=.",
-            "-c",
-            "core.hooksPath=.git/no-hooks",
-        ])
-        .args(args)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    if let Some(input) = input {
-        git.stdin.take().unwrap().write_all(input).unwrap();
-    }
-    let output = git.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output.stdout
-}
-
-fn init_fixture_repo(workspace: &Path) {
-    fixture_git(
-        workspace,
-        &["init", "--quiet", "--initial-branch=fixture", "--template="],
-        None,
-    );
-    let git_dir = fixture_git(workspace, &["rev-parse", "--absolute-git-dir"], None);
-    let git_dir = std::str::from_utf8(&git_dir)
-        .unwrap()
-        .trim_end_matches(['\r', '\n']);
-    assert_eq!(
-        Path::new(git_dir).canonicalize().unwrap(),
-        workspace.canonicalize().unwrap().join(".git"),
-        "fixture Git directory must be inside the disposable workspace",
-    );
-    fixture_git(
-        workspace,
-        &["fast-import", "--quiet"],
-        Some(b"commit refs/heads/fixture\ncommitter Fixture <fixture@example.invalid> 1 +0000\ndata 4\ninit\n\n"),
-    );
-}
-
 async fn connect_subscriber(endpoint: &OsStr) -> BufReader<Client> {
-    #[cfg(unix)]
-    let client = Client::connect(endpoint).await.unwrap();
-    #[cfg(windows)]
-    let client = timeout(LIVE_DEADLINE, async {
-        loop {
-            match ClientOptions::new().open(endpoint) {
-                Err(error) if error.raw_os_error() == Some(231) => {
-                    sleep(Duration::from_millis(5)).await
-                }
-                result => return result.unwrap(),
-            }
-        }
-    })
-    .await
-    .unwrap();
-    BufReader::new(client)
+    BufReader::new(ipc::connect_client(endpoint, LIVE_DEADLINE).await.unwrap())
 }
 
 struct LiveDaemon {
@@ -1064,7 +993,7 @@ impl LiveDaemon {
         let workspace = root.path().join("workspace");
         let fleet = workspace.join(".fleet");
         fs::create_dir_all(&fleet).unwrap();
-        init_fixture_repo(&workspace);
+        init_fixture_repo(&workspace, "fixture");
         let (binary, args) = worker.command(root.path());
         let args = serde_json::to_string(&args).unwrap();
         fs::write(fleet.join("harnesses.toml"), format!(
@@ -1317,4 +1246,60 @@ fn tc_36_16_css_covers_drawer_footer_and_preserves_existing_animations() {
     ] {
         assert_eq!(css::FLEET_CSS.matches(rule).count(), 1, "{rule}");
     }
+}
+
+#[tokio::test]
+async fn tc_37_01_on_action_triggered_fires_synchronously_on_enabled_clicks() {
+    let (_root, endpoint) = private_endpoint();
+    let mut mock = MockIpc::bind(&endpoint);
+    for (action, wire) in [
+        (Approve, TriageAction::ApprovePrompt("p-1".into())),
+        (Reject, TriageAction::RejectTool),
+        (Abort, TriageAction::AbortTicket),
+    ] {
+        let mut ui = FooterDom::mount(&endpoint, ticket(1, needs_you(Some("p-1"))), true, false);
+        events::click(&ui.dom, ui.element(action.id()).element_id(&ui.dom));
+        assert_eq!(ui.fixture.triggered.borrow().as_slice(), [action]);
+        ui.assert_outcomes(&[]);
+        let mut stream = ui.during(mock.request(FIRST, wire)).await;
+        reply(&mut stream, OK).await;
+        ui.wait_for_outcomes(1).await;
+    }
+}
+
+#[tokio::test]
+async fn tc_37_02_on_action_triggered_skips_disabled_disconnected_and_pending_clicks() {
+    let (_root, endpoint) = private_endpoint();
+    let mut mock = MockIpc::bind(&endpoint);
+    let prompt = ticket(1, needs_you(Some("p-1")));
+    let mut ui = FooterDom::mount(&endpoint, ticket(1, working()), true, false);
+    for action in [Approve, Reject] {
+        ui.click(action);
+    }
+    for (snapshot, connected) in [
+        (Some(ticket(1, failed())), true),
+        (Some(prompt.clone()), false),
+        (None, true),
+        (Some(ticket(2, needs_you(Some("p-1")))), true),
+    ] {
+        ui.select(FIRST, snapshot, connected);
+        for action in FooterAction::ALL {
+            ui.click(action);
+        }
+    }
+    assert!(ui.fixture.triggered.borrow().is_empty());
+    ui.during(mock.assert_quiet()).await;
+
+    ui.select(FIRST, Some(prompt), true);
+    let approve = ui.element(Approve.id()).element_id(&ui.dom);
+    events::click(&ui.dom, approve);
+    events::click(&ui.dom, approve);
+    let mut stream = ui
+        .during(mock.request(FIRST, TriageAction::ApprovePrompt("p-1".into())))
+        .await;
+    ui.click(Approve);
+    assert_eq!(ui.fixture.triggered.borrow().as_slice(), [Approve]);
+    ui.during(mock.assert_quiet()).await;
+    reply(&mut stream, OK).await;
+    ui.wait_for_outcomes(1).await;
 }
