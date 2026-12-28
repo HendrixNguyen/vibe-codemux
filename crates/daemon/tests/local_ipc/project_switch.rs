@@ -11,11 +11,7 @@ struct RunningDaemon<'a> {
 
 impl<'a> RunningDaemon<'a> {
     fn start(endpoint: &'a Endpoint, state: &'a Path) -> Self {
-        let home = endpoint._directory.path().join("home");
-        fs::create_dir_all(&home).unwrap();
         let output = daemon_command(endpoint, state)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
             .args(["--run-for", "60"])
             .output()
             .unwrap();
@@ -123,11 +119,12 @@ async fn switching_keeps_live_workers_receipts_and_recents() {
     assert_eq!(first["project"]["name"], "Project Á");
     assert_eq!(first["project"]["branch"], "main");
     assert_eq!(first["project"]["base_branches"], json!(["main"]));
-    assert_eq!(first["project"]["harnesses"]["alpha"]["available"], true);
-    assert_eq!(
-        first["project"]["harnesses"]["alpha"]["supports_headless"],
-        false
-    );
+    let harnesses = &first["project"]["harnesses"];
+    for id in core_protocol::default_profiles().keys() {
+        assert_eq!(harnesses[id]["auth_readiness"], "not_installed", "{id}");
+    }
+    assert_eq!(harnesses["alpha"]["available"], true);
+    assert_eq!(harnesses["alpha"]["supports_headless"], false);
     assert!(first["revision"].as_u64().unwrap() > 0);
 
     let request = at_revision(a_request, &first["revision"]);

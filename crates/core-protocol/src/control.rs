@@ -98,6 +98,11 @@ pub enum ClientRequest {
         ticket_id: String,
         hook: HookEvent,
     },
+    /// Re-run bounded auth readiness probes for the active project.
+    RefreshHarnessAuth {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness_id: Option<String>,
+    },
 }
 
 /// Advisory signals from a running harness. Hooks never carry operator approval.
@@ -150,11 +155,31 @@ pub enum ServerEvent {
     },
 }
 
+/// Non-interactive authentication readiness state for a configured harness CLI.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthReadiness {
+    NotInstalled,
+    NotSignedIn,
+    Ready,
+    #[default]
+    Unknown,
+}
+
+impl AuthReadiness {
+    /// Whether this state can be omitted on the wire for v1 backward compatibility.
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectHarness {
     pub binary: String,
     pub available: bool,
     pub supports_headless: bool,
+    #[serde(default, skip_serializing_if = "AuthReadiness::is_unknown")]
+    pub auth_readiness: AuthReadiness,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

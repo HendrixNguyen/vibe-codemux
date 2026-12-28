@@ -2,10 +2,12 @@ mod support;
 
 use std::collections::HashSet;
 
-use core_protocol::TicketLane;
+use core_protocol::{AuthReadiness, TicketLane};
+use dioxus::core::{AttributeValue, Mutation};
 use dioxus::prelude::*;
 use ui_app::badges::{
-    BADGE, HarnessPill, Indicator, LaneBadge, LaneBadgeKind, NEUTRAL, harness_style,
+    AuthReadinessBadge, BADGE, HarnessPill, Indicator, LaneBadge, LaneBadgeKind, NEUTRAL,
+    auth_readiness_style, harness_style,
 };
 
 use LaneBadgeKind::{Failed, InReview, Merged, NeedsYou, ReadyToMerge, Working};
@@ -173,4 +175,56 @@ fn neutral_and_pulse_tokens_are_shared() {
     assert_eq!(colors.len(), LaneBadgeKind::ALL.len());
     assert!(matches!(NeedsYou.indicator(), Indicator::Dot(_)));
     assert_eq!(NeedsYou.indicator(), Working.indicator());
+}
+
+#[test]
+fn auth_readiness_badges_render_labels_colors_and_wire_names() {
+    for (state, label, color, glyph, wire) in [
+        (
+            AuthReadiness::NotInstalled,
+            "Not installed",
+            Failed.color(),
+            "⚠",
+            "not_installed",
+        ),
+        (
+            AuthReadiness::NotSignedIn,
+            "Not signed in",
+            NeedsYou.color(),
+            "⚠",
+            "not_signed_in",
+        ),
+        (
+            AuthReadiness::Ready,
+            "Ready",
+            ReadyToMerge.color(),
+            "✓",
+            "ready",
+        ),
+        (
+            AuthReadiness::Unknown,
+            "Auth unknown",
+            NEUTRAL,
+            "?",
+            "unknown",
+        ),
+    ] {
+        assert_eq!(auth_readiness_style(state), (label, color, glyph));
+        let mut dom = VirtualDom::new_with_props(
+            |readiness: AuthReadiness| rsx! { AuthReadinessBadge { readiness } },
+            state,
+        );
+        let edits = dom.rebuild_to_vec().edits;
+        assert!(edits.iter().any(|edit| matches!(
+            edit, Mutation::SetAttribute {
+                name: "data-auth-readiness", value: AttributeValue::Text(value), ..
+            } if value == wire
+        )));
+        let (classes, mut texts) = support::render_edits(edits);
+        let mut expected_texts = vec![label, glyph];
+        texts.sort_unstable();
+        expected_texts.sort_unstable();
+        assert_eq!(classes, [format!("{BADGE} {color}")]);
+        assert_eq!(texts, expected_texts);
+    }
 }

@@ -12,6 +12,7 @@ use core_protocol::{ClientRequest, ControlReply, RequestError, TaskTicket};
 use crate::control_command::{COMMAND_TIMEOUT, CommandError, send_command, send_command_from_ui};
 
 pub const CREATE_TICKET_TIMEOUT: Duration = COMMAND_TIMEOUT;
+pub const DAEMON_BUSY_MESSAGE: &str = "The daemon is busy admitting a ticket, switching projects, or checking harness auth. Try again shortly.";
 const CONNECT_FAILED: &str = "Could not connect to the daemon. Try again when it is connected.";
 const REPLY_LOST: &str = "The daemon did not confirm creation. Check the board for the ticket.";
 
@@ -131,6 +132,39 @@ pub(crate) async fn send_from_ui(
     interpret_ticket_reply(send_command_from_ui(endpoint, request).await)
 }
 
+pub async fn send_refresh_harness_auth(
+    endpoint: &OsStr,
+    harness_id: Option<String>,
+) -> Result<(), RequestError> {
+    send_refresh_harness_auth_with_timeout(endpoint, harness_id, COMMAND_TIMEOUT).await
+}
+
+pub async fn send_refresh_harness_auth_with_timeout(
+    endpoint: &OsStr,
+    harness_id: Option<String>,
+    deadline: Duration,
+) -> Result<(), RequestError> {
+    let request = ClientRequest::RefreshHarnessAuth { harness_id };
+    interpret_refresh_reply(send_command(endpoint, request, deadline).await)
+}
+
+pub(crate) async fn refresh_harness_auth_from_ui(
+    endpoint: OsString,
+    harness_id: Option<String>,
+) -> Result<(), RequestError> {
+    let request = ClientRequest::RefreshHarnessAuth { harness_id };
+    interpret_refresh_reply(send_command_from_ui(endpoint, request).await)
+}
+
+fn interpret_refresh_reply(result: Result<ControlReply, CommandError>) -> Result<(), RequestError> {
+    match result {
+        Ok(ControlReply::Ok { ticket_id: None }) => Ok(()),
+        Ok(ControlReply::Error { code }) => Err(code),
+        Err(CommandError::InvalidRequest) => Err(RequestError::InvalidRequest),
+        Ok(ControlReply::Ok { .. }) | Err(_) => Err(RequestError::SessionIo),
+    }
+}
+
 /// Board matches are hints only. Ticket snapshots carry no admission receipt key.
 pub fn matching_board_tickets(
     pending: &PendingSubmission,
@@ -155,9 +189,7 @@ pub fn format_request_error(error: RequestError) -> &'static str {
         RequestError::UnsupportedVersion => "The UI and daemon use different protocol versions.",
         RequestError::UnsupportedRequest => "Open a project before creating a ticket.",
         RequestError::NotFound => "The daemon could not find the requested resource.",
-        RequestError::Busy => {
-            "The daemon is busy admitting a ticket or switching projects. Try again shortly."
-        }
+        RequestError::Busy => DAEMON_BUSY_MESSAGE,
         RequestError::SessionIo => "The daemon could not start the ticket session.",
         RequestError::HarnessUnavailable => {
             "The selected harness CLI is not installed or could not be found on PATH. Install it or choose another harness."

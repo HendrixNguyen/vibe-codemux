@@ -1,18 +1,25 @@
+#[path = "spawn_modal/auth_readiness.rs"]
+mod auth_readiness;
 #[path = "support/css.rs"]
 mod css;
 #[path = "support/click.rs"]
 mod events;
+#[allow(dead_code)]
+#[path = "support/inspection.rs"]
+mod inspection;
 #[path = "support/ipc.rs"]
-mod fixtures;
+mod ipc;
 #[path = "spawn_modal/project_switch.rs"]
 mod project_switch;
 mod support;
+#[path = "../../daemon/tests/support/vendor_profiles.rs"]
+mod vendor_profiles;
 
 use std::{collections::BTreeSet, ffi::OsStr, fs, path::Path, process::Command, time::Duration};
 
 use core_protocol::{
-    ClientRequest, ControlMessage, ControlReply, CreateTicketMode, PROTOCOL_VERSION, RequestError,
-    ServerEvent, TicketLane,
+    AuthReadiness, ClientRequest, ControlMessage, ControlReply, CreateTicketMode, PROTOCOL_VERSION,
+    RequestError, ServerEvent, TicketLane,
 };
 use daemon::{
     Lifecycle,
@@ -27,6 +34,7 @@ use dioxus::{
     prelude::*,
 };
 use fixtures::{DEADLINE, private_endpoint, start_server, ticket};
+use ipc as fixtures;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -35,7 +43,7 @@ use tokio::{
 };
 use ui_app::{
     App, ControlEndpoint,
-    badges::FAILED_TEXT,
+    badges::{BADGE, FAILED_TEXT, auth_readiness_style},
     chrome::{InputMode, NEW_TICKET_BUTTON_CLASS},
     create_ticket::{
         CreateTicketError, CreateTicketOutcome, format_request_error, generate_client_request_key,
@@ -43,9 +51,9 @@ use ui_app::{
     },
     fleet_state::FleetUiState,
     spawn_modal::{
-        MODAL_BACKDROP_CLASS, MODAL_CANCEL_CLASS, MODAL_INPUT_CLASS, MODAL_PANEL_CLASS,
-        MODAL_SUBMIT_CLASS, MODAL_WARNING_CLASS, ModalKeyAction, SpawnContext, SpawnFormDraft,
-        evaluate_modal_key,
+        MODAL_AUTH_ACTIONS_CLASS, MODAL_AUTH_ROW_CLASS, MODAL_BACKDROP_CLASS, MODAL_CANCEL_CLASS,
+        MODAL_INPUT_CLASS, MODAL_PANEL_CLASS, MODAL_REFRESH_BUTTON_CLASS, MODAL_SUBMIT_CLASS,
+        MODAL_WARNING_CLASS, ModalKeyAction, SpawnContext, SpawnFormDraft, evaluate_modal_key,
     },
 };
 
@@ -206,6 +214,7 @@ fn spawn_context_hydrates_harnesses_branches_and_validates_form() {
 fn with_all_harnesses_available(mut context: SpawnContext) -> SpawnContext {
     for profile in context.profiles.values_mut() {
         profile.available = true;
+        profile.auth_readiness = AuthReadiness::Unknown;
     }
     context
 }
@@ -527,8 +536,11 @@ async fn n_hotkey_and_button_open_modal_and_typing_n_inserts_text_only() {
     assert!(has_text(&closed, "Normal mode"));
     assert_eq!(*app.mode.peek(), InputMode::Normal);
 
-    let edits = app.open(false);
-    events::click(&app.dom, listener(&edits, "click", 0));
+    app.open(false);
+    events::click(
+        &app.dom,
+        inspection::by_id(&app.dom, "spawn-cancel").element_id(&app.dom),
+    );
     let closed = app.dom.render_immediate_to_vec().edits;
     assert!(has_text(&closed, "Normal mode"));
     drop(app);
@@ -778,16 +790,14 @@ fn seed_modal_project(repo: &Path, base: &str, harness: &str) {
     fs::create_dir_all(repo.join(".fleet")).unwrap();
     let executable = std::env::current_exe().unwrap();
     let prefix = ["--ignored", "--exact", "capture_modal_worker_args", "--"];
-    fs::write(
-        repo.join(".fleet/harnesses.toml"),
-        harness_config(
-            harness,
-            executable.to_str().unwrap(),
-            &[&prefix[..], &[harness, "interactive", "{prompt}"]].concat(),
-            &[&prefix[..], &[harness, "headless", "{prompt}"]].concat(),
-        ),
-    )
-    .unwrap();
+    let mut config = harness_config(
+        harness,
+        executable.to_str().unwrap(),
+        &[&prefix[..], &[harness, "interactive", "{prompt}"]].concat(),
+        &[&prefix[..], &[harness, "headless", "{prompt}"]].concat(),
+    );
+    config.push_str(&vendor_profiles::missing_vendor_profiles(&[harness]));
+    fs::write(repo.join(".fleet/harnesses.toml"), config).unwrap();
     fs::write(
         repo.join(".fleet/config.toml"),
         format!("base_branch = '{base}'"),
@@ -982,7 +992,7 @@ async fn unavailable_harness_warns_and_blocks_submit_until_an_installed_harness_
     )));
     assert!(has_text(&form, "Claude Code (Not installed)"));
     assert!(has_text(&form, "Codex CLI"));
-    let submit = modal_action_button(&app.dom, &form, "spawn-submit");
+    let submit = inspection::by_id(&app.dom, "spawn-submit").element_id(&app.dom);
     let disabled_is = |edits: &[Mutation], expected| {
         edits.iter().any(|edit| matches!(edit,
             Mutation::SetAttribute { name: "disabled", id, value: AttributeValue::Bool(disabled), .. }
@@ -1082,48 +1092,8 @@ async fn harness_switch_clears_missing_cli_rejection_but_preserves_other_daemon_
     }
 }
 
-fn modal_action_button(dom: &VirtualDom, edits: &[Mutation], expected_id: &str) -> ElementId {
-    let root = dom.get_scope(ScopeId::APP).unwrap().root_node();
-    let modal = component_root(dom, root, "SpawnTicketModal").expect("modal mounted");
-    let actions = component_root(dom, modal, "SpawnModalActions").expect("modal actions mounted");
-    // Dioxus stores literal IDs in templates. The conditional action buttons are template roots.
-    let has_id = |attr: &TemplateAttribute| matches!(attr, TemplateAttribute::Static { name: "id", value, .. } if *value == expected_id);
-    let template_button = actions
-        .dynamic_nodes
-        .iter()
-        .filter_map(|node| match node {
-            DynamicNode::Fragment(nodes) => Some(nodes),
-            _ => None,
-        })
-        .flatten()
-        .find_map(|node| {
-            node.template
-                .roots
-                .iter()
-                .enumerate()
-                .find_map(|(index, root)| match root {
-                    TemplateNode::Element {
-                        tag: "button",
-                        attrs,
-                        ..
-                    } if attrs.iter().any(has_id) => node.mounted_root(index, dom),
-                    _ => None,
-                })
-        });
-    edits
-        .iter()
-        .rev()
-        .find_map(|edit| match edit {
-            Mutation::LoadTemplate { id, .. } if Some(*id) == template_button => Some(*id),
-            _ => attribute(edit, "id")
-                .filter(|(_, value)| *value == expected_id)
-                .map(|(id, _)| id),
-        })
-        .unwrap_or_else(|| panic!("missing modal action button {expected_id}"))
-}
-
-fn recovery_button(dom: &VirtualDom, edits: &[Mutation]) -> ElementId {
-    modal_action_button(dom, edits, "spawn-check-status")
+fn recovery_button(dom: &VirtualDom) -> ElementId {
+    inspection::by_id(dom, "spawn-check-status").element_id(dom)
 }
 
 fn unselected_board_button(edits: &[Mutation]) -> ElementId {
@@ -1221,14 +1191,13 @@ impl RecoveryFixture {
         self.app.submit(&form);
         let (command, original) = self.submit_create(&form).await;
         drop(command);
-        let edits = self
-            .app
+        self.app
             .until(|_, edits| has_text(edits, "Check Status"))
             .await;
         self.wire.assert_quiet(&mut self.app).await;
         LostCreate {
             key: create_key(original),
-            check_status: recovery_button(&self.app.dom, &edits),
+            check_status: recovery_button(&self.app.dom),
             form: listener(&form, "submit", 0),
             harness: listener(&form, "change", 0),
         }
@@ -1329,7 +1298,7 @@ async fn check_status_after_daemon_replacement_cannot_create_a_duplicate() {
         },
     )
     .await;
-    let edits = fixture
+    fixture
         .app
         .until(|_, edits| has_text(edits, "Create as New Ticket"))
         .await;
@@ -1337,7 +1306,7 @@ async fn check_status_after_daemon_replacement_cannot_create_a_duplicate() {
     assert_eq!(*fixture.app.mode.peek(), InputMode::ModalOpen);
     fixture.wire.assert_quiet(&mut fixture.app).await;
 
-    events::click(&fixture.app.dom, recovery_button(&fixture.app.dom, &edits));
+    events::click(&fixture.app.dom, recovery_button(&fixture.app.dom));
     fixture.app.dom.render_immediate_to_vec();
     let (_, explicit_create) = fixture.wire.request_phase("explicit create").await;
     assert_ne!(create_key(explicit_create), key);
@@ -1380,7 +1349,7 @@ async fn lookup_timeout_preserves_pending_key_and_blocks_duplicate_creation() {
     let board = fixture.expect_advisory_matches(&[&admitted]).await;
     let admitted_button = unselected_board_button(&board);
     let retry = fixture
-        .check_status(recovery_button(&fixture.app.dom, &edits), key)
+        .check_status(recovery_button(&fixture.app.dom), key)
         .await;
     fixture
         .expect_selected(retry, admitted, admitted_button)
@@ -1455,8 +1424,21 @@ fn fleet_css_covers_spawn_modal_classes() {
         MODAL_SUBMIT_CLASS,
         MODAL_CANCEL_CLASS,
         MODAL_WARNING_CLASS,
+        MODAL_AUTH_ROW_CLASS,
+        MODAL_REFRESH_BUTTON_CLASS,
+        MODAL_AUTH_ACTIONS_CLASS,
+        BADGE,
     ]
     .into_iter()
+    .chain(
+        [
+            AuthReadiness::NotInstalled,
+            AuthReadiness::NotSignedIn,
+            AuthReadiness::Ready,
+            AuthReadiness::Unknown,
+        ]
+        .map(|state| auth_readiness_style(state).1),
+    )
     .flat_map(str::split_whitespace)
     {
         css::assert_class(utility);

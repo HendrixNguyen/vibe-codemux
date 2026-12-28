@@ -1,5 +1,8 @@
 #![cfg(any(unix, windows))]
 
+#[path = "support/daemon_fixture.rs"]
+mod daemon_fixture;
+
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -40,6 +43,7 @@ struct Fixture {
     endpoint: OsString,
     repo: Repository,
     directory: TempDir,
+    home: std::path::PathBuf,
 }
 
 impl Fixture {
@@ -97,6 +101,7 @@ impl Fixture {
         let fixture = Self {
             endpoint,
             repo,
+            home: daemon_fixture::isolated_home(directory.path()),
             directory,
         };
         let output = fixture
@@ -111,17 +116,11 @@ impl Fixture {
     }
 
     fn daemon_command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fleet-daemon"));
-        command
-            .arg("--state-dir")
-            .arg(self.directory.path().join("state"))
-            .arg("--ipc-endpoint")
-            .arg(&self.endpoint);
-        #[cfg(unix)]
-        command.env("HOME", self.directory.path());
-        #[cfg(windows)]
-        command.env("USERPROFILE", self.directory.path());
-        command
+        daemon_fixture::command(
+            &self.home,
+            &self.directory.path().join("state"),
+            &self.endpoint,
+        )
     }
 
     fn assert_git_counts(&self, tickets: usize) {

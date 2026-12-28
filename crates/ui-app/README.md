@@ -62,14 +62,17 @@ use **Open Project…** in the header, **Open Project** in the empty workspace, 
 select a recent path. Choose the root of the primary Git checkout.
 
 A deliberate selection through the same-user local IPC endpoint grants the daemon
-authority to admit tickets in that checkout. Configured harnesses can execute
-commands. The daemon stores up to 10 recent checkout paths independently of ticket
-recovery. At startup, it reads only bounded regular files for recents and ignores invalid storage. It validates each recent path again when you select it.
+authority to run harness readiness checks and admit tickets in that checkout.
+Checks use the configured executable paths for supported harnesses. The daemon
+stores up to 10 recent checkout paths independently of ticket recovery. At
+startup, it reads only bounded regular files for recents and ignores invalid
+storage. It validates each recent path again when you select it.
 
 Switching preserves existing workers and their worktrees. The newly selected
 project's worker limit applies globally to subsequent admissions. An admission or
-another selection in progress can temporarily return `Busy`. Reselecting the
-same checkout reloads Fleet configuration and checks harness availability again.
+another selection or auth refresh in progress can temporarily return `Busy`.
+Reselecting the same checkout reloads Fleet configuration and checks harness
+availability and auth readiness again.
 
 The header reflects the daemon's latest snapshot, including after reconnecting
 following an unconfirmed switch. Upgrade `fleet-daemon` and `fleet-ui` together
@@ -87,9 +90,36 @@ harness's interactive arguments. Headless Full-Auto uses its headless arguments
 with the task prompt substituted for `{prompt}`. A successful submission selects
 the ticket in the board.
 
+The harness badge shows **Ready**, **Not signed in**, **Not installed**, or
+**Auth unknown**. If Headless Full-Auto is blocked because the harness is signed
+out, sign in through the harness's interactive CLI or choose **Switch to
+Interactive PTY**. Use **Refresh auth** after signing in or installing the CLI.
+Refreshing the same checkout preserves a valid draft.
+
 If the reply is lost, the modal lists possible board matches as unconfirmed.
 **Check Status** queries the daemon's receipt by key. A confirmed ticket is
 selected and the modal closes. If the receipt is missing or the UI observes a
 disconnect, check the board and choose **Dismiss** or **Create as New Ticket**.
 Creating again uses a fresh request key and the execution settings shown in the modal. It requires the original project revision. If the daemon reports incomplete cleanup, the modal keeps the worktree warning visible across project refreshes.
 After a project switch, dismiss the recovery prompt to create a ticket in the new project.
+
+## Harness auth readiness IPC
+
+The daemon checks Claude Code, Codex, OpenCode, and Kilo when the profile uses
+the vendor's bare command name and the executable resolves through an absolute
+entry on the daemon's trusted `PATH`, outside the selected checkout. Installed
+executable overrides, Gemini CLI (`agy`), and custom harnesses report `unknown`.
+Executable lookup, process launch, and concurrent probes share a four-second
+deadline. Timed-out probes terminate their process group on Unix or their Job
+Object on Windows.
+The daemon publishes readiness values and keeps the diagnostic output out of
+logs and IPC. [Claude Code CLI](https://code.claude.com/docs/en/cli-reference),
+[Codex CLI](https://learn.chatgpt.com/docs/developer-commands),
+[OpenCode CLI](https://opencode.ai/docs/cli/providers/),
+[Kilo CLI](https://kilo.ai/docs/code-with-ai/platforms/cli-reference).
+
+Send a v1 `refresh_harness_auth` command with an optional `harness_id`. Omit
+the ID to recheck every configured harness in the active project. On success
+the daemon increments the project revision, broadcasts one `project_changed`
+snapshot, and replies with `ok`. Missing `auth_readiness` fields in v1 snapshots
+default to `unknown`.

@@ -5,17 +5,18 @@ use std::{
 };
 
 use core_protocol::{
-    ClientRequest, CreateTicketMode, ProjectConfig, ProjectHarness, ProjectInfo, RequestError,
-    default_profiles, load_harnesses, project_harnesses,
+    AuthReadiness, ClientRequest, CreateTicketMode, ProjectConfig, ProjectHarness, ProjectInfo,
+    RequestError, default_profiles, load_harnesses, project_harnesses,
 };
 use dioxus::prelude::*;
 
 use crate::{
-    badges::{FAILED_TEXT, harness_style},
+    badges::{AuthReadinessBadge, FAILED_TEXT, auth_readiness_style, harness_style},
     chrome::{InputMode, git_output},
     create_ticket::{
         CreateTicketError, CreateTicketOutcome, PendingSubmission, SubmitState,
-        format_request_error, generate_client_request_key, matching_board_tickets, send_from_ui,
+        format_request_error, generate_client_request_key, matching_board_tickets,
+        refresh_harness_auth_from_ui, send_from_ui,
     },
     fleet_state::FleetUiState,
 };
@@ -27,9 +28,14 @@ pub const MODAL_SUBMIT_CLASS: &str = "rounded-md bg-indigo-600 px-4 py-2 font-se
 pub const MODAL_CANCEL_CLASS: &str = "rounded-md border border-zinc-700 px-4 py-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50";
 pub const MODAL_WARNING_CLASS: &str =
     "rounded-md border border-amber-500/30 bg-amber-500/15 px-3 py-2 text-amber-400";
+pub const MODAL_AUTH_ROW_CLASS: &str = "flex flex-wrap items-center justify-between gap-2";
+pub const MODAL_REFRESH_BUTTON_CLASS: &str = "rounded-md border border-zinc-700 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50";
+pub const MODAL_AUTH_ACTIONS_CLASS: &str = "mt-2 flex flex-wrap items-center gap-2";
+const HEADLESS_AUTH_WARNING: &str = "Sign in to this harness interactively before running Headless Full-Auto, or switch to Interactive PTY.";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpawnContext {
+    pub project_path: Option<String>,
     pub profiles: BTreeMap<String, ProjectHarness>,
     pub default_base_branch: String,
     pub base_branches: Vec<String>,
@@ -39,6 +45,7 @@ pub struct SpawnContext {
 impl SpawnContext {
     pub fn from_project(project: &ProjectInfo) -> Self {
         Self {
+            project_path: Some(project.path.clone()),
             profiles: project.harnesses.clone(),
             default_base_branch: project.default_base_branch.clone(),
             base_branches: project.base_branches.clone(),
@@ -88,6 +95,7 @@ impl SpawnContext {
 
         let profiles = profiles.unwrap_or_else(default_profiles);
         Self {
+            project_path: repo.and_then(|path| path.to_str().map(str::to_owned)),
             profiles: project_harnesses(&profiles, repo.unwrap_or_else(|| Path::new("."))),
             default_base_branch,
             base_branches,
@@ -110,12 +118,39 @@ impl SpawnContext {
             .unwrap_or_default()
     }
 
+    pub fn harness_auth_readiness(&self, harness_id: &str) -> AuthReadiness {
+        match self.profiles.get(harness_id) {
+            Some(profile) if profile.available => match profile.auth_readiness {
+                AuthReadiness::NotInstalled => AuthReadiness::Unknown,
+                readiness => readiness,
+            },
+            _ => AuthReadiness::NotInstalled,
+        }
+    }
+
+    pub fn is_headless_auth_blocked(&self, harness_id: &str, mode: CreateTicketMode) -> bool {
+        self.profiles
+            .get(harness_id)
+            .is_some_and(|profile| headless_auth_blocked(profile, mode))
+    }
+
+    pub fn headless_auth_warning(
+        &self,
+        harness_id: &str,
+        mode: CreateTicketMode,
+    ) -> Option<String> {
+        self.is_headless_auth_blocked(harness_id, mode)
+            .then(|| HEADLESS_AUTH_WARNING.to_owned())
+    }
+
     pub fn harness_option_label(&self, harness_id: &str) -> String {
         let label = harness_style(harness_id).0;
-        if self.is_harness_available(harness_id) {
-            label.into()
-        } else {
-            format!("{label} (Not installed)")
+        let readiness = self.harness_auth_readiness(harness_id);
+        match readiness {
+            AuthReadiness::NotInstalled | AuthReadiness::NotSignedIn => {
+                format!("{label} ({})", auth_readiness_style(readiness).0)
+            }
+            AuthReadiness::Ready | AuthReadiness::Unknown => label.into(),
         }
     }
 
@@ -129,6 +164,12 @@ impl SpawnContext {
             )
         })
     }
+}
+
+fn headless_auth_blocked(profile: &ProjectHarness, mode: CreateTicketMode) -> bool {
+    mode == CreateTicketMode::Headless
+        && profile.available
+        && profile.auth_readiness == AuthReadiness::NotSignedIn
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -166,6 +207,9 @@ impl SpawnFormDraft {
         let profile = profiles
             .get(&self.harness_id)
             .ok_or(ValidationError("Select a configured harness."))?;
+        if headless_auth_blocked(profile, self.mode) {
+            return Err(ValidationError(HEADLESS_AUTH_WARNING));
+        }
         if self.mode == CreateTicketMode::Headless && !profile.supports_headless {
             return Err(ValidationError(
                 "This harness has no headless arguments configured.",
@@ -419,28 +463,131 @@ fn refresh_project_draft(draft: &mut SpawnFormDraft, context: &SpawnContext) {
     draft.mode = CreateTicketMode::Interactive;
 }
 
-fn effective_draft(
-    draft: &SpawnFormDraft,
-    draft_revision: u64,
-    displayed_revision: u64,
-    context: &SpawnContext,
-) -> SpawnFormDraft {
-    let mut effective = draft.clone();
-    if draft_revision != displayed_revision {
-        refresh_project_draft(&mut effective, context);
+#[derive(Clone)]
+struct DraftProject {
+    revision: u64,
+    path: Option<String>,
+}
+
+impl DraftProject {
+    fn resolve(
+        &self,
+        draft: &SpawnFormDraft,
+        revision: u64,
+        context: &SpawnContext,
+    ) -> SpawnFormDraft {
+        let mut effective = draft.clone();
+        if self.revision != revision {
+            let same_checkout = self.path.is_some()
+                && self.path == context.project_path
+                && draft.base_branch == context.default_base_branch;
+            if let Some(profile) = context
+                .profiles
+                .get(&draft.harness_id)
+                .filter(|_| same_checkout)
+            {
+                if !profile.supports_headless {
+                    effective.mode = CreateTicketMode::Interactive;
+                }
+            } else {
+                refresh_project_draft(&mut effective, context);
+            }
+        }
+        effective
     }
-    effective
+}
+
+#[derive(Clone, Copy)]
+struct ProjectDraft {
+    form: Signal<SpawnFormDraft>,
+    project: Signal<DraftProject>,
+}
+
+impl ProjectDraft {
+    fn peek(self, revision: u64, context: &SpawnContext) -> SpawnFormDraft {
+        self.project
+            .peek()
+            .resolve(&self.form.peek(), revision, context)
+    }
+
+    fn read(self, revision: u64, context: &SpawnContext) -> SpawnFormDraft {
+        self.project
+            .read()
+            .resolve(&self.form.read(), revision, context)
+    }
+}
+
+fn use_project_draft(
+    context: &SpawnContext,
+    project_revision: u64,
+    mut feedback: SubmissionFeedback,
+    auth_refresh: AuthRefresh,
+) -> ProjectDraft {
+    let mut draft = ProjectDraft {
+        form: use_signal(|| SpawnFormDraft::for_context(context)),
+        project: use_signal(|| DraftProject {
+            revision: project_revision,
+            path: context.project_path.clone(),
+        }),
+    };
+    let context = context.clone();
+    use_effect(use_reactive!(|context, project_revision| {
+        let state = feedback.state.read();
+        let failed = matches!(*state, SubmitState::Failed { .. });
+        let editable = failed || matches!(*state, SubmitState::Idle);
+        drop(state);
+        if editable && project_revision != 0 && draft.project.peek().revision != project_revision {
+            let effective = draft.peek(project_revision, &context);
+            if draft.project.peek().path != context.project_path {
+                auth_refresh.clear_error();
+            }
+            draft.form.set(effective);
+            draft.project.set(DraftProject {
+                revision: project_revision,
+                path: context.project_path.clone(),
+            });
+            feedback.clear_input_errors();
+            if failed {
+                feedback.state.set(SubmitState::Idle);
+            }
+        }
+    }));
+    draft
 }
 
 #[derive(Clone, Copy)]
 struct SubmissionFeedback {
     state: Signal<SubmitState>,
+    validation_error: Signal<Option<ValidationError>>,
     missing_cli: Signal<bool>,
     cleanup_warning: Signal<bool>,
     on_created: EventHandler<String>,
 }
 
 impl SubmissionFeedback {
+    fn clear_input_errors(mut self) {
+        self.validation_error.set(None);
+        self.missing_cli.set(false);
+    }
+
+    fn change_harness(
+        mut self,
+        mut draft: Signal<SpawnFormDraft>,
+        auth_refresh: AuthRefresh,
+        harness_id: String,
+    ) {
+        if draft.peek().harness_id != harness_id {
+            draft.write().harness_id = harness_id;
+            self.validation_error.set(None);
+            auth_refresh.clear_error();
+            if *self.missing_cli.peek() && matches!(*self.state.peek(), SubmitState::Failed { .. })
+            {
+                self.missing_cli.set(false);
+                self.state.set(SubmitState::Idle);
+            }
+        }
+    }
+
     fn finish(mut self, result: SubmissionResolution, same_project: bool) {
         match result {
             SubmissionResolution::Created(id) => self.on_created.call(id),
@@ -483,55 +630,33 @@ async fn submit_ticket(
     feedback.finish(resolve(result, pending, generation), same_project);
 }
 
-#[component]
-pub fn SpawnTicketModal(
+#[derive(Clone)]
+struct ModalTarget {
     endpoint: OsString,
     fleet: FleetUiState,
-    context: SpawnContext,
-    project_revision: u64,
-    mut submission: Signal<SubmitState>,
-    on_close: EventHandler<()>,
-    on_created: EventHandler<String>,
-) -> Element {
-    let mut draft = use_signal(|| SpawnFormDraft::for_context(&context));
-    let mut validation_error = use_signal(|| None::<ValidationError>);
-    let mut missing_cli_failure = use_signal(|| false);
-    let mut draft_revision = use_signal(|| project_revision);
-    let cleanup_warning = use_signal(|| false);
-    let displayed_generation = (fleet.connection_generation)();
-    let feedback = SubmissionFeedback {
-        state: submission,
-        missing_cli: missing_cli_failure,
-        cleanup_warning,
-        on_created,
-    };
+    revision: u64,
+    generation: u64,
+}
 
-    use_effect(use_reactive!(|context, project_revision| {
-        let state = submission.read();
-        let editable = matches!(*state, SubmitState::Idle | SubmitState::Failed { .. });
-        let failed = matches!(*state, SubmitState::Failed { .. });
-        drop(state);
-        if editable && project_revision != 0 && *draft_revision.peek() != project_revision {
-            let effective = effective_draft(
-                &draft.peek(),
-                *draft_revision.peek(),
-                project_revision,
-                &context,
-            );
-            draft.set(effective);
-            draft_revision.set(project_revision);
-            validation_error.set(None);
-            missing_cli_failure.set(false);
-            if failed {
-                submission.set(SubmitState::Idle);
-            }
-        }
-    }));
+impl ModalTarget {
+    fn is_current(&self) -> bool {
+        self.generation == *self.fleet.connection_generation.peek()
+            && self.fleet.peek_selected_revision() == Some(self.revision)
+    }
+}
 
+fn use_submission(
+    target: ModalTarget,
+    context: &SpawnContext,
+    draft: ProjectDraft,
+    mut feedback: SubmissionFeedback,
+    auth_refresh: AuthRefresh,
+) -> Callback<SubmissionAction> {
+    let fleet = target.fleet;
     use_effect(move || {
         let generation = (fleet.connection_generation)();
         let receipt_lost = matches!(
-            &*submission.read(),
+            &*feedback.state.read(),
             SubmitState::Indeterminate { pending, receipt_unavailable: false, .. }
                 if pending.connection_generation != generation
         );
@@ -539,79 +664,156 @@ pub fn SpawnTicketModal(
             && let SubmitState::Indeterminate {
                 receipt_unavailable,
                 ..
-            } = &mut *submission.write()
+            } = &mut *feedback.state.write()
         {
             *receipt_unavailable = true;
         }
     });
 
-    let submit = use_callback({
-        let context = context.clone();
-        move |action: SubmissionAction| {
-            if !*fleet.daemon_connected.peek() {
+    let context = context.clone();
+    use_callback(move |action: SubmissionAction| {
+        if !*fleet.daemon_connected.peek() {
+            return;
+        }
+        if !matches!(action, SubmissionAction::CheckStatus)
+            && (*auth_refresh.in_flight.peek() || !target.is_current())
+        {
+            return;
+        }
+        let effective = draft.peek(target.revision, &context);
+        let prepared = action.prepare(
+            &feedback.state.peek(),
+            &effective,
+            &context,
+            fleet,
+            target.revision,
+        );
+        let (request, pending) = match prepared {
+            Ok(Some(submission)) => submission,
+            Ok(None) => return,
+            Err(error) => {
+                feedback.validation_error.set(Some(error));
                 return;
             }
-            if !matches!(action, SubmissionAction::CheckStatus)
-                && (displayed_generation != *fleet.connection_generation.peek()
-                    || fleet.peek_selected_revision() != Some(project_revision))
+        };
+        feedback.clear_input_errors();
+        feedback.state.set(SubmitState::Submitting);
+        spawn(submit_ticket(
+            target.endpoint.clone(),
+            fleet,
+            action,
+            request,
+            pending,
+            feedback,
+        ));
+    })
+}
+
+#[derive(Clone, Copy)]
+struct AuthRefresh {
+    in_flight: Signal<bool>,
+    error: Signal<Option<&'static str>>,
+}
+
+impl AuthRefresh {
+    fn clear_error(mut self) {
+        self.error.set(None);
+    }
+
+    fn use_request(
+        mut self,
+        target: ModalTarget,
+        draft: Signal<SpawnFormDraft>,
+        harness_id: Option<String>,
+    ) -> Callback<()> {
+        use_callback(move |()| {
+            let Some(harness_id) = harness_id.as_ref() else {
+                return;
+            };
+            if *self.in_flight.peek()
+                || !*target.fleet.daemon_connected.peek()
+                || !target.is_current()
             {
                 return;
             }
-            let effective = effective_draft(
-                &draft.peek(),
-                *draft_revision.peek(),
-                project_revision,
-                &context,
-            );
-            let prepared = action.prepare(
-                &submission.peek(),
-                &effective,
-                &context,
-                fleet,
-                project_revision,
-            );
-            let (request, pending) = match prepared {
-                Ok(Some(submission)) => submission,
-                Ok(None) => return,
-                Err(error) => {
-                    validation_error.set(Some(error));
-                    return;
+            self.in_flight.set(true);
+            self.clear_error();
+            let target = target.clone();
+            let harness_id = harness_id.clone();
+            spawn(async move {
+                let result =
+                    refresh_harness_auth_from_ui(target.endpoint.clone(), Some(harness_id.clone()))
+                        .await;
+                self.in_flight.set(false);
+                if target.is_current() && draft.peek().harness_id == harness_id {
+                    self.error.set(result.err().map(|code| match code {
+                        RequestError::Busy => format_request_error(code),
+                        _ => "Could not check harness auth. Try Refresh auth again.",
+                    }));
                 }
-            };
-            validation_error.set(None);
-            missing_cli_failure.set(false);
-            submission.set(SubmitState::Submitting);
-            spawn(submit_ticket(
-                endpoint.clone(),
-                fleet,
-                action,
-                request,
-                pending,
-                feedback,
-            ));
-        }
-    });
+            });
+        })
+    }
+}
 
-    let change_harness = move |harness_id: String| {
-        if draft.peek().harness_id == harness_id {
-            return;
-        }
-        draft.write().harness_id = harness_id;
-        validation_error.set(None);
-        if *missing_cli_failure.peek() && matches!(*submission.peek(), SubmitState::Failed { .. }) {
-            missing_cli_failure.set(false);
-            submission.set(SubmitState::Idle);
-        }
+#[component]
+pub fn SpawnTicketModal(
+    endpoint: OsString,
+    fleet: FleetUiState,
+    context: SpawnContext,
+    project_revision: u64,
+    submission: Signal<SubmitState>,
+    on_close: EventHandler<()>,
+    on_created: EventHandler<String>,
+    #[props(default)] auth_action_slot: Option<Element>,
+) -> Element {
+    let feedback = SubmissionFeedback {
+        state: submission,
+        validation_error: use_signal(|| None),
+        missing_cli: use_signal(|| false),
+        cleanup_warning: use_signal(|| false),
+        on_created,
     };
+    let auth_refresh = AuthRefresh {
+        in_flight: use_signal(|| false),
+        error: use_signal(|| None),
+    };
+    let target = ModalTarget {
+        endpoint,
+        fleet,
+        revision: project_revision,
+        generation: (fleet.connection_generation)(),
+    };
+    let draft = use_project_draft(&context, project_revision, feedback, auth_refresh);
+    let submit = use_submission(target.clone(), &context, draft, feedback, auth_refresh);
+    let change_harness = move |id| feedback.change_harness(draft.form, auth_refresh, id);
 
     let fields_disabled = matches!(
         *submission.read(),
         SubmitState::Submitting | SubmitState::Indeterminate { .. }
     );
-    let values = effective_draft(&draft.read(), draft_revision(), project_revision, &context);
+    let values = draft.read(project_revision, &context);
     let harness_available = context.is_harness_available(&values.harness_id);
     let harness_warning = context.unavailable_harness_warning(&values.harness_id);
+    let auth_warning = context.headless_auth_warning(&values.harness_id, values.mode);
+    let headless_auth_blocked = auth_warning.is_some();
+    let can_refresh_auth = !fields_disabled
+        && (fleet.daemon_connected)()
+        && project_revision != 0
+        && context.profiles.contains_key(&values.harness_id);
     let config_warning = context.config_warning.clone();
+    let on_refresh_auth = auth_refresh.use_request(
+        target,
+        draft.form,
+        can_refresh_auth.then(|| values.harness_id.clone()),
+    );
+    let refreshing_auth = (auth_refresh.in_flight)();
+    let mut form = draft.form;
+    let mut validation_error = feedback.validation_error;
+    let change_mode = use_callback(move |mode| {
+        form.write().mode = mode;
+        validation_error.set(None);
+    });
     rsx! {
         div { class: "{MODAL_BACKDROP_CLASS}",
             div {
@@ -631,9 +833,21 @@ pub fn SpawnTicketModal(
                         event.prevent_default();
                         submit.call(SubmissionAction::Create);
                     },
-                    SpawnFormFields { draft, values, context, on_harness_change: change_harness, disabled: fields_disabled || project_revision == 0 }
-                    SpawnStatusBanner { fleet, submission, validation_error, config_warning, harness_warning, cleanup_warning }
-                    SpawnModalActions { fleet, submission, submit, on_close, harness_available, project_revision }
+                    SpawnFormFields {
+                        draft: form, values, context, on_harness_change: change_harness, on_mode_change: change_mode,
+                        disabled: fields_disabled || project_revision == 0,
+                        can_refresh_auth, refreshing_auth, on_refresh_auth,
+                    }
+                    SpawnStatusBanner {
+                        fleet, submission, validation_error, config_warning, harness_warning, cleanup_warning: feedback.cleanup_warning,
+                        auth_warning, auth_action_slot, fields_disabled,
+                        on_switch_interactive: move |()| change_mode.call(CreateTicketMode::Interactive),
+                        refresh_error: (auth_refresh.error)(),
+                    }
+                    SpawnModalActions {
+                        fleet, submission, submit, on_close, harness_available, project_revision,
+                        headless_auth_blocked, refreshing_auth,
+                    }
                 }
             }
         }
@@ -646,20 +860,42 @@ fn SpawnFormFields(
     values: SpawnFormDraft,
     context: SpawnContext,
     on_harness_change: EventHandler<String>,
+    on_mode_change: EventHandler<CreateTicketMode>,
     disabled: bool,
+    can_refresh_auth: bool,
+    refreshing_auth: bool,
+    on_refresh_auth: EventHandler<()>,
 ) -> Element {
     let mode = if values.mode == CreateTicketMode::Headless {
         "headless"
     } else {
         "interactive"
     };
+    let refresh_label = if refreshing_auth {
+        "Checking…"
+    } else {
+        "Refresh auth"
+    };
 
     rsx! {
         fieldset {
             class: "space-y-3",
             disabled,
-            label { class: "block space-y-1",
-                span { class: "block text-zinc-300", "Harness" }
+            div {
+                div { class: "{MODAL_AUTH_ROW_CLASS}",
+                    label { r#for: "spawn-harness", class: "text-zinc-300", "Harness" }
+                    div { class: "flex items-center gap-2",
+                        AuthReadinessBadge { readiness: context.harness_auth_readiness(&values.harness_id) }
+                        button {
+                            id: "spawn-refresh-auth",
+                            r#type: "button",
+                            class: "{MODAL_REFRESH_BUTTON_CLASS}",
+                            disabled: !can_refresh_auth || refreshing_auth,
+                            onclick: move |_| on_refresh_auth.call(()),
+                            "{refresh_label}"
+                        }
+                    }
+                }
                 select {
                     id: "spawn-harness",
                     class: "{MODAL_INPUT_CLASS}",
@@ -681,11 +917,12 @@ fn SpawnFormFields(
                     class: "{MODAL_INPUT_CLASS}",
                     value: "{mode}",
                     onchange: move |event| {
-                        draft.write().mode = if event.value() == "headless" {
+                        let mode = if event.value() == "headless" {
                             CreateTicketMode::Headless
                         } else {
                             CreateTicketMode::Interactive
                         };
+                        on_mode_change.call(mode);
                     },
                     option { value: "interactive", "Interactive PTY" }
                     option { value: "headless", "Headless Full-Auto" }
@@ -738,6 +975,11 @@ fn SpawnStatusBanner(
     config_warning: Option<String>,
     harness_warning: Option<String>,
     cleanup_warning: ReadSignal<bool>,
+    auth_warning: Option<String>,
+    auth_action_slot: Option<Element>,
+    on_switch_interactive: EventHandler<()>,
+    fields_disabled: bool,
+    refresh_error: Option<&'static str>,
 ) -> Element {
     let state = submission.read();
     rsx! {
@@ -746,6 +988,25 @@ fn SpawnStatusBanner(
         }
         if let Some(warning) = harness_warning {
             p { role: "status", class: "{MODAL_WARNING_CLASS}", "{warning}" }
+        }
+        if let Some(warning) = auth_warning {
+            div { id: "spawn-headless-auth-guard", class: "{MODAL_WARNING_CLASS}",
+                p { role: "status", "{warning}" }
+                div { id: "spawn-auth-action-slot", class: "{MODAL_AUTH_ACTIONS_CLASS}",
+                    button {
+                        id: "spawn-switch-interactive",
+                        r#type: "button",
+                        class: "{MODAL_REFRESH_BUTTON_CLASS}",
+                        disabled: fields_disabled,
+                        onclick: move |_| on_switch_interactive.call(()),
+                        "Switch to Interactive PTY"
+                    }
+                    {auth_action_slot}
+                }
+            }
+        }
+        if let Some(error) = refresh_error {
+            p { role: "alert", class: "{FAILED_TEXT}", "{error}" }
         }
         if cleanup_warning() {
             p { role: "alert", class: "{FAILED_TEXT}", {format_request_error(RequestError::AdmissionCleanupFailed)} }
@@ -790,11 +1051,17 @@ fn SpawnModalActions(
     on_close: EventHandler<()>,
     harness_available: bool,
     project_revision: u64,
+    headless_auth_blocked: bool,
+    refreshing_auth: bool,
 ) -> Element {
     let connected = (fleet.daemon_connected)();
     let state = submission.read();
     let submitting = matches!(*state, SubmitState::Submitting);
-    let can_submit = connected && project_revision != 0 && harness_available;
+    let can_submit = connected
+        && project_revision != 0
+        && harness_available
+        && !headless_auth_blocked
+        && !refreshing_auth;
     let can_create_as_new = can_submit
         && matches!(&*state,
             SubmitState::Indeterminate { pending, .. } if pending.project_revision == project_revision

@@ -1,4 +1,4 @@
-use core_protocol::TicketLane;
+use core_protocol::{AuthReadiness, TicketLane};
 use dioxus::prelude::*;
 
 pub const BADGE: &str = "inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-medium";
@@ -93,6 +93,35 @@ pub fn LaneBadge(kind: LaneBadgeKind) -> Element {
     rsx! {
         span { class: "{BADGE} {color}",
             span { aria_hidden: "true", class: "inline-flex items-center", {indicator} }
+            "{label}"
+        }
+    }
+}
+
+/// Label, color classes, and glyph for a harness auth readiness badge.
+pub fn auth_readiness_style(
+    readiness: AuthReadiness,
+) -> (&'static str, &'static str, &'static str) {
+    match readiness {
+        AuthReadiness::NotInstalled => ("Not installed", LaneBadgeKind::Failed.color(), "⚠"),
+        AuthReadiness::NotSignedIn => ("Not signed in", LaneBadgeKind::NeedsYou.color(), "⚠"),
+        AuthReadiness::Ready => ("Ready", LaneBadgeKind::ReadyToMerge.color(), "✓"),
+        AuthReadiness::Unknown => ("Auth unknown", NEUTRAL, "?"),
+    }
+}
+
+#[component]
+pub fn AuthReadinessBadge(readiness: AuthReadiness) -> Element {
+    let (label, color, glyph) = auth_readiness_style(readiness);
+    let wire_name = match readiness {
+        AuthReadiness::NotInstalled => "not_installed",
+        AuthReadiness::NotSignedIn => "not_signed_in",
+        AuthReadiness::Ready => "ready",
+        AuthReadiness::Unknown => "unknown",
+    };
+    rsx! {
+        span { class: "{BADGE} {color}", "data-auth-readiness": wire_name,
+            span { aria_hidden: "true", "{glyph}" }
             "{label}"
         }
     }

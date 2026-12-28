@@ -209,31 +209,46 @@ pub struct DomNode<'a> {
 }
 
 impl<'a> DomNode<'a> {
+    fn attributes(self) -> &'static [TemplateAttribute] {
+        match self.node {
+            TemplateNode::Element { attrs, .. } => attrs,
+            _ => &[],
+        }
+    }
+
+    fn dynamic_attr(self, id: usize, name: &str) -> Option<&'a AttributeValue> {
+        self.vnode.dynamic_attrs[id]
+            .iter()
+            .find(|attr| attr.name == name)
+            .map(|attr| &attr.value)
+    }
+
     pub fn attr(self, name: &str) -> Option<&'a str> {
-        let TemplateNode::Element { attrs, .. } = self.node else {
-            return None;
-        };
-        attrs.iter().find_map(|attr| match attr {
+        self.attributes().iter().find_map(|attr| match attr {
             TemplateAttribute::Static {
                 name: key, value, ..
             } if name == *key => Some(*value),
-            TemplateAttribute::Dynamic { id } => {
-                self.vnode.dynamic_attrs[*id]
-                    .iter()
-                    .find_map(|attr| match &attr.value {
-                        AttributeValue::Text(value) if name == attr.name => Some(value.as_str()),
-                        _ => None,
-                    })
-            }
+            TemplateAttribute::Dynamic { id } => match self.dynamic_attr(*id, name)? {
+                AttributeValue::Text(value) => Some(value.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn bool_attr(self, name: &str) -> Option<bool> {
+        self.attributes().iter().find_map(|attr| match attr {
+            TemplateAttribute::Dynamic { id } => match self.dynamic_attr(*id, name)? {
+                AttributeValue::Bool(value) => Some(*value),
+                _ => None,
+            },
             _ => None,
         })
     }
 
     pub fn element_id(self, dom: &VirtualDom) -> ElementId {
-        let TemplateNode::Element { attrs, .. } = self.node else {
-            panic!("expected element")
-        };
-        attrs
+        self.attributes()
             .iter()
             .find_map(|attr| match attr {
                 TemplateAttribute::Dynamic { id } => self.vnode.mounted_dynamic_attribute(*id, dom),

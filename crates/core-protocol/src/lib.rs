@@ -12,10 +12,10 @@ mod ticket;
 mod viewport;
 
 pub use control::{
-    ClientRequest, ControlMessage, ControlReply, CreateTicketMode, DEFAULT_CONTROL_ENDPOINT,
-    HookEvent, MAX_CONTROL_EVENT_BYTES, MAX_CONTROL_REQUEST_BYTES, MAX_HOOK_REASON_BYTES,
-    PROTOCOL_VERSION, ProjectHarness, ProjectInfo, PtyExitOutcome, RequestError, ServerEvent,
-    TriageAction,
+    AuthReadiness, ClientRequest, ControlMessage, ControlReply, CreateTicketMode,
+    DEFAULT_CONTROL_ENDPOINT, HookEvent, MAX_CONTROL_EVENT_BYTES, MAX_CONTROL_REQUEST_BYTES,
+    MAX_HOOK_REASON_BYTES, PROTOCOL_VERSION, ProjectHarness, ProjectInfo, PtyExitOutcome,
+    RequestError, ServerEvent, TriageAction,
 };
 pub use harness_config::{
     HarnessConfigError, default_profiles, detect_harness_availability,

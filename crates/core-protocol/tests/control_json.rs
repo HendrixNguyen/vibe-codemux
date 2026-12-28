@@ -1,8 +1,8 @@
 use std::fmt::Debug;
 
 use core_protocol::{
-    ClientRequest, ControlMessage, ControlReply, CreateTicketMode, PROTOCOL_VERSION, RequestError,
-    ServerEvent, TriageAction,
+    AuthReadiness, ClientRequest, ControlMessage, ControlReply, CreateTicketMode, PROTOCOL_VERSION,
+    ProjectHarness, RequestError, ServerEvent, TriageAction,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -294,6 +294,7 @@ fn selection_request_replies_and_project_snapshots_round_trip_in_v1() {
                         binary: "codex".into(),
                         available: true,
                         supports_headless: true,
+                        auth_readiness: AuthReadiness::Unknown,
                     },
                 )]
                 .into(),
@@ -309,6 +310,37 @@ fn selection_request_replies_and_project_snapshots_round_trip_in_v1() {
                 "harnesses":{"codex":{"binary":"codex","available":true,"supports_headless":true}}
             }
         }),
+    );
+}
+
+#[test]
+fn auth_readiness_and_refresh_preserve_the_v1_wire_contract() {
+    let legacy = json!({"binary":"codex","available":true,"supports_headless":true});
+    let harness: ProjectHarness = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(harness.auth_readiness, AuthReadiness::Unknown);
+    assert_eq!(serde_json::to_value(harness).unwrap(), legacy);
+
+    for (state, wire) in [
+        (AuthReadiness::NotInstalled, "not_installed"),
+        (AuthReadiness::NotSignedIn, "not_signed_in"),
+        (AuthReadiness::Ready, "ready"),
+        (AuthReadiness::Unknown, "unknown"),
+    ] {
+        assert_eq!(serde_json::to_value(state).unwrap(), json!(wire));
+        assert_eq!(
+            serde_json::from_value::<AuthReadiness>(json!(wire)).unwrap(),
+            state
+        );
+    }
+    assert_message(
+        ClientRequest::RefreshHarnessAuth { harness_id: None },
+        json!({"protocol_version":1,"request":"refresh_harness_auth"}),
+    );
+    assert_message(
+        ClientRequest::RefreshHarnessAuth {
+            harness_id: Some("codex".into()),
+        },
+        json!({"protocol_version":1,"request":"refresh_harness_auth","harness_id":"codex"}),
     );
 }
 

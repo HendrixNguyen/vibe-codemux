@@ -523,10 +523,12 @@ async fn command_reply(
         }
         let envelope: ControlMessage<ClientRequest> =
             serde_json::from_slice(&line).map_err(|_| RequestError::InvalidRequest)?;
-        // Git and filesystem preparation may outlast the ordinary command deadline.
+        // Project preparation, admission, and auth probes can outlast this deadline.
         let wait_for_completion = matches!(
             envelope.payload,
-            ClientRequest::CreateTicket { .. } | ClientRequest::SelectProject { .. }
+            ClientRequest::CreateTicket { .. }
+                | ClientRequest::SelectProject { .. }
+                | ClientRequest::RefreshHarnessAuth { .. }
         );
         let (reply, receive) = oneshot::channel();
         requests
@@ -603,7 +605,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_admission_and_selection_wait_past_the_command_deadline() {
+    async fn admission_selection_and_auth_refresh_wait_past_the_command_deadline() {
         for (request, wait_for_completion) in [
             (
                 serde_json::json!({"request":"create_ticket","title":"x","harness_id":"x","base_branch":"main","prompt":"x"}),
@@ -613,6 +615,7 @@ mod tests {
                 serde_json::json!({"request":"select_project","path":"/repo"}),
                 true,
             ),
+            (serde_json::json!({"request":"refresh_harness_auth"}), true),
             (
                 serde_json::json!({"request":"lookup_create_ticket","client_request_key":"x"}),
                 false,

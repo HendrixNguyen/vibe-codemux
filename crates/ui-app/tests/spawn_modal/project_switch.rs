@@ -1,7 +1,8 @@
 use std::{cell::Cell, rc::Rc};
 
 use ui_app::{
-    chrome::PROJECT_ACTION_CLASS, project_picker::ProjectPicker, shell::OPEN_PROJECT_CLASS,
+    chrome::PROJECT_ACTION_CLASS, create_ticket::DAEMON_BUSY_MESSAGE,
+    project_picker::ProjectPicker, shell::OPEN_PROJECT_CLASS,
 };
 
 use super::*;
@@ -270,8 +271,8 @@ async fn same_revision_reconnect_submits_the_displayed_nondefault_headless_draft
     app.dom.render_immediate_to_vec();
     let (command, mut original) = wire.request().await;
     drop(command);
-    let check = app.until(|_, edits| has_text(edits, "Check Status")).await;
-    let retry_button = recovery_button(&app.dom, &check);
+    app.until(|_, edits| has_text(edits, "Check Status")).await;
+    let retry_button = recovery_button(&app.dom);
     drop(subscriber);
     drop(wire);
     app.until(|_, edits| has_text(edits, "Create as New Ticket"))
@@ -542,13 +543,8 @@ async fn event_before_reply_reorders_three_recents_and_old_reply_cannot_override
         },
     )
     .await;
-    app.until(|_, edits| {
-        has_text(
-            edits,
-            "The daemon is admitting a ticket or switching projects. Try again shortly.",
-        )
-    })
-    .await;
+    app.until(|_, edits| has_text(edits, DAEMON_BUSY_MESSAGE))
+        .await;
     assert_eq!(app.fleet.selected_project_revision(), Some(2));
 }
 
@@ -785,10 +781,7 @@ async fn selection_transport_preserves_error_codes_for_user_feedback() {
     let mut wire = Wire::bind(&endpoint);
     let project = fixtures::project_info("valid-looking", "main");
     for (code, message) in [
-        (
-            RequestError::Busy,
-            "The daemon is admitting a ticket or switching projects. Try again shortly.",
-        ),
+        (RequestError::Busy, DAEMON_BUSY_MESSAGE),
         (
             RequestError::SessionIo,
             "The daemon could not load or save project settings. The previous project remains active.",

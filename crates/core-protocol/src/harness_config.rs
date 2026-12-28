@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{CostTier, HarnessProfile, ProjectHarness};
+use crate::{AuthReadiness, CostTier, HarnessProfile, ProjectHarness};
 use serde::Deserialize;
 
 /// A failure to read or parse a harness configuration file.
@@ -229,16 +229,27 @@ pub fn project_harnesses(
     profiles
         .iter()
         .map(|(id, profile)| {
-            (
-                id.clone(),
-                ProjectHarness {
-                    binary: profile.binary.clone(),
-                    available: availability[id],
-                    supports_headless: !profile.headless_args.is_empty(),
-                },
-            )
+            let available = availability[id];
+            let mut harness = ProjectHarness::from(profile);
+            harness.available = available;
+            if !available {
+                harness.auth_readiness = AuthReadiness::NotInstalled;
+            }
+            (id.clone(), harness)
         })
         .collect()
+}
+
+impl From<&HarnessProfile> for ProjectHarness {
+    /// Build metadata before executable discovery has established availability.
+    fn from(profile: &HarnessProfile) -> Self {
+        Self {
+            binary: profile.binary.clone(),
+            available: false,
+            supports_headless: !profile.headless_args.is_empty(),
+            auth_readiness: AuthReadiness::Unknown,
+        }
+    }
 }
 
 #[cfg(any(windows, test))]

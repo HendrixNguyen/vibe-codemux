@@ -9,6 +9,7 @@ use dioxus::prelude::*;
 
 use crate::{
     control_command::{CommandError, send_command, send_command_from_ui},
+    create_ticket::DAEMON_BUSY_MESSAGE,
     fleet_state::FleetUiState,
     project_picker::ProjectPicker,
 };
@@ -99,9 +100,7 @@ pub fn format_selection_error(error: &SelectProjectError) -> &'static str {
         InvalidPath | Rejected(RequestError::InvalidRequest) => {
             "Choose the root of a valid Git checkout with valid Fleet configuration."
         }
-        Rejected(RequestError::Busy) => {
-            "The daemon is admitting a ticket or switching projects. Try again shortly."
-        }
+        Rejected(RequestError::Busy) => DAEMON_BUSY_MESSAGE,
         Rejected(RequestError::SessionIo) => {
             "The daemon could not load or save project settings. The previous project remains active."
         }
