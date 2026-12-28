@@ -10,7 +10,7 @@ use std::{
 
 use core_protocol::{
     ClientRequest, ControlMessage, ControlReply, PROTOCOL_VERSION, RequestError, ServerEvent,
-    StyledRun, Vt100Snapshot,
+    StyledRun, ViewportCodec, Vt100Snapshot,
 };
 use dioxus::{
     core::{
@@ -24,9 +24,9 @@ use tokio::{
     time::timeout,
 };
 use ui_app::terminal_canvas::{
-    CellMetrics, DEFAULT_BG, DEFAULT_FG, MAX_TERMINAL_CELLS, PtyResizeConfig, PtyResizeDispatcher,
-    PtyResizeError, TERMINAL_CANVAS_CLASS, TERMINAL_CURSOR_CLASS, TERMINAL_EMPTY_CLASS,
-    TERMINAL_GRID_CLASS, TERMINAL_ROW_CLASS, Vt100TerminalCanvas, compute_grid_size,
+    CellMetrics, MAX_TERMINAL_CELLS, PtyResizeConfig, PtyResizeDispatcher, PtyResizeError,
+    TERMINAL_CANVAS_CLASS, TERMINAL_CURSOR_CLASS, TERMINAL_EMPTY_CLASS, TERMINAL_GRID_CLASS,
+    TERMINAL_LINK_CLASS, TERMINAL_ROW_CLASS, Vt100TerminalCanvas, compute_grid_size,
     cursor_overlay_style, format_run_style, should_render_cursor,
 };
 
@@ -41,21 +41,14 @@ mod support;
 
 use ipc::{DEADLINE, private_endpoint};
 
+#[path = "support/terminal.rs"]
+mod terminal;
+use terminal::plain;
+
 const TICKET: &str = "T-33";
 const OK: ControlReply = ControlReply::Ok { ticket_id: None };
 const FULL: (u16, u16) = (40, 120);
 const NO_CONNECTION: Duration = Duration::from_millis(100);
-
-fn plain(text: impl Into<String>) -> StyledRun {
-    StyledRun {
-        foreground: DEFAULT_FG,
-        background: DEFAULT_BG,
-        bold: false,
-        italic: false,
-        underline: false,
-        text: text.into(),
-    }
-}
 
 fn snapshot(rows: Vec<Vec<StyledRun>>) -> Vt100Snapshot {
     Vt100Snapshot {
@@ -63,6 +56,7 @@ fn snapshot(rows: Vec<Vec<StyledRun>>) -> Vt100Snapshot {
         cursor_y: 0,
         cursor_visible: true,
         rows,
+        wrapped_rows: None,
     }
 }
 
@@ -1259,52 +1253,14 @@ while (-not [IO.File]::Exists((Join-Path $PSScriptRoot 'release'))) {
         stream
     }
 
-    // Read a bounded AFM-4 frame directly so the live wire fixture needs no codec dependencies.
     async fn read_snapshot(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vt100Snapshot> {
-        let prefix = stream.read_u32().await?;
-        let size = prefix & 0x7fff_ffff;
-        assert!(
-            (6..=1024 * 1024).contains(&size),
-            "invalid viewport frame size {size}"
-        );
-        let extended = prefix >> 31 != 0;
-        let mut payload = vec![0; size as usize];
+        let codec = ViewportCodec::default();
+        let mut prefix = [0; ViewportCodec::PREFIX_LEN];
+        stream.read_exact(&mut prefix).await?;
+        let header = codec.decode_header(prefix)?;
+        let mut payload = vec![0; header.payload_len];
         stream.read_exact(&mut payload).await?;
-        let mut frame = io::Cursor::new(payload);
-        let cursor_x = frame.read_u16().await?;
-        let cursor_y = frame.read_u16().await?;
-        let row_count = frame.read_u16().await?;
-        let cursor_visible = !extended || frame.read_u8().await? & 1 == 0;
-        let mut rows = Vec::with_capacity(usize::from(row_count));
-        for _ in 0..row_count {
-            let run_count = frame.read_u16().await?;
-            let mut runs = Vec::with_capacity(usize::from(run_count));
-            for _ in 0..run_count {
-                let mut foreground = [0; 3];
-                let mut background = [0; 3];
-                frame.read_exact(&mut foreground).await?;
-                frame.read_exact(&mut background).await?;
-                let flags = frame.read_u8().await?;
-                let mut text = vec![0; usize::from(frame.read_u16().await?)];
-                frame.read_exact(&mut text).await?;
-                runs.push(StyledRun {
-                    foreground,
-                    background,
-                    bold: flags & 1 != 0,
-                    italic: flags & 2 != 0,
-                    underline: extended && flags & 4 != 0,
-                    text: String::from_utf8(text).expect("UTF-8 viewport run"),
-                });
-            }
-            rows.push(runs);
-        }
-        assert_eq!(frame.position(), u64::from(size));
-        Ok(Vt100Snapshot {
-            cursor_x,
-            cursor_y,
-            cursor_visible,
-            rows,
-        })
+        codec.decode_payload(header, &payload)
     }
 
     #[tokio::test]
@@ -1360,6 +1316,7 @@ fn tc_33_21_compiled_css_preserves_ticket_animation_and_covers_canvas() {
         TERMINAL_ROW_CLASS,
         TERMINAL_CURSOR_CLASS,
         TERMINAL_EMPTY_CLASS,
+        TERMINAL_LINK_CLASS,
     ]
     .iter()
     .flat_map(|classes| classes.split_whitespace())

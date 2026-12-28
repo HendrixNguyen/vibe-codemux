@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use core_protocol::{ViewportCodec, Vt100Snapshot};
+use core_protocol::{VIEWPORT_LINKS_CAPABILITY, ViewportCodec, Vt100Snapshot};
 use dioxus::prelude::*;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -159,27 +159,75 @@ async fn stream_viewport(
     ticket_id: &str,
     updates: &watch::Sender<ViewportStreamFrame>,
 ) -> io::Result<()> {
+    // A legacy daemon rejects the prefixed ticket ID and closes before the ack.
+    if !subscribe(endpoint, ticket_id, updates, true).await? {
+        subscribe(endpoint, ticket_id, updates, false).await?;
+    }
+    Ok(())
+}
+
+async fn subscribe(
+    endpoint: &OsStr,
+    ticket_id: &str,
+    updates: &watch::Sender<ViewportStreamFrame>,
+    links: bool,
+) -> io::Result<bool> {
     let stream = ipc::connect(endpoint).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
     timeout(HANDSHAKE_WRITE_TIMEOUT, async {
-        writer
-            .write_all(format!("{ticket_id}\n").as_bytes())
-            .await?;
+        let mut request = Vec::with_capacity(ticket_id.len() + 2);
+        if links {
+            request.push(VIEWPORT_LINKS_CAPABILITY);
+        }
+        request.extend_from_slice(ticket_id.as_bytes());
+        request.push(b'\n');
+        writer.write_all(&request).await?;
         writer.flush().await
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "viewport handshake timed out"))??;
-    // The daemon treats either write-side EOF or any byte after LF as cancellation.
+    if links {
+        let ack = timeout(HANDSHAKE_WRITE_TIMEOUT, reader.read_u8())
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "viewport capability timed out")
+            })?;
+        match ack {
+            Ok(VIEWPORT_LINKS_CAPABILITY) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid viewport capability response",
+                ));
+            }
+        }
+    }
+
+    // Keep the write side alive until the subscription ends.
     let _writer = writer;
     let codec = ViewportCodec::default();
     let mut payload = Vec::new();
-    while let Some(snapshot) = read_viewport_frame(&mut reader, &codec, &mut payload).await? {
+    while let Some(mut snapshot) = read_viewport_frame(&mut reader, &codec, &mut payload).await? {
+        if links {
+            snapshot.wrapped_rows.get_or_insert_with(Vec::new);
+        }
         updates.send_replace(ViewportStreamFrame {
             status: ViewportStreamStatus::Live,
             snapshot: Some(snapshot),
         });
     }
-    Ok(())
+    Ok(true)
 }
 
 type ViewportTarget = (String, u64);

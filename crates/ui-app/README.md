@@ -18,6 +18,18 @@ npm run build:css
 
 The binary embeds the stylesheet and the Inter and JetBrains Mono variable fonts. The font files are from `@fontsource-variable/inter@5.3.2` and `@fontsource-variable/jetbrains-mono@5.3.1`, and their licenses are in `assets/fonts`.
 
+## Opening terminal links
+
+Ctrl-click or Cmd-click an underlined HTTP or HTTPS link to open it in the
+system default browser. The tooltip shows the destination, including when a
+CLI prints an OSC-8 label in place of the URL. Links that soft-wrap across rows
+open the complete URL from any linked fragment. A plain click or drag still
+works for terminal focus and text selection.
+
+Linux uses `xdg-open` and Windows uses `ShellExecuteW`. Both receive a validated
+URL directly. See the [viewport documentation](../../docs/tdd/afm-12-terminal-viewport.md)
+for the OSC-8 parser and wire behavior.
+
 ## Starting the daemon
 
 Fleet UI tries once to start the local daemon when the default control endpoint

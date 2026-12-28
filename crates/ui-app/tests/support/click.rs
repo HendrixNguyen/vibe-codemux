@@ -10,6 +10,15 @@ pub fn click(dom: &VirtualDom, element: ElementId) {
     dispatch(dom, element, "click", (), true);
 }
 
+#[allow(dead_code)]
+pub fn click_with_modifiers(
+    dom: &VirtualDom,
+    element: ElementId,
+    modifiers: Modifiers,
+) -> Event<PlatformEventData> {
+    dispatch(dom, element, "click", modifiers, true)
+}
+
 pub fn dispatch(
     dom: &VirtualDom,
     element: ElementId,
@@ -39,8 +48,10 @@ macro_rules! unused_events {
 }
 
 impl HtmlEventConverter for TestEventConverter {
-    fn convert_mouse_data(&self, _: &PlatformEventData) -> MouseData {
-        MouseData::new(ClickData)
+    fn convert_mouse_data(&self, data: &PlatformEventData) -> MouseData {
+        MouseData::new(ClickData(
+            data.downcast::<Modifiers>().copied().unwrap_or_default(),
+        ))
     }
 
     fn convert_keyboard_data(&self, data: &PlatformEventData) -> KeyboardData {
@@ -86,7 +97,7 @@ impl HtmlEventConverter for TestEventConverter {
     }
 }
 
-struct ClickData;
+struct ClickData(Modifiers);
 
 impl HasMouseData for ClickData {
     fn as_any(&self) -> &dyn Any {
@@ -116,7 +127,7 @@ impl InteractionElementOffset for ClickData {
 
 impl ModifiersInteraction for ClickData {
     fn modifiers(&self) -> Modifiers {
-        Modifiers::empty()
+        self.0
     }
 }
 

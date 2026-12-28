@@ -31,7 +31,10 @@ pub use project_config::{ProjectConfig, ProjectConfigError};
 pub use ticket::{
     CostTier, DiffFile, HarnessProfile, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
 };
-pub use viewport::{StyledRun, ViewportCodec, ViewportFrameHeader, Vt100Snapshot};
+pub use viewport::{
+    MAX_TERMINAL_URL_BYTES, REJECTED_HYPERLINK, StyledRun, VIEWPORT_LINKS_CAPABILITY,
+    ViewportCodec, ViewportFrameHeader, ViewportHyperlinkBudget, Vt100Snapshot,
+};
 
 fn read_optional_config(path: &Path) -> io::Result<Option<String>> {
     match fs::read_to_string(path) {

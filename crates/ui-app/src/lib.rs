@@ -16,6 +16,7 @@ pub mod pty_input;
 pub mod shell;
 pub mod spawn_modal;
 pub mod terminal_canvas;
+pub mod terminal_links;
 pub mod ticket_board;
 pub mod ticket_navigation;
 pub mod ticket_row;

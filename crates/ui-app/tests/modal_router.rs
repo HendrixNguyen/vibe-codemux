@@ -1080,7 +1080,7 @@ async fn tc_35_23_body_status_layout_and_resize_after_reconnect() {
     render_until(&mut app.dom, |_| *connected.peek()).await;
     let mut stream = viewport.subscriber(FIRST).await;
     stream
-        .write_all(&[128, 0, 0, 7, 0, 0, 0, 0, 0, 0, 2])
+        .write_all(&[128, 0, 0, 7, 0, 0, 0, 0, 0, 0, 16])
         .await
         .unwrap();
     render_until(&mut app.dom, |dom| {
