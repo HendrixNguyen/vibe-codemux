@@ -6,8 +6,8 @@ use core_protocol::{AuthReadiness, TicketLane};
 use dioxus::core::{AttributeValue, Mutation};
 use dioxus::prelude::*;
 use ui_app::badges::{
-    AuthReadinessBadge, BADGE, HarnessPill, Indicator, LaneBadge, LaneBadgeKind, NEUTRAL,
-    auth_readiness_style, harness_style,
+    AUTH_STATUS_DOT, AUTH_STATUS_RING, AUTH_UNKNOWN_COLOR, AuthReadinessBadge, BADGE, HarnessPill,
+    Indicator, LaneBadge, LaneBadgeKind, NEUTRAL, auth_readiness_style, harness_style,
 };
 
 use LaneBadgeKind::{Failed, InReview, Merged, NeedsYou, ReadyToMerge, Working};
@@ -179,52 +179,111 @@ fn neutral_and_pulse_tokens_are_shared() {
 
 #[test]
 fn auth_readiness_badges_render_labels_colors_and_wire_names() {
-    for (state, label, color, glyph, wire) in [
+    for (state, label, color, wire) in [
         (
             AuthReadiness::NotInstalled,
             "Not installed",
             Failed.color(),
-            "⚠",
             "not_installed",
         ),
         (
             AuthReadiness::NotSignedIn,
             "Not signed in",
             NeedsYou.color(),
-            "⚠",
             "not_signed_in",
         ),
-        (
-            AuthReadiness::Ready,
-            "Ready",
-            ReadyToMerge.color(),
-            "✓",
-            "ready",
-        ),
+        (AuthReadiness::Ready, "Ready", ReadyToMerge.color(), "ready"),
         (
             AuthReadiness::Unknown,
             "Auth unknown",
-            NEUTRAL,
-            "?",
+            AUTH_UNKNOWN_COLOR,
             "unknown",
         ),
     ] {
-        assert_eq!(auth_readiness_style(state), (label, color, glyph));
+        assert_eq!(auth_readiness_style(state), (label, color));
         let mut dom = VirtualDom::new_with_props(
             |readiness: AuthReadiness| rsx! { AuthReadinessBadge { readiness } },
             state,
         );
         let edits = dom.rebuild_to_vec().edits;
-        assert!(edits.iter().any(|edit| matches!(
-            edit, Mutation::SetAttribute {
-                name: "data-auth-readiness", value: AttributeValue::Text(value), ..
-            } if value == wire
-        )));
-        let (classes, mut texts) = support::render_edits(edits);
-        let mut expected_texts = vec![label, glyph];
-        texts.sort_unstable();
-        expected_texts.sort_unstable();
-        assert_eq!(classes, [format!("{BADGE} {color}")]);
-        assert_eq!(texts, expected_texts);
+        fn has_static_attr(
+            vnode: &dioxus::core::VNode,
+            dom: &VirtualDom,
+            key: &str,
+            expected: &str,
+        ) -> bool {
+            fn walk_node(
+                node: &dioxus::core::TemplateNode,
+                vnode: &dioxus::core::VNode,
+                dom: &VirtualDom,
+                key: &str,
+                expected: &str,
+            ) -> bool {
+                match node {
+                    dioxus::core::TemplateNode::Element {
+                        attrs, children, ..
+                    } => {
+                        attrs.iter().any(|attr| {
+                            matches!(
+                                attr,
+                                dioxus::core::TemplateAttribute::Static { name, value, .. }
+                                    if *name == key && *value == expected
+                            )
+                        }) || children
+                            .iter()
+                            .any(|child| walk_node(child, vnode, dom, key, expected))
+                    }
+                    dioxus::core::TemplateNode::Dynamic { id } => match &vnode.dynamic_nodes[*id] {
+                        dioxus::core::DynamicNode::Component(comp) => {
+                            comp.mounted_scope(*id, vnode, dom).is_some_and(|scope| {
+                                has_static_attr(scope.root_node(), dom, key, expected)
+                            })
+                        }
+                        dioxus::core::DynamicNode::Fragment(children) => children
+                            .iter()
+                            .any(|child| has_static_attr(child, dom, key, expected)),
+                        _ => false,
+                    },
+                    dioxus::core::TemplateNode::Text { .. } => false,
+                }
+            }
+            vnode
+                .template
+                .roots
+                .iter()
+                .any(|node| walk_node(node, vnode, dom, key, expected))
+        }
+        assert!(
+            edits.iter().any(|edit| matches!(
+                edit, Mutation::SetAttribute {
+                    name: "role", value: AttributeValue::Text(value), ..
+                } if value == "img"
+            )) || has_static_attr(dom.base_scope().root_node(), &dom, "role", "img"),
+            "{state:?}: expected role=img"
+        );
+        for (attr, expected) in [
+            ("aria-label", label),
+            ("title", label),
+            ("data-auth-readiness", wire),
+        ] {
+            assert!(
+                edits.iter().any(|edit| matches!(
+                    edit, Mutation::SetAttribute {
+                        name, value: AttributeValue::Text(value), ..
+                    } if *name == attr && value == expected
+                )),
+                "{state:?}: expected {attr}={expected}"
+            );
+        }
+        let (classes, texts) = support::render_edits(edits);
+        assert_eq!(
+            classes,
+            [
+                format!("{AUTH_STATUS_RING} {color}"),
+                AUTH_STATUS_DOT.into()
+            ],
+            "{state:?}"
+        );
+        assert!(texts.is_empty(), "{state:?}: unexpected text {texts:?}");
     }
 }

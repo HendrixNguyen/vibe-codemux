@@ -43,7 +43,7 @@ use tokio::{
 };
 use ui_app::{
     App, ControlEndpoint,
-    badges::{BADGE, FAILED_TEXT, auth_readiness_style},
+    badges::{AUTH_STATUS_DOT, AUTH_STATUS_RING, BADGE, FAILED_TEXT, auth_readiness_style},
     chrome::{InputMode, NEW_TICKET_BUTTON_CLASS},
     create_ticket::{
         CreateTicketError, CreateTicketOutcome, format_request_error, generate_client_request_key,
@@ -1427,6 +1427,8 @@ fn fleet_css_covers_spawn_modal_classes() {
         MODAL_AUTH_ROW_CLASS,
         MODAL_REFRESH_BUTTON_CLASS,
         MODAL_AUTH_ACTIONS_CLASS,
+        AUTH_STATUS_RING,
+        AUTH_STATUS_DOT,
         BADGE,
     ]
     .into_iter()

@@ -881,19 +881,19 @@ fn SpawnFormFields(
         fieldset {
             class: "space-y-3",
             disabled,
-            div {
+            div { class: "space-y-1",
                 div { class: "{MODAL_AUTH_ROW_CLASS}",
-                    label { r#for: "spawn-harness", class: "text-zinc-300", "Harness" }
                     div { class: "flex items-center gap-2",
+                        label { r#for: "spawn-harness", class: "text-zinc-300", "Harness" }
                         AuthReadinessBadge { readiness: context.harness_auth_readiness(&values.harness_id) }
-                        button {
-                            id: "spawn-refresh-auth",
-                            r#type: "button",
-                            class: "{MODAL_REFRESH_BUTTON_CLASS}",
-                            disabled: !can_refresh_auth || refreshing_auth,
-                            onclick: move |_| on_refresh_auth.call(()),
-                            "{refresh_label}"
-                        }
+                    }
+                    button {
+                        id: "spawn-refresh-auth",
+                        r#type: "button",
+                        class: "{MODAL_REFRESH_BUTTON_CLASS}",
+                        disabled: !can_refresh_auth || refreshing_auth,
+                        onclick: move |_| on_refresh_auth.call(()),
+                        "{refresh_label}"
                     }
                 }
                 select {

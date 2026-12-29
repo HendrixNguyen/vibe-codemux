@@ -90,8 +90,9 @@ harness's interactive arguments. Headless Full-Auto uses its headless arguments
 with the task prompt substituted for `{prompt}`. A successful submission selects
 the ticket in the board.
 
-The harness badge shows **Ready**, **Not signed in**, **Not installed**, or
-**Auth unknown**. If Headless Full-Auto is blocked because the harness is signed
+The color-coded status dot beside the **Harness** label indicates **Ready**,
+**Not signed in**, **Not installed**, or **Auth unknown** (hover for the label).
+If Headless Full-Auto is blocked because the harness is signed
 out, sign in through the harness's interactive CLI or choose **Switch to
 Interactive PTY**. Use **Refresh auth** after signing in or installing the CLI.
 Refreshing the same checkout preserves a valid draft.
