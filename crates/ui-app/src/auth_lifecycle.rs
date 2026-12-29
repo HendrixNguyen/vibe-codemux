@@ -61,6 +61,7 @@ pub(crate) struct AuthState {
     pub(crate) start_error: Signal<Option<String>>,
     stop_error: Signal<Option<StopError>>,
     stopping: Signal<Option<SessionIdentity>>,
+    dismissed_during_start: Signal<Vec<SessionIdentity>>,
 }
 
 impl AuthState {
@@ -98,6 +99,7 @@ pub(crate) fn use_auth_state() -> AuthState {
         start_error: use_signal(|| None),
         stop_error: use_signal(|| None),
         stopping: use_signal(|| None),
+        dismissed_during_start: use_signal(Vec::new),
     }
 }
 
@@ -118,6 +120,11 @@ pub(crate) fn use_auth_lifecycle(
 ) -> AuthActions {
     let dismiss = use_callback(move |()| {
         let previous = state.overlay.peek().as_ref().map(AuthOverlay::identity);
+        if state.starting.peek().is_some()
+            && let Some(previous) = &previous
+        {
+            state.dismissed_during_start.write().push(previous.clone());
+        }
         state.stopping.set(None);
         state.stop_error.set(None);
         if let Some(next) = latest_overlay(fleet)
@@ -173,6 +180,7 @@ pub(crate) fn use_auth_lifecycle(
             state.start_error.set(None);
             spawn(async move {
                 let result = start_auth_session_from_ui(endpoint, harness_id).await;
+                let dismissed = state.dismissed_during_start.take();
                 state.starting.set(None);
                 if generation != *fleet.connection_generation.peek() {
                     state.start_error.set(Some(
@@ -186,8 +194,24 @@ pub(crate) fn use_auth_lifecycle(
                             session,
                             generation,
                         };
+                        let identity = reply.identity();
+                        let current = state.overlay.peek().clone();
+                        if dismissed.contains(&identity)
+                            || current
+                                .as_ref()
+                                .is_some_and(|overlay| overlay.identity() != identity)
+                        {
+                            return;
+                        }
                         let latest = latest_overlay(fleet)
-                            .filter(|next| next.running() || next.identity() == reply.identity())
+                            .filter(|next| {
+                                let next_id = next.identity();
+                                next_id == identity
+                                    || (current.is_none()
+                                        && next.running()
+                                        && !dismissed.contains(&next_id))
+                            })
+                            .or(current)
                             .unwrap_or(reply);
                         if state.overlay.peek().as_ref() != Some(&latest) {
                             state.show(latest, opened);

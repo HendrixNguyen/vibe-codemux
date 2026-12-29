@@ -345,6 +345,7 @@ async fn exercise_selection_barrier(shutdown_before_release: bool) {
 
 struct ProjectIpcFixture {
     endpoint: OsString,
+    registry: ViewportRegistry,
     queue: mpsc::Sender<RoutedRequest>,
     dispatcher_stop: Option<oneshot::Sender<()>>,
     dispatcher: tokio::task::JoinHandle<io::Result<()>>,
@@ -354,6 +355,10 @@ struct ProjectIpcFixture {
 
 impl ProjectIpcFixture {
     fn start(root: &Path, auth_probe: AuthProbe) -> Self {
+        Self::start_with_hooks(root, auth_probe, DispatchHooks::default())
+    }
+
+    fn start_with_hooks(root: &Path, auth_probe: AuthProbe, hooks: DispatchHooks) -> Self {
         let endpoint = private_endpoint(root);
         let server = IpcServer::bind(&endpoint).unwrap();
         let events = server.publisher();
@@ -368,6 +373,7 @@ impl ProjectIpcFixture {
             Some(queue.clone()),
         ));
         let (stop, stopped) = oneshot::channel();
+        let registry = ViewportRegistry::default();
         let dispatcher = tokio::spawn(run_inner(
             None,
             DispatchConfig {
@@ -375,16 +381,17 @@ impl ProjectIpcFixture {
                 worktree_root: root.join("worktrees"),
                 ipc_endpoint: endpoint.clone(),
             },
-            ViewportRegistry::default(),
+            registry.clone(),
             requests,
             events,
             async {
                 let _ = stopped.await;
             },
-            DispatchHooks::default(),
+            hooks,
         ));
         Self {
             endpoint,
+            registry,
             queue,
             dispatcher_stop: Some(stop),
             dispatcher,
@@ -621,6 +628,152 @@ async fn delayed_refresh_resolution_leaves_ipc_responsive() {
 #[tokio::test]
 async fn delayed_refresh_launch_leaves_ipc_responsive() {
     verify_auth_deadline(DelayedProbeStage::RefreshLaunch).await;
+}
+
+#[derive(Clone, Copy)]
+enum PendingStartAction {
+    Commit,
+    Disconnect,
+    Shutdown,
+}
+
+#[tokio::test]
+async fn delayed_auth_start_leaves_ipc_responsive_and_reserves_the_slot() {
+    exercise_pending_auth_start(PendingStartAction::Commit).await;
+}
+
+#[tokio::test]
+async fn disconnect_during_auth_start_cleans_up_and_preserves_the_sequence() {
+    exercise_pending_auth_start(PendingStartAction::Disconnect).await;
+}
+
+#[tokio::test]
+async fn shutdown_cleans_up_a_pending_auth_start() {
+    exercise_pending_auth_start(PendingStartAction::Shutdown).await;
+}
+
+async fn exercise_pending_auth_start(action: PendingStartAction) {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    seed_auth_project(&repo);
+    let cli = crate::auth_probe::tests::write_fake_cli(
+        &repo,
+        "codex fixture",
+        "if [ \"$2\" = status ]; then exit 1; fi\nprintf '%s\\n' \"$PWD\" > \"${0%/*}/auth-cwd\"\nread -r input",
+        "if \"%2\"==\"status\" exit /b 1\ncd > \"%~dp0auth-cwd\"\nset /p \"input=\"",
+    );
+    let marker = cli.with_file_name("auth-cwd");
+    let (entered, waiting) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let barrier = std::sync::Mutex::new(Some((entered, blocked)));
+    let mut fixture = ProjectIpcFixture::start_with_hooks(
+        temp.path(),
+        AuthProbe {
+            allow_fixture_paths: true,
+            ..Default::default()
+        },
+        DispatchHooks {
+            after_auth_spawn: Some(Arc::new(move || {
+                let barrier = barrier.lock().unwrap().take();
+                if let Some((entered, blocked)) = barrier {
+                    let _ = entered.send(());
+                    let _ = blocked.recv_timeout(DEADLINE);
+                }
+            })),
+            ..DispatchHooks::default()
+        },
+    );
+    let endpoint = fixture.endpoint.clone();
+    let select = select_request(&repo);
+    assert_eq!(request(&endpoint, &select).await["response"], "ok");
+    let start = || ClientRequest::StartAuthSession {
+        harness_id: "codex".into(),
+    };
+    let start_wire = json!(ControlMessage::new(start()));
+    // Use the reply receiver directly to make the disconnect observable before releasing startup.
+    let pending = route(&fixture.queue, start());
+    timeout(DEADLINE, waiting).await.unwrap().unwrap();
+    let cwd = timeout(DEADLINE, async {
+        loop {
+            if let Ok(path) = std::fs::read_to_string(&marker) {
+                let path = PathBuf::from(path.trim());
+                if path.is_absolute() && path.is_dir() {
+                    break path;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let lookup = json!(ControlMessage::new(ClientRequest::LookupCreateTicket {
+        client_request_key: "unrelated".into(),
+    }));
+    let response = timeout(Duration::from_secs(1), request(&endpoint, &lookup))
+        .await
+        .unwrap();
+    assert_eq!(response["code"], "not_found");
+    assert_eq!(request(&endpoint, &start_wire).await["code"], "busy");
+    assert_eq!(request(&endpoint, &select).await["code"], "busy");
+    assert_eq!(
+        fixture
+            .registry
+            .register("auth:1", 24, 80)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::AlreadyExists,
+    );
+
+    match action {
+        PendingStartAction::Commit => {
+            release.send(()).unwrap();
+            let ControlReply::AuthSessionStarted { session } = reply(pending).await else {
+                panic!("auth start did not commit");
+            };
+            assert_eq!(session.session_id, "auth:1");
+            assert_eq!(
+                reply(route(
+                    &fixture.queue,
+                    ClientRequest::StopAuthSession {
+                        session_id: session.session_id,
+                    }
+                ))
+                .await,
+                ControlReply::Ok { ticket_id: None }
+            );
+        }
+        PendingStartAction::Disconnect => {
+            drop(pending);
+            release.send(()).unwrap();
+            let started = timeout(DEADLINE, async {
+                loop {
+                    let response = request(&endpoint, &start_wire).await;
+                    if response["code"] != "busy" {
+                        break response;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(started["response"], "auth_session_started");
+            assert_eq!(started["session"]["session_id"], "auth:1");
+            assert!(!cwd.exists());
+        }
+        PendingStartAction::Shutdown => {
+            fixture.start_shutdown().await;
+            assert!(!fixture.dispatcher.is_finished());
+            release.send(()).unwrap();
+            assert_eq!(reply(pending).await, error_reply(RequestError::SessionIo));
+        }
+    }
+    let registry = fixture.registry.clone();
+    fixture.finish().await;
+    assert!(!cwd.exists());
+    let viewport = registry.register("auth:1", 24, 80).unwrap();
+    assert!(registry.retire("auth:1", &viewport).unwrap());
 }
 
 async fn verify_auth_deadline(stage: DelayedProbeStage) {
@@ -1089,9 +1242,12 @@ async fn tc_114_07_auth_reprobe_waits_for_all_removal_phases() {
     let start = ClientRequest::StartAuthSession {
         harness_id: "gemini-cli".into(),
     };
-    let ControlReply::AuthSessionStarted { session } =
-        reply(send(&mut dispatcher, start.clone())).await
-    else {
+    let starting = send(&mut dispatcher, start.clone());
+    let outcome = timeout(DEADLINE, wait_for_task(dispatcher.auth_start.as_mut()))
+        .await
+        .unwrap();
+    dispatcher.complete_auth_start(outcome).unwrap();
+    let ControlReply::AuthSessionStarted { session } = reply(starting).await else {
         panic!("fixture login did not start");
     };
     let inspection = send(
@@ -1128,7 +1284,12 @@ async fn tc_114_07_auth_reprobe_waits_for_all_removal_phases() {
     );
     let outcome = timeout(
         DEADLINE,
-        wait_for_auth_session(&mut dispatcher.auth_session),
+        wait_for_task(
+            dispatcher
+                .auth_session
+                .as_mut()
+                .map(|active| &mut active.task),
+        ),
     )
     .await
     .unwrap();
@@ -1181,7 +1342,12 @@ async fn tc_114_07_auth_reprobe_waits_for_all_removal_phases() {
     assert!(dispatcher.pending_auth_reprobe.is_none());
     let outcome = timeout(
         DEADLINE,
-        wait_for_project_request(&mut dispatcher.auth_refresh),
+        wait_for_task(
+            dispatcher
+                .auth_refresh
+                .as_mut()
+                .map(|refresh| &mut refresh.task),
+        ),
     )
     .await
     .unwrap();

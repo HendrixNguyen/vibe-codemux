@@ -697,11 +697,15 @@ fn release_dom_paste(desktop: &dioxus::desktop::DesktopContext, path: &str) {
 
 type DomPasteHandler = Callback<(u64, DomPasteRequest), DomPasteStatus>;
 
+/// Routes native DOM paste requests to the callback for this mounted canvas.
+#[derive(Clone, Copy)]
+pub struct TerminalDomPasteDispatcher(pub Callback<DomPasteRequest, DomPasteStatus>);
+
 #[cfg(feature = "desktop")]
 fn use_dom_paste_bridge(
     active: bool,
     epoch: u64,
-    handler: Option<DomPasteHandler>,
+    receive: Option<DomPasteHandler>,
 ) -> Option<String> {
     use dioxus::desktop::{AssetRequest, DesktopContext, wry::http};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -709,14 +713,9 @@ fn use_dom_paste_bridge(
     static NEXT_MOUNT: AtomicU64 = AtomicU64::new(0);
     let mount = use_hook(|| NEXT_MOUNT.fetch_add(1, Ordering::Relaxed));
     let desktop = try_use_context::<DesktopContext>().map(|desktop| Rc::downgrade(&desktop));
-    let path = (active && handler.is_some() && desktop.is_some())
+    let path = (active && receive.is_some() && desktop.is_some())
         .then(|| format!("fleet-terminal-paste-{mount}-{epoch}"));
     let registered = use_hook(|| Rc::new(RefCell::new(None::<String>)));
-    let receive = use_callback(move |(epoch, request)| {
-        handler.map_or(DomPasteStatus::Obsolete, |handler| {
-            handler.call((epoch, request))
-        })
-    });
     use_effect(use_reactive((&path, &epoch), {
         let desktop = desktop.clone();
         let registered = Rc::clone(&registered);
@@ -727,7 +726,7 @@ fn use_dom_paste_bridge(
             if let Some(previous) = registered.replace(path.clone()) {
                 release_dom_paste(&desktop, &previous);
             }
-            let Some(path) = path else {
+            let (Some(path), Some(receive)) = (path, receive) else {
                 return;
             };
             desktop.register_asset_handler(path.clone(), {
@@ -796,8 +795,17 @@ pub fn Vt100TerminalCanvas(
     #[props(default)] on_dom_paste: Option<DomPasteHandler>,
     #[props(default)] on_context_paste: Option<EventHandler<()>>,
 ) -> Element {
+    let receive = use_callback(move |request| {
+        on_dom_paste.map_or(DomPasteStatus::Obsolete, |handler| handler.call(request))
+    });
+    let dispatch = use_callback(move |request| receive.call((paste_epoch, request)));
+    let dispatcher = use_context_provider(|| TerminalDomPasteDispatcher(dispatch));
     #[cfg(feature = "desktop")]
-    let bridge_path = use_dom_paste_bridge(passthrough_active, paste_epoch, on_dom_paste);
+    let bridge_path = use_dom_paste_bridge(
+        passthrough_active,
+        paste_epoch,
+        on_dom_paste.map(|_| receive),
+    );
     #[cfg(not(feature = "desktop"))]
     let bridge_path = None::<String>;
     let controller = use_hook(|| Rc::new(RefCell::new(ResizeController::default())));
@@ -833,9 +841,8 @@ pub fn Vt100TerminalCanvas(
             oncompositionend: move |event| {
                 if let Some(path) = &bridge_path
                     && event.data().data() == *path
-                    && let Some(handler) = on_dom_paste
                 {
-                    handler.call((paste_epoch, DomPasteRequest::DeliveryFailed));
+                    dispatcher.0.call(DomPasteRequest::DeliveryFailed);
                 }
             },
             oncontextmenu: move |event| {

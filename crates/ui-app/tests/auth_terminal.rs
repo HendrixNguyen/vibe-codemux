@@ -13,7 +13,10 @@ use core_protocol::{
     RequestError, TerminalKeybindings,
 };
 use daemon::local_ipc::viewport::ViewportServer;
-use dioxus::prelude::*;
+use dioxus::{
+    dioxus_core::{DynamicNode, ElementId},
+    prelude::*,
+};
 use tokio::sync::oneshot;
 use ui_app::{
     auth_modal::{AuthTerminalKeyAction, evaluate_auth_terminal_key},
@@ -22,7 +25,9 @@ use ui_app::{
     fleet_state::use_fleet_ui_state,
     shell::ControlEndpoint,
     spawn_modal::{SpawnContext, SpawnTicketModal},
-    terminal_canvas::TERMINAL_LINK_CLASS,
+    terminal_canvas::{
+        DomPasteRequest, DomPasteStatus, TERMINAL_LINK_CLASS, TerminalDomPasteDispatcher,
+    },
 };
 
 use fixture::{
@@ -362,6 +367,60 @@ async fn expect_input(app: &mut MountedApp, server: &mut TestServer, bytes: &[u8
     .await;
 }
 
+fn element_scope(
+    dom: &VirtualDom,
+    vnode: &VNode,
+    scope: ScopeId,
+    element: ElementId,
+) -> Option<ScopeId> {
+    if (0..vnode.dynamic_attrs.len())
+        .any(|index| vnode.mounted_dynamic_attribute(index, dom) == Some(element))
+    {
+        return Some(scope);
+    }
+    vnode
+        .dynamic_nodes
+        .iter()
+        .enumerate()
+        .find_map(|(index, node)| match node {
+            DynamicNode::Component(component) => {
+                let child = component.mounted_scope(index, vnode, dom)?;
+                element_scope(dom, child.root_node(), child.id(), element)
+            }
+            DynamicNode::Fragment(nodes) => nodes
+                .iter()
+                .find_map(|node| element_scope(dom, node, scope, element)),
+            _ => None,
+        })
+}
+
+#[tokio::test]
+async fn tc_114_13_mounted_auth_dom_paste_routes_normalized_bytes_to_the_session() {
+    let (_directory, endpoint) = private_endpoint();
+    let (mut app, mut server, _) = mount(endpoint, false).await;
+    server
+        .events
+        .publish_auth_session(Some(session("codex", 1, AuthSessionState::Running)))
+        .unwrap();
+    render_until(&mut app.dom, |dom| exists(dom, CANVAS)).await;
+    assert_eq!(
+        by_id(&app.dom, CANVAS).attr("data-ticket-id"),
+        Some("auth:1")
+    );
+    let root = app.dom.base_scope();
+    let scope = element_scope(&app.dom, root.root_node(), root.id(), dom_id(&app, CANVAS))
+        .expect("mounted auth canvas scope");
+    let status = app.dom.in_scope(scope, || {
+        let TerminalDomPasteDispatcher(dispatch) = consume_context();
+        dispatch.call(DomPasteRequest::Payload(b"first\r\nsecond\r\n".to_vec()))
+    });
+    assert_eq!(status, DomPasteStatus::Accepted);
+    expect_input(&mut app, &mut server, b"first\rsecond\r").await;
+    // The exact auth request above is the only input the server should receive.
+    with_dom_work(&mut app.dom, server.assert_quiet()).await;
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn tc_114_13_terminal_owns_keys_paste_resize_links_and_stop() {
     let (_directory, endpoint) = private_endpoint();
@@ -652,6 +711,51 @@ async fn tc_114_14_stop_cleanup_failure_survives_either_event_order() {
         assert!(!has_text(&app.dom, CLEANUP_ERROR));
         server.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn tc_114_14_late_start_reply_leaves_a_dismissed_overlay_closed() {
+    let (_directory, endpoint) = private_endpoint();
+    let (mut app, mut server, _) = mount(endpoint, false).await;
+    click(&mut app, "open-harness-setup");
+    click(&mut app, "harness-sign-in-codex");
+    let delayed = with_dom_work(&mut app.dom, server.next_request_for("auth start")).await;
+    assert_eq!(
+        delayed.request,
+        ClientRequest::StartAuthSession {
+            harness_id: "codex".into()
+        }
+    );
+
+    let info = session("codex", 1, AuthSessionState::Running);
+    server
+        .events
+        .publish_auth_session(Some(info.clone()))
+        .unwrap();
+    render_until(&mut app.dom, |dom| exists(dom, CANVAS)).await;
+    server
+        .events
+        .publish_auth_session(Some(AuthSessionInfo {
+            state: AuthSessionState::Exited { exit_code: Some(0) },
+            ..info.clone()
+        }))
+        .unwrap();
+    render_until(&mut app.dom, |dom| has_text(dom, "Exited (code 0)")).await;
+    click(&mut app, "auth-terminal-close");
+    assert!(!exists(&app.dom, CANVAS));
+    assert!(has_text(&app.dom, "Opening…"));
+
+    delayed
+        .reply
+        .send(ControlReply::AuthSessionStarted { session: info })
+        .unwrap();
+    render_until(&mut app.dom, |dom| !has_text(dom, "Opening…")).await;
+    assert!(!exists(&app.dom, CANVAS));
+    assert_eq!(
+        by_id(&app.dom, "harness-sign-in-codex").bool_attr("disabled"),
+        Some(false)
+    );
+    server.shutdown().await;
 }
 
 #[tokio::test]

@@ -198,7 +198,7 @@ impl AuthTerminalSession {
     ) -> AuthTerminalOutcome {
         let pty = self.pty.as_ref().expect("auth PTY is running");
         let mut buf = [0; 4096];
-        let mut exit = loop {
+        let exit = loop {
             tokio::select! {
                 biased;
                 _ = stop.changed() => break None,
@@ -232,6 +232,20 @@ impl AuthTerminalSession {
         while let Ok(command) = commands.try_recv() {
             command.reject(RequestError::NotFound);
         }
+        self.finish(exit).await
+    }
+
+    pub(crate) async fn cancel(self) -> io::Result<()> {
+        if self.finish(None).await.cleaned_up {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "auth startup cleanup could not be confirmed",
+            ))
+        }
+    }
+
+    async fn finish(mut self, mut exit: Option<PtyExitEvent>) -> AuthTerminalOutcome {
         drop(self.pty.take());
         if exit.is_none() {
             exit = timeout(REAP_TIMEOUT, self.exits.recv())
