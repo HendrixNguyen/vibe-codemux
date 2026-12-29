@@ -57,6 +57,7 @@ fn encode(text: &str, cursor_x: u16, cursor_y: u16) -> io::Result<BytesMut> {
         cursor_x,
         cursor_y,
         cursor_visible: true,
+        wrapped_rows: None,
         rows: vec![vec![StyledRun {
             foreground: [255, 180, 64],
             background: [0, 0, 0],
@@ -64,6 +65,7 @@ fn encode(text: &str, cursor_x: u16, cursor_y: u16) -> io::Result<BytesMut> {
             italic: false,
             underline: false,
             text: text.into(),
+            hyperlink: None,
         }]],
     };
     let mut bytes = BytesMut::new();

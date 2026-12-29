@@ -8,7 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use core_protocol::{KeybindingsLoadResult, TaskTicket, TicketLane, Vt100Snapshot};
+use core_protocol::{
+    KeybindingsLoadResult, TaskTicket, TicketLane, VIEWPORT_LINKS_CAPABILITY, Vt100Snapshot,
+};
 use dioxus::{
     core::{
         AttributeValue, DynamicNode, ElementId, Mutations, ScopeId, TemplateAttribute,
@@ -18,7 +20,7 @@ use dioxus::{
     prelude::*,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     time::{sleep, timeout},
 };
 use ui_app::{
@@ -96,7 +98,14 @@ impl MockViewport {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(handshake, format!("{id}\n"));
+        assert_eq!(
+            handshake,
+            format!("{}{id}\n", char::from(VIEWPORT_LINKS_CAPABILITY))
+        );
+        client
+            .write_all(&[VIEWPORT_LINKS_CAPABILITY])
+            .await
+            .unwrap();
         client
     }
 }

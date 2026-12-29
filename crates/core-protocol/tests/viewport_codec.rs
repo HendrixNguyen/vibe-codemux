@@ -17,6 +17,7 @@ fn snapshot() -> Vt100Snapshot {
         cursor_x: 7,
         cursor_y: 2,
         cursor_visible: true,
+        wrapped_rows: None,
         rows: vec![vec![
             StyledRun {
                 foreground: [1, 2, 3],
@@ -24,6 +25,7 @@ fn snapshot() -> Vt100Snapshot {
                 bold: true,
                 italic: false,
                 underline: false,
+                hyperlink: None,
                 text: "A".into(),
             },
             StyledRun {
@@ -32,6 +34,7 @@ fn snapshot() -> Vt100Snapshot {
                 bold: false,
                 italic: true,
                 underline: false,
+                hyperlink: None,
                 text: "🙂".into(),
             },
         ]],
@@ -62,13 +65,15 @@ fn extended_snapshot_retains_hidden_cursor_and_underline() {
     let mut expected = snapshot();
     expected.cursor_visible = false;
     expected.rows[0][0].underline = true;
+    let mut legacy = GOLDEN.to_vec();
+    legacy[..4].copy_from_slice(&[128, 0, 0, 32]);
+    legacy.insert(10, 1);
+    legacy[19] = 5;
     let mut buf = BytesMut::new();
     ViewportCodec::default()
         .encode(expected.clone(), &mut buf)
         .unwrap();
-    assert_eq!(&buf[..4], &[128, 0, 0, 32]);
-    assert_eq!(buf[10], 1);
-    assert_eq!(buf[19], 5);
+    assert_eq!(&buf[..], legacy);
     let mut bad_flags = buf.clone();
     bad_flags[10] = 128;
     invalid(&bad_flags);
@@ -170,28 +175,38 @@ fn snapshots() -> impl Strategy<Value = Vt100Snapshot> {
         any::<bool>(),
         any::<bool>(),
         ".{0,16}",
+        prop::option::of(".{1,24}"),
     )
         .prop_map(
-            |(foreground, background, bold, italic, underline, text)| StyledRun {
+            |(foreground, background, bold, italic, underline, text, hyperlink)| StyledRun {
                 foreground,
                 background,
                 bold,
                 italic,
                 underline,
                 text,
+                hyperlink,
             },
         );
     (
         any::<u16>(),
         any::<u16>(),
         any::<bool>(),
-        prop::collection::vec(prop::collection::vec(run, 0..4), 0..4),
+        prop::collection::vec((any::<bool>(), prop::collection::vec(run, 0..4)), 0..12),
     )
-        .prop_map(|(cursor_x, cursor_y, cursor_visible, rows)| Vt100Snapshot {
-            cursor_x,
-            cursor_y,
-            cursor_visible,
-            rows,
+        .prop_map(|(cursor_x, cursor_y, cursor_visible, flagged_rows)| {
+            let wrapped_rows: Vec<_> = flagged_rows
+                .iter()
+                .enumerate()
+                .filter_map(|(row, (wrapped, _))| wrapped.then_some(row as u16))
+                .collect();
+            Vt100Snapshot {
+                cursor_x,
+                cursor_y,
+                cursor_visible,
+                rows: flagged_rows.into_iter().map(|(_, row)| row).collect(),
+                wrapped_rows: (!wrapped_rows.is_empty()).then_some(wrapped_rows),
+            }
         })
 }
 
@@ -236,4 +251,73 @@ proptest! {
             let _ = ViewportCodec::default().decode_eof(&mut BytesMut::from(input.as_slice()));
         }
     }
+}
+
+#[test]
+fn wraps_and_hyperlinks_round_trip() {
+    let mut frame = snapshot();
+    frame.rows.resize_with(10, Vec::new);
+    frame.wrapped_rows = Some(vec![0, 7, 9]);
+    frame.rows[0][0].hyperlink = Some("https://example.com/a;b".into());
+
+    let mut codec = ViewportCodec::default();
+    let mut wire = BytesMut::new();
+    codec.encode(frame.clone(), &mut wire).unwrap();
+    assert_eq!(wire[10], 6);
+    assert_eq!(wire[19], 9);
+    assert_eq!(&wire[wire.len() - 2..], &[0b1000_0001, 0b10]);
+    assert_eq!(codec.decode(&mut wire).unwrap(), Some(frame.clone()));
+    assert!(wire.is_empty());
+    assert!(frame.is_row_wrapped(9));
+    assert!(!frame.is_row_wrapped(8));
+    assert!(!frame.is_row_wrapped(usize::MAX));
+}
+
+#[test]
+fn rejects_malformed_link_and_wrap_metadata() {
+    let mut linked = snapshot();
+    linked.wrapped_rows = Some(vec![0]);
+    linked.rows[0][0].hyperlink = Some("https://example.com".into());
+    let mut wire = BytesMut::new();
+    let mut codec = ViewportCodec::default();
+    codec.encode(linked.clone(), &mut wire).unwrap();
+    for (index, value) in [
+        (10, 2), // run hyperlink bit without header opt-in
+        (10, 0x86),
+        (19, 0x89),
+        (24, 0),                // zero URI length
+        (24, 255),              // truncated URI
+        (25, 255),              // invalid UTF-8 URI
+        (wire.len() - 1, 0),    // empty wrap bitset
+        (wire.len() - 1, 0b11), // nonzero padding
+    ] {
+        let mut malformed = wire.clone();
+        malformed[index] = value;
+        invalid(&malformed);
+    }
+    let mut no_hyperlinks = GOLDEN.to_vec();
+    no_hyperlinks[..4].copy_from_slice(&[128, 0, 0, 32]);
+    no_hyperlinks.insert(10, 4);
+    invalid(&no_hyperlinks);
+
+    for wrapped_rows in [vec![1], vec![0, 0], vec![1, 0]] {
+        let invalid = Vt100Snapshot {
+            wrapped_rows: Some(wrapped_rows),
+            ..linked.clone()
+        };
+        let mut dst = BytesMut::from(&b"existing"[..]);
+        assert_eq!(
+            codec.encode(invalid, &mut dst).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(&dst[..], b"existing");
+    }
+    linked.rows[0][0].hyperlink = Some(String::new());
+    assert_eq!(
+        codec
+            .encode(linked, &mut BytesMut::new())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
 }

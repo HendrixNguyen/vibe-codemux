@@ -174,6 +174,40 @@ fn endpoint_and_handshake_validation() {
 }
 
 #[tokio::test]
+async fn viewport_subscription_falls_back_to_the_legacy_handshake() {
+    use core_protocol::VIEWPORT_LINKS_CAPABILITY;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (_dir, endpoint) = private_endpoint();
+    let mut mock = MockViewport::bind(&endpoint);
+    let mut subscription = ViewportSubscription::connect(endpoint, FIRST.into()).unwrap();
+
+    let mut modern = BufReader::new(mock.accept().await);
+    let mut request = String::new();
+    modern.read_line(&mut request).await.unwrap();
+    assert_eq!(
+        request,
+        format!("{}{FIRST}\n", char::from(VIEWPORT_LINKS_CAPABILITY))
+    );
+    drop(modern);
+
+    let mut legacy = BufReader::new(mock.accept().await);
+    request.clear();
+    legacy.read_line(&mut request).await.unwrap();
+    assert_eq!(request, format!("{FIRST}\n"));
+    legacy
+        .get_mut()
+        .write_all(&[0, 0, 0, 6, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let frame = stream_frame(&mut subscription, |frame| {
+        frame.status == ViewportStreamStatus::Live
+    })
+    .await;
+    assert_eq!(frame.snapshot.unwrap().wrapped_rows, None);
+}
+
+#[tokio::test]
 async fn opening_drawer_receives_initial_and_live_frames() {
     let (_dir, endpoint) = private_endpoint();
     let viewport = RunningViewport::start(&endpoint);
@@ -407,7 +441,7 @@ async fn reads_fragmented_frames_and_rejects_malformed_frames() {
     );
 
     let oversized = (1024 * 1024 + 1_u32).to_be_bytes();
-    let flags = [128, 0, 0, 7, 0, 0, 0, 0, 0, 0, 2];
+    let flags = [128, 0, 0, 7, 0, 0, 0, 0, 0, 0, 16];
     let trailing = [0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
     for (mut data, kind) in [
         (&EMPTY_FRAME[..2], ErrorKind::UnexpectedEof),

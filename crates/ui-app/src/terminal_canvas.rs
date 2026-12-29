@@ -15,6 +15,9 @@ use dioxus::{core::queue_effect, prelude::*};
 use tokio::sync::{Notify, oneshot};
 
 use crate::control_command::{CommandError, send_command};
+use crate::terminal_links::{
+    LinkOpener, RowLinkSegment, extract_snapshot_links, is_link_open_click,
+};
 
 pub const DEFAULT_FG: [u8; 3] = [212, 212, 216];
 pub const DEFAULT_BG: [u8; 3] = [5, 5, 7];
@@ -34,6 +37,7 @@ pub const TERMINAL_CURSOR_CLASS: &str =
     "terminal-cursor pointer-events-none absolute w-[1ch] h-[18px] bg-amber-400/80";
 pub const TERMINAL_EMPTY_CLASS: &str =
     "flex h-full w-full items-center justify-center font-mono text-xs text-zinc-500";
+pub const TERMINAL_LINK_CLASS: &str = "underline text-cyan-300 hover:text-zinc-100";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CellMetrics {
@@ -100,6 +104,16 @@ pub fn format_run_style(run: &StyledRun) -> Option<String> {
         }
     }
     (!style.is_empty()).then_some(style)
+}
+
+pub fn format_link_run_style(run: &StyledRun) -> String {
+    let mut style = format_run_style(run).unwrap_or_default();
+    style.push_str("cursor:pointer;");
+    style
+}
+
+pub fn format_link_tooltip(url: &str) -> String {
+    format!("Ctrl+Click to open: {url}")
 }
 
 /// Returns whether the snapshot has a visible cursor on an existing row.
@@ -516,16 +530,65 @@ impl ResizeController {
 }
 
 #[component]
-pub fn TerminalRow(row_index: usize, runs: Vec<StyledRun>) -> Element {
+pub fn TerminalRow(
+    row_index: usize,
+    runs: Vec<StyledRun>,
+    #[props(default)] links: Vec<RowLinkSegment>,
+) -> Element {
+    let opener =
+        use_hook(|| try_consume_context::<LinkOpener>().unwrap_or_else(LinkOpener::native));
+
     rsx! {
         div {
             class: TERMINAL_ROW_CLASS,
             "data-terminal-row": "{row_index}",
-            for (run_index, run) in runs.iter().enumerate() {
-                span { key: "{run_index}", style: format_run_style(run), "{run.text}" }
+            if links.is_empty() {
+                {runs.iter().enumerate().map(|(i, run)| plain_span(i, run))}
+            } else {
+                {links.iter().enumerate().map(|(i, segment)| match &segment.url {
+                    Some(url) => link_span(i, &segment.run, url, opener.clone()),
+                    None => plain_span(i, &segment.run),
+                })}
             }
         }
     }
+}
+
+fn plain_span(index: usize, run: &StyledRun) -> Element {
+    rsx! { span { key: "{index}", style: format_run_style(run), "{run.text}" } }
+}
+
+fn link_span(index: usize, run: &StyledRun, url: &Arc<str>, opener: LinkOpener) -> Element {
+    let target = Arc::clone(url);
+    rsx! {
+        span {
+            key: "{index}",
+            class: TERMINAL_LINK_CLASS,
+            style: format_link_run_style(run),
+            title: format_link_tooltip(url),
+            "data-terminal-link": "true",
+            "data-link-url": "{url}",
+            onmousedown: move |event| {
+                // Mouse-down can focus the WebView canvas before click.
+                prevent_link_default(&event);
+            },
+            onclick: move |event| {
+                if prevent_link_default(&event) {
+                    event.stop_propagation();
+                    let _ = opener.open(&target);
+                }
+            },
+            "{run.text}"
+        }
+    }
+}
+
+fn prevent_link_default(event: &MouseEvent) -> bool {
+    let opens = is_link_open_click(event.modifiers(), event.trigger_button());
+    if opens {
+        event.prevent_default();
+    }
+    opens
 }
 
 pub enum DomPasteRequest {
@@ -712,6 +775,7 @@ pub fn Vt100TerminalCanvas(
     }
 
     let snapshot = snapshot.read();
+    let row_links = snapshot.as_ref().map(extract_snapshot_links);
     rsx! {
         section {
             id: TERMINAL_CANVAS_ID,
@@ -777,9 +841,9 @@ pub fn Vt100TerminalCanvas(
                         handler.call(grid);
                     }
                 },
-                if let Some(snap) = snapshot.as_ref() {
-                    for (row_index, runs) in snap.rows.iter().enumerate() {
-                        TerminalRow { key: "{row_index}", row_index, runs: runs.clone() }
+                if let Some((snap, row_links)) = snapshot.as_ref().zip(row_links) {
+                    for (row_index, (runs, links)) in snap.rows.iter().zip(row_links).enumerate() {
+                        TerminalRow { key: "{row_index}", row_index, runs: runs.clone(), links }
                     }
                     if should_render_cursor(snap) {
                         span {

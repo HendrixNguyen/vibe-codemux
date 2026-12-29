@@ -8,9 +8,21 @@ const RUN_HEADER_LEN: usize = 9;
 const BOLD: u8 = 1;
 const ITALIC: u8 = 2;
 const UNDERLINE: u8 = 4;
+const HAS_HYPERLINK: u8 = 8;
 const EXTENDED: u32 = 1 << 31;
 const LENGTH_MASK: u32 = EXTENDED - 1;
 const HIDDEN_CURSOR: u8 = 1;
+const HAS_ROW_WRAPS: u8 = 2;
+const HAS_HYPERLINKS: u8 = 4;
+const ALLOWED_HEADER_FLAGS: u8 = HIDDEN_CURSOR | HAS_ROW_WRAPS | HAS_HYPERLINKS;
+
+/// Prefix the ticket ID with this byte to opt into link metadata. The server
+/// echoes it before any frames on the upgraded subscription.
+pub const VIEWPORT_LINKS_CAPABILITY: u8 = 1;
+
+pub const MAX_TERMINAL_URL_BYTES: usize = 4096;
+/// An explicit OSC-8 span with no launchable destination.
+pub const REJECTED_HYPERLINK: &str = ":";
 
 /// One contiguous run of UTF-8 terminal text with a shared style.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +33,7 @@ pub struct StyledRun {
     pub italic: bool,
     pub underline: bool,
     pub text: String,
+    pub hyperlink: Option<String>,
 }
 
 /// A viewport in row order, with a zero-based cursor (column, row).
@@ -30,6 +43,17 @@ pub struct Vt100Snapshot {
     pub cursor_y: u16,
     pub cursor_visible: bool,
     pub rows: Vec<Vec<StyledRun>>,
+    /// Sorted, unique soft-wrap indices. The link-capable subscriber treats
+    /// an absent wire bitset as an authoritative empty list.
+    pub wrapped_rows: Option<Vec<u16>>,
+}
+
+impl Vt100Snapshot {
+    pub fn is_row_wrapped(&self, row: usize) -> bool {
+        self.wrapped_rows.as_ref().is_some_and(|rows| {
+            u16::try_from(row).is_ok_and(|row| rows.binary_search(&row).is_ok())
+        })
+    }
 }
 
 /// A validated frame prefix, excluding the prefix itself from the length.
@@ -44,11 +68,13 @@ pub struct ViewportFrameHeader {
 /// All integers are big-endian. The low 31 bits of the `u32` prefix give the
 /// payload length; the high bit denotes the extended format. The original
 /// header is `u16` cursor x, cursor y, and row count. Extended frames then
-/// have a flags byte (bit 0: cursor hidden); original frames have a visible
-/// cursor. Each row begins with a `u16` run count. Runs contain foreground
+/// have a flags byte (bit 0: cursor hidden, bit 1: row wraps, bit 2: hyperlinks).
+/// Original frames have a visible cursor. Each row begins with a `u16` run count. Runs contain foreground
 /// RGB, background RGB, flags (bit 0 bold, bit 1 italic, extended bit 2
-/// underline), a `u16` UTF-8 byte count, and text. Original frames without
-/// underline and with a visible cursor retain their original bytes.
+/// underline, bit 3 hyperlink when enabled), a `u16` UTF-8 byte count, and text.
+/// A linked run then has a nonzero `u16` byte count and UTF-8 URI. If enabled,
+/// row wraps follow the runs as a bitset, least significant bit first in each byte.
+/// Frames without wrap or hyperlink metadata retain their original encoding.
 /// Unknown flag bits and trailing payload bytes are invalid. A malformed frame
 /// is a stream error; callers should not try to resynchronize after one.
 #[derive(Debug, Clone)]
@@ -59,6 +85,22 @@ pub struct ViewportCodec {
 impl Default for ViewportCodec {
     fn default() -> Self {
         Self::new(1024 * 1024)
+    }
+}
+
+/// Space left for URI bytes after reserving a rejection marker for each span.
+pub struct ViewportHyperlinkBudget(usize);
+
+impl ViewportHyperlinkBudget {
+    /// Select a target in wire order, or retain the reserved rejection marker.
+    pub fn fit<'a>(&mut self, target: &'a str) -> &'a str {
+        let extra = target.len().saturating_sub(REJECTED_HYPERLINK.len());
+        if !target.is_empty() && extra <= self.0 && u16::try_from(target.len()).is_ok() {
+            self.0 -= extra;
+            target
+        } else {
+            REJECTED_HYPERLINK
+        }
     }
 }
 
@@ -101,19 +143,68 @@ impl ViewportCodec {
         decode_payload(payload, header.extended)
     }
 
-    fn encoded_size(&self, snapshot: &Vt100Snapshot, extended: bool) -> Result<u32, Error> {
+    /// Reserve frame space for visible text and one marker per explicit link.
+    /// Callers may use a marker in place of each URI to avoid allocating it.
+    pub fn hyperlink_budget(
+        &self,
+        snapshot: &Vt100Snapshot,
+    ) -> Result<ViewportHyperlinkBudget, Error> {
+        if !snapshot
+            .rows
+            .iter()
+            .flatten()
+            .any(|run| run.hyperlink.is_some())
+        {
+            return Ok(ViewportHyperlinkBudget(0));
+        }
+        let base = self.encoded_size(snapshot, true, |_| REJECTED_HYPERLINK.len())?;
+        Ok(ViewportHyperlinkBudget(
+            (self.max_payload_len - base) as usize,
+        ))
+    }
+
+    fn encoded_size(
+        &self,
+        snapshot: &Vt100Snapshot,
+        extended: bool,
+        uri_size: impl Fn(&str) -> usize,
+    ) -> Result<u32, Error> {
         let limit = self.max_payload_len;
         let mut size = SNAPSHOT_HEADER_LEN as u32 + u32::from(extended);
         if size > limit {
             return Err(too_large(ErrorKind::InvalidInput));
         }
-        wire_count(snapshot.rows.len())?;
+        let row_count = wire_count(snapshot.rows.len())?;
+        if let Some(wrapped) = snapshot
+            .wrapped_rows
+            .as_ref()
+            .filter(|rows| !rows.is_empty())
+        {
+            if wrapped.last().is_some_and(|&last| last >= row_count)
+                || wrapped.windows(2).any(|pair| pair[0] >= pair[1])
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "invalid viewport wrapped rows",
+                ));
+            }
+            size = add_size(size, u32::from(row_count.div_ceil(8)), limit)?;
+        }
         for row in &snapshot.rows {
             wire_count(row.len())?;
             size = add_size(size, 2, limit)?;
             for run in row {
                 let text_len = u32::from(wire_count(run.text.len())?);
                 size = add_size(size, RUN_HEADER_LEN as u32 + text_len, limit)?;
+                if let Some(uri) = &run.hyperlink {
+                    if uri.is_empty() {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "empty viewport hyperlink",
+                        ));
+                    }
+                    size = add_size(size, 2 + u32::from(wire_count(uri_size(uri))?), limit)?;
+                }
             }
         }
         Ok(size)
@@ -124,22 +215,31 @@ impl Encoder<Vt100Snapshot> for ViewportCodec {
     type Error = Error;
 
     fn encode(&mut self, snapshot: Vt100Snapshot, dst: &mut BytesMut) -> Result<(), Error> {
-        let extended =
-            !snapshot.cursor_visible || snapshot.rows.iter().flatten().any(|run| run.underline);
-        let size = self.encoded_size(&snapshot, extended)?;
+        let row_count = snapshot.rows.len();
+        let mut header_flags = u8::from(!snapshot.cursor_visible) * HIDDEN_CURSOR;
+        header_flags |= match &snapshot.wrapped_rows {
+            Some(wrapped) if !wrapped.is_empty() => HAS_ROW_WRAPS,
+            _ => 0,
+        };
+        if snapshot
+            .rows
+            .iter()
+            .flatten()
+            .any(|run| run.hyperlink.is_some())
+        {
+            header_flags |= HAS_HYPERLINKS;
+        }
+        let extended = header_flags != 0 || snapshot.rows.iter().flatten().any(|run| run.underline);
+        let size = self.encoded_size(&snapshot, extended, str::len)?;
         let frame_len = frame_len(size, ErrorKind::InvalidInput)?;
         dst.reserve(frame_len);
         dst.put_u32(if extended { size | EXTENDED } else { size });
         dst.put_u16(snapshot.cursor_x);
         dst.put_u16(snapshot.cursor_y);
         // encoded_size checked every count before the destination was changed.
-        dst.put_u16(snapshot.rows.len() as u16);
+        dst.put_u16(row_count as u16);
         if extended {
-            dst.put_u8(if snapshot.cursor_visible {
-                0
-            } else {
-                HIDDEN_CURSOR
-            });
+            dst.put_u8(header_flags);
         }
         for row in snapshot.rows {
             dst.put_u16(row.len() as u16);
@@ -148,10 +248,22 @@ impl Encoder<Vt100Snapshot> for ViewportCodec {
                 dst.extend_from_slice(&run.background);
                 let flags = u8::from(run.bold)
                     | (u8::from(run.italic) << 1)
-                    | (u8::from(run.underline) << 2);
+                    | (u8::from(run.underline) << 2)
+                    | (u8::from(run.hyperlink.is_some()) << 3);
                 dst.put_u8(flags);
                 dst.put_u16(run.text.len() as u16);
                 dst.extend_from_slice(run.text.as_bytes());
+                if let Some(uri) = run.hyperlink {
+                    dst.put_u16(uri.len() as u16);
+                    dst.extend_from_slice(uri.as_bytes());
+                }
+            }
+        }
+        if let Some(wrapped) = snapshot.wrapped_rows.filter(|rows| !rows.is_empty()) {
+            let start = dst.len();
+            dst.resize(start + row_count.div_ceil(8), 0);
+            for row in wrapped.into_iter().map(usize::from) {
+                dst[start + row / 8] |= 1 << (row % 8);
             }
         }
         Ok(())
@@ -189,60 +301,117 @@ fn decode_payload(mut payload: &[u8], extended: bool) -> Result<Vt100Snapshot, E
     let cursor_x = read_u16(&mut payload)?;
     let cursor_y = read_u16(&mut payload)?;
     let row_count = usize::from(read_u16(&mut payload)?);
-    let mut cursor_visible = true;
-    if extended {
+    let header_flags = if extended {
         let [flags] = read_array(&mut payload)?;
-        if flags & !HIDDEN_CURSOR != 0 {
+        if flags & !ALLOWED_HEADER_FLAGS != 0 {
             return Err(invalid("unknown viewport header flags"));
         }
-        cursor_visible = flags & HIDDEN_CURSOR == 0;
-    }
-    let allowed_run_flags = BOLD | ITALIC | if extended { UNDERLINE } else { 0 };
+        flags
+    } else {
+        0
+    };
+    let has_hyperlinks = header_flags & HAS_HYPERLINKS != 0;
+    let allowed_run_flags = BOLD
+        | ITALIC
+        | if extended { UNDERLINE } else { 0 }
+        | if has_hyperlinks { HAS_HYPERLINK } else { 0 };
     if row_count > payload.len() / 2 {
         return Err(invalid("viewport row count exceeds remaining payload"));
     }
     let mut rows = Vec::with_capacity(row_count);
+    let mut saw_hyperlink = false;
     for _ in 0..row_count {
-        let run_count = usize::from(read_u16(&mut payload)?);
-        if run_count > payload.len() / RUN_HEADER_LEN {
-            return Err(invalid("viewport run count exceeds remaining payload"));
-        }
-        let mut row = Vec::with_capacity(run_count);
-        for _ in 0..run_count {
-            let foreground = read_array(&mut payload)?;
-            let background = read_array(&mut payload)?;
-            let [flags] = read_array(&mut payload)?;
-            if flags & !allowed_run_flags != 0 {
-                return Err(invalid("unknown viewport run flags"));
-            }
-            let len = usize::from(read_u16(&mut payload)?);
-            let (text, rest) = payload
-                .split_at_checked(len)
-                .ok_or_else(|| invalid("viewport text length exceeds remaining payload"))?;
-            let text = std::str::from_utf8(text)
-                .map_err(|_| invalid("viewport text is not UTF-8"))?
-                .to_owned();
-            payload = rest;
-            row.push(StyledRun {
-                foreground,
-                background,
-                bold: flags & BOLD != 0,
-                italic: flags & ITALIC != 0,
-                underline: flags & UNDERLINE != 0,
-                text,
-            });
-        }
-        rows.push(row);
+        rows.push(decode_row_runs(
+            &mut payload,
+            allowed_run_flags,
+            &mut saw_hyperlink,
+        )?);
     }
+    if has_hyperlinks && !saw_hyperlink {
+        return Err(invalid("viewport hyperlink flag without hyperlinks"));
+    }
+    let wrapped_rows = if header_flags & HAS_ROW_WRAPS != 0 {
+        Some(decode_wrapped_rows(&mut payload, row_count)?)
+    } else {
+        None
+    };
     if !payload.is_empty() {
         return Err(invalid("trailing bytes in viewport payload"));
     }
     Ok(Vt100Snapshot {
         cursor_x,
         cursor_y,
-        cursor_visible,
+        cursor_visible: header_flags & HIDDEN_CURSOR == 0,
         rows,
+        wrapped_rows,
     })
+}
+
+fn decode_row_runs(
+    payload: &mut &[u8],
+    allowed_run_flags: u8,
+    saw_hyperlink: &mut bool,
+) -> Result<Vec<StyledRun>, Error> {
+    let run_count = usize::from(read_u16(payload)?);
+    if run_count > payload.len() / RUN_HEADER_LEN {
+        return Err(invalid("viewport run count exceeds remaining payload"));
+    }
+    let mut row = Vec::with_capacity(run_count);
+    for _ in 0..run_count {
+        let foreground = read_array(payload)?;
+        let background = read_array(payload)?;
+        let [flags] = read_array(payload)?;
+        if flags & !allowed_run_flags != 0 {
+            return Err(invalid("unknown viewport run flags"));
+        }
+        let text = read_text(payload)?;
+        let hyperlink = if flags & HAS_HYPERLINK != 0 {
+            let uri = read_text(payload)?;
+            if uri.is_empty() {
+                return Err(invalid("empty viewport hyperlink"));
+            }
+            *saw_hyperlink = true;
+            Some(uri)
+        } else {
+            None
+        };
+        row.push(StyledRun {
+            foreground,
+            background,
+            bold: flags & BOLD != 0,
+            italic: flags & ITALIC != 0,
+            underline: flags & UNDERLINE != 0,
+            text,
+            hyperlink,
+        });
+    }
+    Ok(row)
+}
+
+fn decode_wrapped_rows(payload: &mut &[u8], row_count: usize) -> Result<Vec<u16>, Error> {
+    let bits = read_bytes(payload, row_count.div_ceil(8))?;
+    let wrapped: Vec<_> = (0..bits.len() * 8)
+        .filter(|&row| bits[row / 8] & (1 << (row % 8)) != 0)
+        .collect();
+    if wrapped.last().is_none_or(|&last| last >= row_count) {
+        return Err(invalid("invalid viewport row wrap bitset"));
+    }
+    Ok(wrapped.into_iter().map(|row| row as u16).collect())
+}
+
+fn read_text(payload: &mut &[u8]) -> Result<String, Error> {
+    let len = usize::from(read_u16(payload)?);
+    std::str::from_utf8(read_bytes(payload, len)?)
+        .map(str::to_owned)
+        .map_err(|_| invalid("viewport text is not UTF-8"))
+}
+
+fn read_bytes<'a>(payload: &mut &'a [u8], len: usize) -> Result<&'a [u8], Error> {
+    let (bytes, rest) = payload
+        .split_at_checked(len)
+        .ok_or_else(|| invalid("viewport field length exceeds remaining payload"))?;
+    *payload = rest;
+    Ok(bytes)
 }
 
 fn read_u16(payload: &mut &[u8]) -> Result<u16, Error> {
@@ -326,7 +495,7 @@ mod tests {
             );
         }
         for (prefix, payload) in [
-            (EXTENDED | 7, [0, 0, 0, 0, 0, 0, 2]),
+            (EXTENDED | 7, [0, 0, 0, 0, 0, 0, 16]),
             (7, [0, 0, 0, 0, 0, 0, 0]),
         ] {
             let prefix = prefix.to_be_bytes();
@@ -349,6 +518,7 @@ mod tests {
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: true,
+            wrapped_rows: None,
             rows: vec![vec![StyledRun {
                 foreground: [255, 255, 255],
                 background: [0, 0, 0],
@@ -356,6 +526,7 @@ mod tests {
                 italic: false,
                 underline: false,
                 text: text.into(),
+                hyperlink: None,
             }]],
         };
         let mut codec = ViewportCodec::new(18); // 6 header + 2 row + 9 run + 1 text
