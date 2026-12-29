@@ -9,15 +9,19 @@ use std::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    path::Path,
-    ptr,
+    path::{Path, PathBuf},
+    ptr, thread,
+    time::{Duration, Instant},
 };
 
 use windows_sys::Win32::{
     Foundation::INVALID_HANDLE_VALUE,
     System::{
         Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
-        JobObjects::{AssignProcessToJobObject, TerminateJobObject},
+        JobObjects::{
+            AssignProcessToJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
+        },
         Threading::{
             CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
@@ -33,6 +37,9 @@ use crate::{
     auth_launch::AUTH_SHIM_ENV,
     auth_probe::{create_kill_on_close_job, resume_initial_thread},
 };
+
+pub(super) const JOB_DRAIN_DEADLINE: Duration = Duration::from_secs(3);
+const JOB_DRAIN_POLL: Duration = Duration::from_millis(10);
 
 pub(super) struct Console(HPCON);
 
@@ -88,13 +95,14 @@ impl Console {
         startup.lpAttributeList = attributes.as_mut_ptr();
 
         let argv = command.get_argv();
-        let exe = Path::new(argv.first().ok_or(io::ErrorKind::InvalidInput)?);
-        let cwd = Path::new(command.get_cwd().ok_or(io::ErrorKind::InvalidInput)?);
-        if !exe.is_absolute() || !cwd.is_absolute() {
+        let cwd = command.get_cwd().map(Path::new);
+        if cwd.is_some_and(|dir| !dir.is_absolute()) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let exe = resolve_spawn_executable(command, argv.first().map(OsStr::new), cwd)?;
         let exe = wide(exe.as_os_str())?;
-        let cwd = wide(cwd.as_os_str())?;
+        let cwd_wide = cwd.map(|dir| wide(dir.as_os_str())).transpose()?;
+        let cwd_ptr = cwd_wide.as_ref().map_or(ptr::null(), Vec::as_ptr);
         let mut line = command_line(argv)?;
         let environment = environment_block(command)?;
         let mut process = PROCESS_INFORMATION::default();
@@ -109,7 +117,7 @@ impl Console {
                 0,
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                 environment.as_ptr().cast(),
-                cwd.as_ptr(),
+                cwd_ptr,
                 &startup.StartupInfo,
                 &mut process,
             )
@@ -152,12 +160,97 @@ impl Drop for Console {
     }
 }
 
-pub(super) fn stop_job(job: OwnedHandle) -> io::Result<()> {
-    // SAFETY: the supervisor owns the live job and closes it on return.
+pub(super) fn stop_job(job: OwnedHandle, deadline: Duration) -> io::Result<()> {
+    // SAFETY: the supervisor owns the live job and keeps it open until
+    // all processes in the job have exited or the deadline expires.
     if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
+    drain_active_processes(
+        deadline,
+        JOB_DRAIN_POLL,
+        || active_job_processes(&job),
+        thread::sleep,
+    )
+}
+
+fn active_job_processes(job: &OwnedHandle) -> io::Result<u32> {
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    let mut returned = 0;
+    // SAFETY: job is a live handle and info matches JobObjectBasicAccountingInformation.
+    if unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            (&raw mut info).cast(),
+            size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+            &raw mut returned,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.ActiveProcesses)
+}
+
+fn drain_active_processes<Q, S>(
+    deadline: Duration,
+    poll_interval: Duration,
+    mut query_active: Q,
+    mut sleep: S,
+) -> io::Result<()>
+where
+    Q: FnMut() -> io::Result<u32>,
+    S: FnMut(Duration),
+{
+    let mut active = query_active()?;
+    if active == 0 {
+        return Ok(());
+    }
+    let end = Instant::now() + deadline;
+    loop {
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Windows job still has {active} active process(es) after termination"),
+            ));
+        }
+        sleep(poll_interval.min(remaining));
+        active = query_active()?;
+        if active == 0 {
+            return Ok(());
+        }
+    }
+}
+
+fn resolve_spawn_executable(
+    command: &PtyCommand,
+    binary: Option<&OsStr>,
+    cwd: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let binary = binary.ok_or(io::ErrorKind::InvalidInput)?;
+    let path = Path::new(binary);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let binary = binary.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    let search_base = match cwd {
+        Some(dir) => dir.to_path_buf(),
+        None => env::current_dir()?,
+    };
+    core_protocol::resolve_executable_with(
+        binary,
+        &search_base,
+        command.get_env("PATH"),
+        command.get_env("PATHEXT"),
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("executable not found: {binary}"),
+        )
+    })
 }
 
 fn dimensions(size: PtySize) -> COORD {
@@ -224,7 +317,7 @@ fn command_line(argv: &[std::ffi::OsString]) -> io::Result<Vec<u16>> {
         let units = wide(arg)?;
         let arg = &units[..units.len() - 1];
         // Leave simple tokens bare, including cmd's single expansion after /c.
-        if !arg.is_empty() && !arg.iter().any(|&ch| matches!(ch, 9 | 32 | QUOTE)) {
+        if !arg.is_empty() && !arg.iter().any(|&ch| matches!(ch, 9 | 10 | 11 | 32 | QUOTE)) {
             line.extend(arg);
             continue;
         }
@@ -260,7 +353,11 @@ fn environment_block(command: &PtyCommand) -> io::Result<Vec<u16>> {
     for key in env::vars_os()
         .map(|(key, _)| key)
         .chain(command.iter_full_env_as_str().map(|(key, _)| key.into()))
-        .chain(std::iter::once(AUTH_SHIM_ENV.into()))
+        .chain(
+            [AUTH_SHIM_ENV, "FLEET_IPC_ENDPOINT"]
+                .into_iter()
+                .map(Into::into),
+        )
     {
         if let Some(value) = command.get_env(&key) {
             environment.insert(key.to_ascii_uppercase(), (key, value));
@@ -278,4 +375,95 @@ fn environment_block(command: &PtyCommand) -> io::Result<Vec<u16>> {
     }
     block.push(0);
     Ok(block)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    use super::*;
+
+    #[test]
+    fn drain_active_processes_returns_immediately_when_already_zero() {
+        let mut sleeps = 0usize;
+        drain_active_processes(
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            || Ok(0),
+            |_| sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn drain_active_processes_polls_until_zero() {
+        let mut counts = VecDeque::from([2, 1, 0]);
+        let mut sleeps = 0usize;
+        drain_active_processes(
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            || Ok(counts.pop_front().expect("count")),
+            |_| sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(sleeps, 2);
+        assert!(counts.is_empty());
+    }
+
+    #[test]
+    fn drain_active_processes_propagates_query_error() {
+        let mut sleeps = 0usize;
+        let error = drain_active_processes(
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            || Err(io::Error::from_raw_os_error(5)),
+            |_| sleeps += 1,
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn drain_active_processes_times_out_with_remaining_count() {
+        let error = drain_active_processes(
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+            || Ok(3),
+            thread::sleep,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("3 active process(es)"));
+    }
+
+    #[test]
+    fn command_line_quotes_spaces_quotes_backslashes_and_newlines() {
+        let argv = [
+            OsString::from(r"C:\Program Files\PowerShell\powershell.exe"),
+            OsString::from("%FLEET_AUTH_SHIM%"),
+            OsString::from(r#"arg with "quotes" and slash\"#),
+            OsString::from("line1\nline2"),
+        ];
+        let encoded = command_line(&argv).unwrap();
+        assert_eq!(encoded.last(), Some(&0));
+        let decoded = OsString::from_wide(&encoded[..encoded.len() - 1])
+            .into_string()
+            .unwrap();
+        assert_eq!(
+            decoded,
+            r#""C:\Program Files\PowerShell\powershell.exe" %FLEET_AUTH_SHIM% "arg with \"quotes\" and slash\\" "line1"#
+                .to_owned()
+                + "\nline2\""
+        );
+
+        let with_nul = [OsString::from("bad\0arg")];
+        assert_eq!(
+            command_line(&with_nul).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 }

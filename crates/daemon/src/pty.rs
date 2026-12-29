@@ -49,7 +49,7 @@ impl PtySession {
             exits,
             PtySpawnOptions {
                 set_fleet_ticket_env: true,
-                kill_process_tree: false,
+                kill_process_tree: cfg!(windows),
             },
         )
     }
