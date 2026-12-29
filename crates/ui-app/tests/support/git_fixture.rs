@@ -1,3 +1,6 @@
+#[path = "../../../daemon/tests/support/vendor_profiles.rs"]
+mod vendor_profiles;
+
 use std::{
     ffi::OsStr,
     fmt::Write as _,
@@ -225,7 +228,7 @@ switch ($Worker) {
 pub fn init_mvp_repo(workspace: &Path) {
     fs::create_dir(workspace).unwrap();
     init_fixture_repo(workspace, "main");
-    let mut harnesses = String::new();
+    let mut harnesses = vendor_profiles::missing_vendor_profiles(&[]);
     for (worker, count) in [("idle", 0), ("prompt", 0), ("burst", 9)] {
         let count = count.to_string();
         let samples = BURST_SAMPLES.to_string();

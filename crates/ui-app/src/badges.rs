@@ -1,8 +1,12 @@
-use core_protocol::TicketLane;
+use core_protocol::{AuthReadiness, TicketLane};
 use dioxus::prelude::*;
 
 pub const BADGE: &str = "inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-medium";
 pub const NEUTRAL: &str = "bg-zinc-700/40 text-zinc-200 border-zinc-600/40";
+pub const AUTH_STATUS_RING: &str =
+    "inline-flex items-center justify-center rounded-full border p-1";
+pub const AUTH_STATUS_DOT: &str = "h-2 w-2 rounded-full bg-current";
+pub const AUTH_UNKNOWN_COLOR: &str = "bg-zinc-700/40 text-zinc-400 border-zinc-600/40";
 pub const FAILED_TEXT: &str = "text-rose-300";
 pub const DIFF_ADDED_TEXT: &str = "text-emerald-300";
 pub const DIFF_REMOVED_TEXT: &str = FAILED_TEXT;
@@ -94,6 +98,37 @@ pub fn LaneBadge(kind: LaneBadgeKind) -> Element {
         span { class: "{BADGE} {color}",
             span { aria_hidden: "true", class: "inline-flex items-center", {indicator} }
             "{label}"
+        }
+    }
+}
+
+/// Label and color classes for a harness auth readiness status dot.
+pub fn auth_readiness_style(readiness: AuthReadiness) -> (&'static str, &'static str) {
+    match readiness {
+        AuthReadiness::NotInstalled => ("Not installed", LaneBadgeKind::Failed.color()),
+        AuthReadiness::NotSignedIn => ("Not signed in", LaneBadgeKind::NeedsYou.color()),
+        AuthReadiness::Ready => ("Ready", LaneBadgeKind::ReadyToMerge.color()),
+        AuthReadiness::Unknown => ("Auth unknown", AUTH_UNKNOWN_COLOR),
+    }
+}
+
+#[component]
+pub fn AuthReadinessBadge(readiness: AuthReadiness) -> Element {
+    let (label, color) = auth_readiness_style(readiness);
+    let wire_name = match readiness {
+        AuthReadiness::NotInstalled => "not_installed",
+        AuthReadiness::NotSignedIn => "not_signed_in",
+        AuthReadiness::Ready => "ready",
+        AuthReadiness::Unknown => "unknown",
+    };
+    rsx! {
+        span {
+            class: "{AUTH_STATUS_RING} {color}",
+            role: "img",
+            aria_label: "{label}",
+            title: "{label}",
+            "data-auth-readiness": wire_name,
+            span { aria_hidden: "true", class: "{AUTH_STATUS_DOT}" }
         }
     }
 }

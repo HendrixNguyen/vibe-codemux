@@ -1,5 +1,6 @@
 use std::{ffi::OsStr, path::Path, sync::Arc, time::Duration};
 
+use core_protocol::ControlMessage;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
@@ -10,7 +11,7 @@ use tokio::net::windows::named_pipe::NamedPipeClient as TestClient;
 use tokio::{sync::oneshot, time::timeout};
 
 use super::*;
-use crate::local_ipc::IpcServer;
+use crate::{auth_probe::AuthProbe, local_ipc::IpcServer, vendor_profiles};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -108,9 +109,17 @@ async fn find_frame(
     .unwrap()
 }
 
+async fn read_reply(client: &mut BufReader<TestClient>) -> Value {
+    find_frame(client, |frame| frame.get("response").is_some()).await
+}
+
 async fn request(endpoint: &OsStr, request: &Value) -> Value {
     let mut client = send_command(endpoint, request).await;
-    find_frame(&mut client, |frame| frame.get("response").is_some()).await
+    read_reply(&mut client).await
+}
+
+async fn read_project(client: &mut BufReader<TestClient>) -> Value {
+    find_frame(client, |frame| frame["event"] == "project_changed").await
 }
 
 async fn wait_for_client_count(events: &EventPublisher, expected: usize) {
@@ -123,12 +132,32 @@ async fn wait_for_client_count(events: &EventPublisher, expected: usize) {
     .unwrap();
 }
 
+fn harness_profile(id: &str, binary: &Path, interactive: &str, headless: &str) -> String {
+    format!(
+        "[harnesses.{id}]\nbinary = {}\ninteractive_args = {interactive}\nheadless_args = {headless}\nstrengths = []\ncost_tier = 'low'\n",
+        json!(binary),
+    )
+}
+
+fn write_harness_fixtures(workspace: &Path, overrides: &[(&str, String)]) {
+    let fleet = workspace.join(".fleet");
+    std::fs::create_dir_all(&fleet).unwrap();
+    let excluded: Vec<_> = overrides.iter().map(|(id, _)| *id).collect();
+    let mut config = vendor_profiles::missing_vendor_profiles(&excluded);
+    for (_, profile) in overrides {
+        config.push_str(profile);
+    }
+    std::fs::write(fleet.join("harnesses.toml"), config).unwrap();
+}
+
 fn write_worker_config(workspace: &Path, harness: &str) {
-    std::fs::create_dir_all(workspace.join(".fleet")).unwrap();
-    let binary = json!(std::env::current_exe().unwrap());
-    std::fs::write(workspace.join(".fleet/harnesses.toml"), format!(
-        "[harnesses.{harness}]\nbinary = {binary}\ninteractive_args = ['--ignored', '--exact', 'session_dispatch::project_tests::held_project_switch_worker']\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
-    )).unwrap();
+    let binary = std::env::current_exe().unwrap();
+    let args =
+        "['--ignored', '--exact', 'session_dispatch::project_tests::held_project_switch_worker']";
+    write_harness_fixtures(
+        workspace,
+        &[(harness, harness_profile(harness, &binary, args, "[]"))],
+    );
 }
 
 #[tokio::test]
@@ -150,6 +179,7 @@ async fn exercise_selection_barrier(shutdown_before_release: bool) {
     let projects = ProjectState::initialize(root, None, &events).unwrap();
     let path = root.join("new");
     git2::Repository::init(&path).unwrap();
+    write_harness_fixtures(&path, &[]);
     let select = ClientRequest::SelectProject {
         path: path.to_str().unwrap().into(),
     };
@@ -213,6 +243,14 @@ async fn exercise_selection_barrier(shutdown_before_release: bool) {
         code: RequestError::Busy,
     };
     assert_eq!(reply(route(&queue, select)).await, busy);
+    assert_eq!(
+        reply(route(
+            &queue,
+            ClientRequest::RefreshHarnessAuth { harness_id: None }
+        ))
+        .await,
+        busy
+    );
     let create = ClientRequest::CreateTicket {
         title: "fixture".into(),
         harness_id: "fixture".into(),
@@ -304,6 +342,381 @@ async fn exercise_selection_barrier(shutdown_before_release: bool) {
     );
 }
 
+struct ProjectIpcFixture {
+    endpoint: OsString,
+    queue: mpsc::Sender<RoutedRequest>,
+    dispatcher_stop: Option<oneshot::Sender<()>>,
+    dispatcher: tokio::task::JoinHandle<io::Result<()>>,
+    server_stop: oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<io::Result<()>>,
+}
+
+impl ProjectIpcFixture {
+    fn start(root: &Path, auth_probe: AuthProbe) -> Self {
+        let endpoint = private_endpoint(root);
+        let server = IpcServer::bind(&endpoint).unwrap();
+        let events = server.publisher();
+        let mut projects = ProjectState::initialize(root, None, &events).unwrap();
+        projects.auth_probe = auth_probe;
+        let (queue, requests) = mpsc::channel(8);
+        let (server_stop, server_stopped) = oneshot::channel();
+        let server = tokio::spawn(server.run_with_requests(
+            async {
+                let _ = server_stopped.await;
+            },
+            Some(queue.clone()),
+        ));
+        let (stop, stopped) = oneshot::channel();
+        let dispatcher = tokio::spawn(run_inner(
+            None,
+            DispatchConfig {
+                projects,
+                worktree_root: root.join("worktrees"),
+                ipc_endpoint: endpoint.clone(),
+            },
+            ViewportRegistry::default(),
+            requests,
+            events,
+            async {
+                let _ = stopped.await;
+            },
+            DispatchHooks::default(),
+        ));
+        Self {
+            endpoint,
+            queue,
+            dispatcher_stop: Some(stop),
+            dispatcher,
+            server_stop,
+            server,
+        }
+    }
+
+    async fn start_shutdown(&mut self) {
+        self.dispatcher_stop.take().unwrap().send(()).unwrap();
+        timeout(DEADLINE, self.queue.closed()).await.unwrap();
+    }
+
+    async fn finish(mut self) {
+        if self.dispatcher_stop.is_some() {
+            self.start_shutdown().await;
+        }
+        timeout(DEADLINE, self.dispatcher)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        self.server_stop.send(()).unwrap();
+        timeout(DEADLINE, self.server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+fn seed_auth_project(repo: &Path) {
+    use crate::auth_probe::tests::write_fake_cli;
+
+    git2::Repository::init(repo).unwrap();
+    let codex = write_fake_cli(
+        repo,
+        "codex fixture",
+        "echo 'Not logged in' >&2; exit 1",
+        "echo Not logged in >&2\nexit /b 1",
+    );
+    let opencode = write_fake_cli(repo, "opencode fixture", "", "");
+    std::fs::remove_file(&opencode).unwrap();
+    write_harness_fixtures(
+        repo,
+        &[
+            (
+                "codex",
+                harness_profile("codex", &codex, "[]", "['{prompt}']"),
+            ),
+            (
+                "opencode",
+                harness_profile("opencode", &opencode, "[]", "['{prompt}']"),
+            ),
+        ],
+    );
+}
+
+fn refresh_request(harness_id: Option<&str>) -> Value {
+    json!(ControlMessage::new(ClientRequest::RefreshHarnessAuth {
+        harness_id: harness_id.map(str::to_owned),
+    }))
+}
+
+fn select_request(repo: &Path) -> Value {
+    json!(ControlMessage::new(ClientRequest::SelectProject {
+        path: repo.to_str().unwrap().into(),
+    }))
+}
+
+struct HeldAuthProbe {
+    started: PathBuf,
+    release: PathBuf,
+}
+
+impl HeldAuthProbe {
+    fn install(repo: &Path, secret: &str) -> Self {
+        crate::auth_probe::tests::write_fake_cli(
+            repo,
+            "codex fixture",
+            &format!(
+                "touch refresh-started\nwhile [ ! -f refresh-release ]; do sleep 0.02; done\necho '{secret}' >&2"
+            ),
+            &format!(
+                "type nul > refresh-started\n:wait\nif not exist refresh-release goto wait\necho {secret} >&2"
+            ),
+        );
+        Self {
+            started: repo.join("refresh-started"),
+            release: repo.join("refresh-release"),
+        }
+    }
+
+    async fn begin(&self, endpoint: &OsStr, harness_id: Option<&str>) -> BufReader<TestClient> {
+        let pending = send_command(endpoint, &refresh_request(harness_id)).await;
+        timeout(DEADLINE, async {
+            while !self.started.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        pending
+    }
+
+    fn release(&self) {
+        std::fs::write(&self.release, "").unwrap();
+    }
+
+    fn reset(&self) {
+        std::fs::remove_file(&self.release).unwrap();
+        std::fs::remove_file(&self.started).unwrap();
+    }
+}
+
+async fn assert_overlapping_requests_are_busy(endpoint: &OsStr, select: &Value, revision: u64) {
+    let refresh = refresh_request(Some("codex"));
+    let create = json!(ControlMessage::new(ClientRequest::CreateTicket {
+        title: "Fixture".into(),
+        harness_id: "codex".into(),
+        base_branch: "main".into(),
+        prompt: "Fixture".into(),
+        mode: CreateTicketMode::Headless,
+        parent_id: None,
+        client_request_key: None,
+        expected_project_revision: Some(revision),
+    }));
+    let (refresh_busy, select_busy, create_busy) = tokio::join!(
+        request(endpoint, &refresh),
+        request(endpoint, select),
+        request(endpoint, &create),
+    );
+    let busy = json!(ControlMessage::new(error_reply(RequestError::Busy)));
+    for reply in [refresh_busy, select_busy, create_busy] {
+        assert_eq!(reply, busy);
+    }
+}
+
+#[tokio::test]
+async fn refresh_harness_auth_over_native_ipc_publishes_scoped_updates_and_reserves_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = root.join("repo");
+    seed_auth_project(&repo);
+    let mut fixture = ProjectIpcFixture::start(
+        root,
+        AuthProbe {
+            allow_fixture_paths: true,
+            ..Default::default()
+        },
+    );
+    let endpoint = fixture.endpoint.clone();
+    let error = |code: RequestError| json!(ControlMessage::new(error_reply(code)));
+    let ok = json!(ControlMessage::new(ControlReply::Ok { ticket_id: None }));
+    let select = select_request(&repo);
+    let mut subscriber = connect(&endpoint).await;
+    assert_eq!(read_project(&mut subscriber).await["revision"], 0);
+    assert_eq!(
+        request(&endpoint, &refresh_request(None)).await,
+        error(RequestError::UnsupportedRequest),
+    );
+    assert_eq!(request(&endpoint, &select).await, ok);
+    let selected = read_project(&mut subscriber).await;
+    let revision = selected["revision"].as_u64().unwrap();
+    let selected_harnesses = &selected["project"]["harnesses"];
+    assert_eq!(
+        selected_harnesses["codex"]["auth_readiness"],
+        "not_signed_in"
+    );
+    assert_eq!(
+        selected_harnesses["opencode"]["auth_readiness"],
+        "not_installed"
+    );
+    for invalid in ["", "missing", "codex\n", &"x".repeat(129)] {
+        assert_eq!(
+            request(&endpoint, &refresh_request(Some(invalid))).await,
+            error(RequestError::InvalidRequest),
+        );
+    }
+
+    let secret = "test-only-ghp_SYNTHETIC";
+    let probe = HeldAuthProbe::install(&repo, secret);
+    crate::auth_probe::tests::write_fake_cli(
+        &repo,
+        "opencode fixture",
+        "echo '1 credential'",
+        "echo 1 credential",
+    );
+    let mut pending = probe.begin(&endpoint, Some("codex")).await;
+    assert_overlapping_requests_are_busy(&endpoint, &select, revision).await;
+    probe.release();
+    assert_eq!(read_reply(&mut pending).await, ok);
+    let refreshed = read_project(&mut subscriber).await;
+    assert_eq!(refreshed["revision"], revision + 1);
+    let harnesses = &refreshed["project"]["harnesses"];
+    assert_eq!(harnesses["codex"]["auth_readiness"], "ready");
+    assert_eq!(harnesses["opencode"], selected_harnesses["opencode"]);
+    assert!(!refreshed.to_string().contains(secret));
+
+    probe.reset();
+    let mut pending = probe.begin(&endpoint, None).await;
+    fixture.start_shutdown().await;
+    assert!(!fixture.dispatcher.is_finished());
+    probe.release();
+    assert_eq!(read_reply(&mut pending).await, ok);
+    let refreshed = read_project(&mut subscriber).await;
+    assert_eq!(refreshed["revision"], revision + 2);
+    let opencode = &refreshed["project"]["harnesses"]["opencode"];
+    assert_eq!(opencode["auth_readiness"], "ready");
+    assert_eq!(opencode["available"], true);
+    assert_eq!(refreshed["recent_projects"], selected["recent_projects"]);
+    assert!(!refreshed.to_string().contains(secret));
+
+    fixture.finish().await;
+}
+
+#[derive(Clone, Copy)]
+enum DelayedProbeStage {
+    SelectionResolution,
+    RefreshResolution,
+    RefreshLaunch,
+}
+
+#[tokio::test]
+async fn initial_selection_lookup_shares_the_probe_deadline_and_leaves_ipc_responsive() {
+    verify_auth_deadline(DelayedProbeStage::SelectionResolution).await;
+}
+
+#[tokio::test]
+async fn delayed_refresh_resolution_leaves_ipc_responsive() {
+    verify_auth_deadline(DelayedProbeStage::RefreshResolution).await;
+}
+
+#[tokio::test]
+async fn delayed_refresh_launch_leaves_ipc_responsive() {
+    verify_auth_deadline(DelayedProbeStage::RefreshLaunch).await;
+}
+
+async fn verify_auth_deadline(stage: DelayedProbeStage) {
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (finished, shutdown) = oneshot::channel();
+    let daemon = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(exercise_auth_deadline(stage, blocked));
+        drop(runtime);
+        finished.send(()).unwrap();
+    });
+    // Keep the OS worker blocked through both dispatcher and Tokio runtime shutdown.
+    let shutdown = timeout(DEADLINE, shutdown).await;
+    let released = release.send(());
+    assert!(
+        shutdown.is_ok(),
+        "probe worker blocked daemon runtime shutdown"
+    );
+    daemon.join().unwrap();
+    shutdown.unwrap().unwrap();
+    released.expect("daemon shut down while the probe worker was blocked");
+}
+
+async fn exercise_auth_deadline(stage: DelayedProbeStage, blocked: std::sync::mpsc::Receiver<()>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    seed_auth_project(&repo);
+    let (entered, waiting) = oneshot::channel();
+    let barrier = std::sync::Mutex::new(Some((entered, blocked)));
+    let initial_selection = matches!(stage, DelayedProbeStage::SelectionResolution);
+    let armed = Arc::new(AtomicBool::new(initial_selection));
+    let pause = {
+        let armed = armed.clone();
+        Arc::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                let (entered, blocked) = barrier.lock().unwrap().take().unwrap();
+                entered.send(()).unwrap();
+                let _ = blocked.recv();
+            }
+        })
+    };
+    let mut auth_probe = AuthProbe {
+        allow_fixture_paths: true,
+        timeout: Some(Duration::from_millis(200)),
+        ..AuthProbe::default()
+    };
+    match stage {
+        DelayedProbeStage::SelectionResolution | DelayedProbeStage::RefreshResolution => {
+            auth_probe.before_resolve = Some(Arc::new(move |id| {
+                if id == "codex" {
+                    pause();
+                }
+            }));
+        }
+        DelayedProbeStage::RefreshLaunch => auth_probe.after_launch = Some(pause),
+    }
+    let fixture = ProjectIpcFixture::start(temp.path(), auth_probe);
+    let endpoint = &fixture.endpoint;
+    let mut subscriber = connect(endpoint).await;
+    assert_eq!(read_project(&mut subscriber).await["revision"], 0);
+    let select = select_request(&repo);
+    let ok = json!(ControlMessage::new(ControlReply::Ok { ticket_id: None }));
+    let command = if initial_selection {
+        select
+    } else {
+        assert_eq!(request(endpoint, &select).await, ok);
+        let snapshot = read_project(&mut subscriber).await;
+        assert_eq!(
+            snapshot["project"]["harnesses"]["codex"]["auth_readiness"],
+            "not_signed_in"
+        );
+        armed.store(true, Ordering::SeqCst);
+        refresh_request(Some("codex"))
+    };
+
+    let mut pending = send_command(endpoint, &command).await;
+    timeout(DEADLINE, waiting).await.unwrap().unwrap();
+    let lookup = json!(ControlMessage::new(ClientRequest::LookupCreateTicket {
+        client_request_key: "unrelated".into(),
+    }));
+    let response = timeout(Duration::from_secs(1), request(endpoint, &lookup))
+        .await
+        .unwrap();
+    assert_eq!(response["code"], "not_found");
+    assert_eq!(read_reply(&mut pending).await, ok,);
+    let snapshot = read_project(&mut subscriber).await;
+    let codex = &snapshot["project"]["harnesses"]["codex"];
+    assert_eq!(codex["available"], !initial_selection);
+    assert!(codex.get("auth_readiness").is_none());
+    fixture.finish().await;
+}
+
 #[tokio::test]
 async fn pending_receipt_survives_disconnect_over_native_ipc() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -324,12 +737,24 @@ async fn pending_receipt_survives_disconnect_over_native_ipc() {
         .unwrap();
     let server = IpcServer::bind(&endpoint).unwrap();
     let events = server.publisher();
-    let projects = ProjectState::initialize(
+    let mut projects = ProjectState::initialize(
         root,
         Some(crate::admission::TrustedProject::new(&repo_path).unwrap()),
         &events,
     )
     .unwrap();
+    let (probe_entered, probe_waiting) = oneshot::channel();
+    let (release_probe, blocked_probe) = std::sync::mpsc::channel();
+    let probe_barrier = std::sync::Mutex::new(Some((probe_entered, blocked_probe)));
+    projects.auth_probe = AuthProbe {
+        timeout: Some(DEADLINE),
+        before_resolve: Some(Arc::new(move |_| {
+            let (entered, blocked) = probe_barrier.lock().unwrap().take().unwrap();
+            entered.send(()).unwrap();
+            let _ = blocked.recv();
+        })),
+        ..AuthProbe::default()
+    };
     let (tx, rx) = mpsc::channel(8);
     let (server_stop, server_stopped) = oneshot::channel::<()>();
     let server_task = tokio::spawn(server.run_with_requests(
@@ -385,6 +810,8 @@ async fn pending_receipt_survives_disconnect_over_native_ipc() {
     let select =
         serde_json::json!({"protocol_version":1,"request":"select_project","path":repo_path});
     assert_eq!(request(&endpoint, &select).await["code"], "busy");
+    let refresh = serde_json::json!({"protocol_version":1,"request":"refresh_harness_auth"});
+    assert_eq!(request(&endpoint, &refresh).await["code"], "busy");
     assert!(!root.join("recent-projects.json").exists());
     assert_eq!(request(&endpoint, &create).await["code"], "busy");
     let lookup = serde_json::json!({"protocol_version":1,"request":"lookup_create_ticket","client_request_key":"key"});
@@ -402,6 +829,13 @@ async fn pending_receipt_survives_disconnect_over_native_ipc() {
     let reply = request(&endpoint, &create).await;
     assert_eq!(reply["response"], "ok");
     assert_eq!(reply["ticket_id"], id);
+
+    let mut refresh = send_command(&endpoint, &refresh_request(Some("codex"))).await;
+    timeout(DEADLINE, probe_waiting).await.unwrap().unwrap();
+    assert_receipt_reconciliation_during_refresh(&endpoint, &create, &reply).await;
+    release_probe.send(()).unwrap();
+    assert_eq!(read_reply(&mut refresh).await["response"], "ok");
+
     assert_eq!(launches.load(Ordering::SeqCst), 1);
     assert_eq!(repo.worktrees().unwrap().len(), 1);
     dispatcher_stop.send(()).unwrap();
@@ -416,4 +850,24 @@ async fn pending_receipt_survives_disconnect_over_native_ipc() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+async fn assert_receipt_reconciliation_during_refresh(
+    endpoint: &OsStr,
+    original: &Value,
+    cached_reply: &Value,
+) {
+    assert_eq!(&request(endpoint, original).await, cached_reply);
+
+    let mut retry = original.clone();
+    retry["prompt"] = "different".into();
+    assert_eq!(request(endpoint, &retry).await["code"], "invalid_request");
+
+    retry["client_request_key"] = "invalid key".into();
+    assert_eq!(request(endpoint, &retry).await["code"], "invalid_request");
+
+    retry["client_request_key"] = "fresh".into();
+    assert_eq!(request(endpoint, &retry).await["code"], "busy");
+    retry.as_object_mut().unwrap().remove("client_request_key");
+    assert_eq!(request(endpoint, &retry).await["code"], "busy");
 }

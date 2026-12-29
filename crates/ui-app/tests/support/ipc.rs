@@ -3,7 +3,7 @@ use std::io;
 use std::time::Duration;
 
 use core_protocol::{
-    ClientRequest, ControlMessage, ControlReply, MAX_CONTROL_EVENT_BYTES,
+    AuthReadiness, ClientRequest, ControlMessage, ControlReply, MAX_CONTROL_EVENT_BYTES,
     MAX_CONTROL_REQUEST_BYTES, PROTOCOL_VERSION, ProjectHarness, ProjectInfo, ServerEvent,
     TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
 };
@@ -140,6 +140,7 @@ pub fn project_info(name: &str, base: &str) -> ProjectInfo {
                 binary: "codex".into(),
                 available: true,
                 supports_headless: true,
+                auth_readiness: AuthReadiness::Unknown,
             },
         )]
         .into(),

@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, ffi::OsStr, fs, path::Path};
 
 use core_protocol::{
-    HarnessConfigError, default_profiles, detect_harness_availability_with, load_harnesses,
-    resolve_executable_with,
+    AuthReadiness, HarnessConfigError, default_profiles, detect_harness_availability_with,
+    load_harnesses, project_harnesses, resolve_executable_with,
 };
 
 fn executable_fixture(path: &Path) {
@@ -161,6 +161,26 @@ fn availability_maps_each_profile_id_to_its_binary_status() {
     assert_eq!(
         detect_harness_availability_with(&profiles, temp.path(), Some(&path), None),
         BTreeMap::from([("one".into(), true), ("two".into(), false)]),
+    );
+}
+
+#[test]
+fn project_harnesses_set_readiness_from_availability_without_spawning() {
+    let temp = tempfile::tempdir().unwrap();
+    // This file satisfies lookup but cannot run as an auth probe.
+    executable_fixture(&temp.path().join("installed.exe"));
+    let mut installed = default_profiles().remove("codex").unwrap();
+    installed.binary = "./installed.exe".into();
+    let mut missing = installed.clone();
+    missing.binary = "./missing.exe".into();
+    let profiles = BTreeMap::from([("codex".into(), installed), ("missing".into(), missing)]);
+    let harnesses = project_harnesses(&profiles, temp.path());
+    assert!(harnesses["codex"].available);
+    assert_eq!(harnesses["codex"].auth_readiness, AuthReadiness::Unknown);
+    assert!(!harnesses["missing"].available);
+    assert_eq!(
+        harnesses["missing"].auth_readiness,
+        AuthReadiness::NotInstalled
     );
 }
 

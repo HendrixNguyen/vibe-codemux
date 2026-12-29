@@ -4,6 +4,7 @@ pub mod admission;
 pub mod artifact_writer;
 #[cfg(any(unix, windows))]
 mod atomic_json;
+pub mod auth_probe;
 #[cfg(any(unix, windows))]
 pub mod dependency_reuse;
 pub mod diff_watcher;
@@ -27,5 +28,8 @@ pub mod worktree_recovery;
 pub use core_protocol::{HarnessConfigError, default_profiles, load_harnesses};
 pub use lifecycle::{Lifecycle, Shutdown};
 
+#[cfg(all(test, any(unix, windows)))]
+#[path = "../tests/support/vendor_profiles.rs"]
+mod vendor_profiles;
 #[cfg(test)]
 mod worktree_tests;

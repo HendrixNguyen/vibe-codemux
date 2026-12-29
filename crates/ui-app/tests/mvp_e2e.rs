@@ -59,11 +59,38 @@ const IDLE: &str = "e2e-idle";
 const PROMPT: &str = "e2e-prompt";
 const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 const ISOLATED_HOME: &str = "FLEET_MVP_TEST_HOME";
+const PROBE_MARKER: &str = "FLEET_MVP_VENDOR_PROBE_MARKER";
+
+fn install_probe_sentinel(home: &Path, command: &mut Command) -> PathBuf {
+    let bin = home.join("vendor-bin");
+    fs::create_dir(&bin).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = bin.join("codex");
+        fs::write(&executable, format!("#!/bin/sh\n: > \"${PROBE_MARKER}\"\n")).unwrap();
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    fs::write(
+        bin.join("codex.cmd"),
+        format!("@echo off\r\ntype nul > \"%{PROBE_MARKER}%\"\r\n"),
+    )
+    .unwrap();
+    let marker = home.join("vendor-probed");
+    let path = env::var_os("PATH").unwrap_or_default();
+    let path = env::join_paths(std::iter::once(bin).chain(env::split_paths(&path))).unwrap();
+    command.env("PATH", path).env(PROBE_MARKER, &marker);
+    marker
+}
 
 fn isolate_test_home() -> bool {
     if let Some(home) = env::var_os(ISOLATED_HOME) {
-        assert_eq!(env::home_dir().unwrap(), PathBuf::from(home));
+        let home = PathBuf::from(home);
+        assert_eq!(env::home_dir().unwrap(), home);
         assert!(env::vars_os().all(|(key, _)| !git_fixture::is_git_env(&key)));
+        let vendor = core_protocol::resolve_executable("codex", &home).unwrap();
+        assert_eq!(vendor.parent(), Some(home.join("vendor-bin").as_path()));
         return false;
     }
 
@@ -72,6 +99,7 @@ fn isolate_test_home() -> bool {
     let test = std::thread::current();
     let mut command = Command::new(env::current_exe().unwrap());
     git_fixture::scrub_git_env(&mut command);
+    let marker = install_probe_sentinel(home.path(), &mut command);
     let output = command
         .env(HOME_VAR, home.path())
         .env(ISOLATED_HOME, home.path())
@@ -86,6 +114,7 @@ fn isolate_test_home() -> bool {
         "isolated test exited with {}",
         output.status
     );
+    assert!(!marker.exists(), "the fixture ran a vendor auth probe");
     true
 }
 

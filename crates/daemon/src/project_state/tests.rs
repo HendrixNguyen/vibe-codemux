@@ -1,6 +1,7 @@
 use std::fs;
 
 use super::*;
+use crate::vendor_profiles;
 
 fn path_string(path: &Path) -> String {
     path.to_str().unwrap().into()
@@ -12,7 +13,18 @@ fn state(root: &Path) -> ProjectState {
         revision: 0,
         recents: RecentProjects::empty(),
         recents_path: root.join("recent-projects.json"),
+        auth_probe: AuthProbe::default(),
     }
+}
+
+fn write_fixture_harnesses(checkout: &Path, extra: &str) {
+    let fleet = checkout.join(".fleet");
+    fs::create_dir_all(&fleet).unwrap();
+    fs::write(
+        fleet.join("harnesses.toml"),
+        vendor_profiles::missing_vendor_profiles(&[]) + extra,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -93,6 +105,7 @@ fn only_primary_absolute_checkouts_are_valid() {
     let primary = root.join("project");
     let bare = root.join("bare");
     let repo = Repository::init(&primary).unwrap();
+    write_fixture_harnesses(&primary, "");
     Repository::init_bare(&bare).unwrap();
     fs::create_dir(primary.join("subdir")).unwrap();
     let file = root.join("file");
@@ -171,6 +184,7 @@ fn reselecting_an_unborn_checkout_reloads_configuration() {
     let temp = tempfile::tempdir().unwrap();
     let primary = temp.path().join("project");
     let repo = Repository::init(&primary).unwrap();
+    write_fixture_harnesses(&primary, "");
     repo.set_head("refs/heads/main").unwrap();
     let first = state(temp.path())
         .prepare_selection(path_string(&primary))
@@ -179,21 +193,26 @@ fn reselecting_an_unborn_checkout_reloads_configuration() {
     let binding = first.active().unwrap();
     assert_eq!(binding.info.branch.as_deref(), Some("main"));
     assert_eq!(binding.info.base_branches, ["main"]);
-    fs::create_dir(primary.join(".fleet")).unwrap();
+    for id in core_protocol::default_profiles().keys() {
+        assert_eq!(
+            binding.info.harnesses[id].auth_readiness,
+            core_protocol::AuthReadiness::NotInstalled,
+            "{id}"
+        );
+    }
     let config = primary.join(".fleet/config.toml");
     fs::write(
         &config,
         "base_branch = 'release'\nmax_concurrent_workers = 1\n",
     )
     .unwrap();
-    let harnesses = primary.join(".fleet/harnesses.toml");
     let profile = |id: &str, binary: &str| {
         format!(
             "[harnesses.{id}]\nbinary = {}\ninteractive_args = []\nheadless_args = ['{{prompt}}']\nstrengths = []\ncost_tier = 'low'\n",
             serde_json::json!(binary)
         )
     };
-    fs::write(&harnesses, profile("uninstalled", "./missing-afm102.exe")).unwrap();
+    write_fixture_harnesses(&primary, &profile("uninstalled", "./missing-afm102.exe"));
     let next = first
         .clone()
         .prepare_selection(path_string(&primary))
@@ -207,7 +226,7 @@ fn reselecting_an_unborn_checkout_reloads_configuration() {
     assert!(!binding.info.harnesses["uninstalled"].available);
     assert!(binding.info.harnesses["uninstalled"].supports_headless);
     let binary = env::current_exe().unwrap();
-    fs::write(&harnesses, profile("replacement", binary.to_str().unwrap())).unwrap();
+    write_fixture_harnesses(&primary, &profile("replacement", binary.to_str().unwrap()));
     let replacement = next
         .clone()
         .prepare_selection(path_string(&primary))
@@ -227,9 +246,12 @@ fn reselecting_an_unborn_checkout_reloads_configuration() {
 
     let invalid_id = "x".repeat(core_protocol::MAX_CONTROL_EVENT_BYTES);
     fs::write(primary.join(".fleet/config.toml"), "").unwrap();
-    fs::write(primary.join(".fleet/harnesses.toml"), format!(
-        "[harnesses.{invalid_id}]\nbinary = 'missing'\ninteractive_args = []\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
-    )).unwrap();
+    write_fixture_harnesses(
+        &primary,
+        &format!(
+            "[harnesses.{invalid_id}]\nbinary = 'missing'\ninteractive_args = []\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+        ),
+    );
     assert!(matches!(
         next.clone().prepare_selection(path_string(&primary)),
         Err(RequestError::InvalidRequest)

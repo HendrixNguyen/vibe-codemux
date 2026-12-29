@@ -1,5 +1,8 @@
 #![cfg(any(unix, windows))]
 
+#[path = "support/daemon_fixture.rs"]
+mod daemon_fixture;
+
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::time::Duration;
@@ -26,6 +29,7 @@ const DEADLINE: Duration = Duration::from_secs(5);
 struct Endpoint {
     name: OsString,
     _directory: tempfile::TempDir,
+    home: std::path::PathBuf,
 }
 
 impl Endpoint {
@@ -46,19 +50,14 @@ impl Endpoint {
         .into();
         Self {
             name,
+            home: daemon_fixture::isolated_home(directory.path()),
             _directory: directory,
         }
     }
 }
 
 fn daemon_command(endpoint: &Endpoint, state: &std::path::Path) -> std::process::Command {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fleet-daemon"));
-    command
-        .arg("--state-dir")
-        .arg(state)
-        .arg("--ipc-endpoint")
-        .arg(&endpoint.name);
-    command
+    daemon_fixture::command(&endpoint.home, state, &endpoint.name)
 }
 
 const DOTTED_HARNESS_PATH: &str = "tools/my.tool.exe";
@@ -1089,8 +1088,20 @@ mv "$HOOK_OUTPUT.pending" "$HOOK_OUTPUT"
 
     let snapshot = root.join("codex-hooks.json");
     let args_snapshot = root.join("codex-args.txt");
+    let vendor_bin = root.join("vendor-bin");
+    std::fs::create_dir(&vendor_bin).unwrap();
+    let vendor = vendor_bin.join("opencode");
+    std::fs::write(&vendor, "#!/bin/sh\n: > \"$VENDOR_PROBE_MARKER\"\n").unwrap();
+    std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let probe_marker = root.join("vendor-probed");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path =
+        std::env::join_paths(std::iter::once(vendor_bin).chain(std::env::split_paths(&path)))
+            .unwrap();
     let state = root.join("daemon-state");
     let output = daemon_command(&endpoint, &state)
+        .env("PATH", path)
+        .env("VENDOR_PROBE_MARKER", &probe_marker)
         .env("HOOK_OUTPUT", &snapshot)
         .env("ARGS_OUTPUT", &args_snapshot)
         .args(["--run-for", "30", "--trusted-repo"])
@@ -1105,6 +1116,23 @@ mv "$HOOK_OUTPUT.pending" "$HOOK_OUTPUT"
         }
     }
     let _stop = Stop(&endpoint, &state);
+    let mut subscriber = connect(&endpoint.name).await;
+    expect_worktree_count(&mut subscriber, 0).await;
+    let selected = next_event(&mut subscriber).await;
+    assert_eq!(selected["event"], "project_changed");
+    let profiles = &selected["project"]["harnesses"];
+    assert_eq!(profiles["codex"]["available"], true);
+    assert!(profiles["codex"].get("auth_readiness").is_none());
+    for id in core_protocol::default_profiles()
+        .keys()
+        .filter(|id| *id != "codex")
+    {
+        assert_eq!(profiles[id]["auth_readiness"], "not_installed", "{id}");
+    }
+    assert!(!snapshot.exists() && !args_snapshot.exists());
+    assert!(!probe_marker.exists());
+    drop(subscriber);
+
     let reply = session_request(
         &endpoint,
         serde_json::json!({

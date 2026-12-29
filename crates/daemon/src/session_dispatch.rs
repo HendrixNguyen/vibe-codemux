@@ -10,6 +10,7 @@ use tokio::{
 
 use crate::{
     admission::HarnessUnavailableError,
+    auth_probe::AuthUpdates,
     local_ipc::{EventPublisher, RoutedRequest, viewport::ViewportRegistry},
     project_state::{PreparedSelection, ProjectState},
     ticket_session::{AdmissionSnapshotError, CreateSessionParams, TicketSession},
@@ -56,6 +57,7 @@ async fn run_inner(
         registry,
         events,
         selection: None,
+        auth_refresh: None,
         stop: watch::channel(false).0,
         workers: JoinSet::new(),
         admissions: JoinSet::new(),
@@ -80,8 +82,12 @@ async fn run_inner(
                     dispatch.finish_admission(admission);
                 }).map_err(io::Error::other)
             }
-            outcome = wait_for_selection(&mut dispatch.selection) => {
+            outcome = wait_for_project_request(&mut dispatch.selection) => {
                 dispatch.complete_selection(outcome);
+                Ok(())
+            }
+            outcome = wait_for_project_request(&mut dispatch.auth_refresh) => {
+                dispatch.complete_auth_refresh(outcome);
                 Ok(())
             }
             request = requests.recv() => {
@@ -109,6 +115,7 @@ struct Dispatcher {
     registry: ViewportRegistry,
     events: EventPublisher,
     selection: Option<PendingSelection>,
+    auth_refresh: Option<PendingAuthRefresh>,
     stop: watch::Sender<bool>,
     workers: JoinSet<WorkerResult>,
     admissions: JoinSet<CompletedAdmission>,
@@ -143,6 +150,9 @@ impl Dispatcher {
             ClientRequest::CreateTicket { .. } => {
                 self.admit(request, reply);
             }
+            ClientRequest::RefreshHarnessAuth { harness_id } => {
+                self.refresh_harness_auth(harness_id, reply);
+            }
             ClientRequest::PtyInputBytes { ref ticket_id, .. }
             | ClientRequest::PtyResize { ref ticket_id, .. }
             | ClientRequest::TriageAction { ref ticket_id, .. }
@@ -152,8 +162,12 @@ impl Dispatcher {
         }
     }
 
+    fn project_request_pending(&self) -> bool {
+        self.selection.is_some() || self.auth_refresh.is_some()
+    }
+
     fn select_project(&mut self, path: String, reply: ReplySender) {
-        if self.selection.is_some() || !self.admissions.is_empty() {
+        if self.project_request_pending() || !self.admissions.is_empty() {
             let _ = reply.send(error_reply(RequestError::Busy));
             return;
         }
@@ -164,6 +178,27 @@ impl Dispatcher {
             #[cfg(test)]
             self.hooks.selection.clone(),
         ));
+    }
+
+    fn refresh_harness_auth(&mut self, harness_id: Option<String>, reply: ReplySender) {
+        if self.project_request_pending() || !self.admissions.is_empty() {
+            let _ = reply.send(error_reply(RequestError::Busy));
+            return;
+        }
+        let plan = match self.config.projects.plan_auth_refresh(harness_id) {
+            Ok(plan) => plan,
+            Err(code) => {
+                let _ = reply.send(error_reply(code));
+                return;
+            }
+        };
+        let auth_probe = self.config.projects.auth_probe.clone();
+        let task = tokio::spawn(async move {
+            auth_probe
+                .project(&plan.harnesses, &plan.checkout, plan.harness_id.as_deref())
+                .await
+        });
+        self.auth_refresh = Some(PendingProjectRequest { reply, task });
     }
 
     fn receipt(&self, key: &str) -> Result<Option<&Receipt>, RequestError> {
@@ -198,7 +233,7 @@ impl Dispatcher {
                 error_reply(RequestError::InvalidRequest)
             });
         }
-        if self.selection.is_some() {
+        if self.project_request_pending() {
             return Err(error_reply(RequestError::Busy));
         }
         check_project_revision(&self.config.projects, *expected_project_revision)
@@ -303,6 +338,19 @@ impl Dispatcher {
         );
     }
 
+    fn complete_auth_refresh(&mut self, outcome: Result<AuthUpdates, tokio::task::JoinError>) {
+        let pending = self.auth_refresh.take().expect("auth refresh completed");
+        let response = outcome
+            .map_err(|_| RequestError::SessionIo)
+            .and_then(|updates| self.config.projects.commit_auth_refresh(updates))
+            .map(|frame| {
+                self.events.commit_project_frame(frame);
+                ControlReply::Ok { ticket_id: None }
+            })
+            .unwrap_or_else(error_reply);
+        let _ = pending.reply.send(response);
+    }
+
     fn finish_admission(&mut self, (reply, key, outcome): CompletedAdmission) {
         let response = match outcome {
             Ok(admission) => {
@@ -359,14 +407,13 @@ impl Dispatcher {
 
     async fn shutdown(mut self) -> io::Result<()> {
         // Join blocking work before releasing the daemon instance lock.
-        if let Some(preparing) = self.selection.take() {
-            let outcome = preparing.task.await;
-            finish_selection(
-                &mut self.config.projects,
-                &self.events,
-                preparing.reply,
-                outcome,
-            );
+        if let Some(preparing) = self.selection.as_mut() {
+            let outcome = (&mut preparing.task).await;
+            self.complete_selection(outcome);
+        }
+        if let Some(refreshing) = self.auth_refresh.as_mut() {
+            let outcome = (&mut refreshing.task).await;
+            self.complete_auth_refresh(outcome);
         }
         self.stop.send_replace(true);
         let mut result = Ok(());
@@ -415,10 +462,10 @@ fn error_reply(code: RequestError) -> ControlReply {
     ControlReply::Error { code }
 }
 
-async fn wait_for_selection(
-    selection: &mut Option<PendingSelection>,
-) -> Result<SelectionResult, tokio::task::JoinError> {
-    match selection {
+async fn wait_for_project_request<T>(
+    pending: &mut Option<PendingProjectRequest<T>>,
+) -> Result<T, tokio::task::JoinError> {
+    match pending {
         Some(preparing) => (&mut preparing.task).await,
         None => std::future::pending().await,
     }
@@ -426,10 +473,12 @@ async fn wait_for_selection(
 
 type ReplySender = tokio::sync::oneshot::Sender<ControlReply>;
 type SelectionResult = Result<PreparedSelection, RequestError>;
+type PendingSelection = PendingProjectRequest<SelectionResult>;
+type PendingAuthRefresh = PendingProjectRequest<AuthUpdates>;
 
-struct PendingSelection {
+struct PendingProjectRequest<T> {
     reply: ReplySender,
-    task: tokio::task::JoinHandle<SelectionResult>,
+    task: tokio::task::JoinHandle<T>,
 }
 
 #[cfg(test)]
@@ -453,7 +502,7 @@ fn begin_selection(
         }
         projects.prepare_selection(path)
     });
-    PendingSelection { reply, task }
+    PendingProjectRequest { reply, task }
 }
 
 fn finish_selection(

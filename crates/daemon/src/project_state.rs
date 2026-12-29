@@ -1,7 +1,7 @@
 //! Validated project binding and independent recent-project persistence.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env,
     fs::File,
     io::{self, Read},
@@ -10,8 +10,8 @@ use std::{
 };
 
 use core_protocol::{
-    HarnessConfigError, ProjectConfig, ProjectConfigError, ProjectInfo, RequestError, ServerEvent,
-    load_harnesses_with_reader, project_harnesses,
+    HarnessConfigError, ProjectConfig, ProjectConfigError, ProjectHarness, ProjectInfo,
+    RequestError, ServerEvent, load_harnesses_with_reader,
 };
 use git2::{ErrorCode, Repository};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     admission::TrustedProject,
     atomic_json::write_json_atomic,
+    auth_probe::{AuthProbe, AuthUpdates, apply_auth_updates},
     local_ipc::{EventFrame, EventPublisher, encode},
 };
 
@@ -191,11 +192,18 @@ pub struct ProjectState {
     revision: u64,
     recents: RecentProjects,
     recents_path: PathBuf,
+    pub(crate) auth_probe: AuthProbe,
 }
 
 pub(crate) struct PreparedSelection {
     pub(crate) state: ProjectState,
     pub(crate) frame: EventFrame,
+}
+
+pub(crate) struct AuthRefreshPlan {
+    pub(crate) checkout: PathBuf,
+    pub(crate) harnesses: BTreeMap<String, ProjectHarness>,
+    pub(crate) harness_id: Option<String>,
 }
 
 impl ProjectState {
@@ -208,7 +216,11 @@ impl ProjectState {
         let recents = RecentProjects::load(&recents_path);
         let map_error =
             |code: RequestError| io::Error::other(format!("cannot initialize project: {code:?}"));
-        let active = trusted.map(load_binding).transpose().map_err(map_error)?;
+        let auth_probe = AuthProbe::default();
+        let active = trusted
+            .map(|trusted| load_binding(trusted, &auth_probe))
+            .transpose()
+            .map_err(map_error)?;
         let revision = if active.is_some() {
             next_revision(0).map_err(map_error)?
         } else {
@@ -219,6 +231,7 @@ impl ProjectState {
             revision,
             recents,
             recents_path,
+            auth_probe,
         };
         events.commit_project_frame(encode(state.event())?);
         Ok(state)
@@ -241,7 +254,7 @@ impl ProjectState {
         }
         let trusted =
             TrustedProject::new(Path::new(&path)).map_err(|_| RequestError::InvalidRequest)?;
-        let binding = load_binding(trusted)?;
+        let binding = load_binding(trusted, &self.auth_probe)?;
         self.revision = next_revision(self.revision)?;
         self.recents = self.recents.with_selection(&binding.info.path)?;
         self.active = Some(binding);
@@ -251,6 +264,43 @@ impl ProjectState {
             RequestError::SessionIo
         })?;
         Ok(PreparedSelection { state: self, frame })
+    }
+
+    pub(crate) fn plan_auth_refresh(
+        &self,
+        harness_id: Option<String>,
+    ) -> Result<AuthRefreshPlan, RequestError> {
+        let active = self.active().ok_or(RequestError::UnsupportedRequest)?;
+        if harness_id.as_ref().is_some_and(|id| {
+            id.is_empty()
+                || id.len() > 128
+                || id.chars().any(char::is_control)
+                || !active.info.harnesses.contains_key(id)
+        }) {
+            return Err(RequestError::InvalidRequest);
+        }
+        Ok(AuthRefreshPlan {
+            checkout: active.trusted.checkout().to_owned(),
+            harnesses: active.info.harnesses.clone(),
+            harness_id,
+        })
+    }
+
+    pub(crate) fn commit_auth_refresh(
+        &mut self,
+        updates: AuthUpdates,
+    ) -> Result<EventFrame, RequestError> {
+        // Stage the change so a failed encode cannot advance the published revision.
+        let mut updated = self.clone();
+        let active = updated
+            .active
+            .as_mut()
+            .ok_or(RequestError::UnsupportedRequest)?;
+        apply_auth_updates(&mut active.info.harnesses, updates);
+        updated.revision = next_revision(updated.revision)?;
+        let frame = encode(updated.event()).map_err(|_| RequestError::InvalidRequest)?;
+        *self = updated;
+        Ok(frame)
     }
 
     fn event(&self) -> ServerEvent {
@@ -266,7 +316,10 @@ fn valid_absolute_path(path: &str) -> bool {
     !path.contains(['\0', '\r', '\n']) && Path::new(path).is_absolute()
 }
 
-fn load_binding(trusted: TrustedProject) -> Result<ProjectBinding, RequestError> {
+fn load_binding(
+    trusted: TrustedProject,
+    auth_probe: &AuthProbe,
+) -> Result<ProjectBinding, RequestError> {
     let checkout = trusted.checkout();
     let path = checkout
         .to_str()
@@ -291,7 +344,7 @@ fn load_binding(trusted: TrustedProject) -> Result<ProjectBinding, RequestError>
                 HarnessConfigError::Toml { .. } => RequestError::InvalidRequest,
             }
         })?;
-    let info = ProjectInfo {
+    let mut info = ProjectInfo {
         path: path.into(),
         name: checkout
             .file_name()
@@ -301,8 +354,12 @@ fn load_binding(trusted: TrustedProject) -> Result<ProjectBinding, RequestError>
         branch: checkout_branch(&repo)?,
         default_base_branch: config.base_branch.clone(),
         base_branches: vec![config.base_branch.clone()],
-        harnesses: project_harnesses(&profiles, checkout),
+        harnesses: profiles
+            .into_iter()
+            .map(|(id, profile)| (id, ProjectHarness::from(&profile)))
+            .collect(),
     };
+    auth_probe.populate(&mut info.harnesses, checkout);
     Ok(ProjectBinding {
         trusted,
         config,
