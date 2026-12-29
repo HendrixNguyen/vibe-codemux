@@ -22,6 +22,8 @@ pub mod ticket_session;
 #[cfg(any(unix, windows))]
 mod ticket_state;
 pub mod worktree;
+#[cfg(any(unix, windows))]
+pub(crate) mod worktree_cleanup;
 mod worktree_receipt;
 pub mod worktree_recovery;
 

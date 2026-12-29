@@ -459,7 +459,7 @@ async fn drain_resizes(
             Ok(ControlReply::Error { code }) => Err(PtyResizeError::Rejected(code)),
             Err(CommandError::InvalidRequest) => Err(PtyResizeError::InvalidInput),
             Err(CommandError::ConnectFailed) => Err(PtyResizeError::ConnectFailed),
-            Err(CommandError::ReplyLost) => Err(PtyResizeError::ReplyLost),
+            Ok(_) | Err(CommandError::ReplyLost) => Err(PtyResizeError::ReplyLost),
         };
 
         let mut state = queue.state.lock().unwrap();

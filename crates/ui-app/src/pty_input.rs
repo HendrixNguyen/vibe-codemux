@@ -312,10 +312,8 @@ impl PtyInputError {
 fn interpret_input_reply(result: Result<ControlReply, CommandError>) -> Result<(), PtyInputError> {
     match result {
         Ok(ControlReply::Ok { ticket_id: None }) => Ok(()),
-        Ok(ControlReply::Ok { ticket_id: Some(_) }) | Err(CommandError::ReplyLost) => {
-            Err(PtyInputError::ReplyLost)
-        }
         Ok(ControlReply::Error { code }) => Err(PtyInputError::Rejected(code)),
+        Ok(_) | Err(CommandError::ReplyLost) => Err(PtyInputError::ReplyLost),
         Err(CommandError::InvalidRequest) => Err(PtyInputError::InvalidInput),
         Err(CommandError::ConnectFailed) => Err(PtyInputError::ConnectFailed),
     }

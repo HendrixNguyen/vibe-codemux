@@ -1,10 +1,12 @@
 //! Bounded routing for explicitly configured and newly admitted sessions.
 use std::{collections::HashMap, error::Error, ffi::OsString, future::Future, io, path::PathBuf};
 
-use core_protocol::{ClientRequest, ControlReply, CreateTicketMode, RequestError};
+use core_protocol::{
+    ClientRequest, ControlReply, CreateTicketMode, RemoveStatus, RemoveTicketOutcome, RequestError,
+};
 use sha2::{Digest, Sha256};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
 };
 
@@ -13,7 +15,11 @@ use crate::{
     auth_probe::AuthUpdates,
     local_ipc::{EventPublisher, RoutedRequest, viewport::ViewportRegistry},
     project_state::{PreparedSelection, ProjectState},
-    ticket_session::{AdmissionSnapshotError, CreateSessionParams, TicketSession},
+    ticket_session::{
+        AdmissionSnapshotError, CreateSessionParams, TicketSession, hooks::ManagedHookFilter,
+    },
+    worktree::valid_ticket_id,
+    worktree_cleanup::{self, CleanupConfirmation, InspectParams, Inspection},
 };
 
 pub struct DispatchConfig {
@@ -61,6 +67,11 @@ async fn run_inner(
         stop: watch::channel(false).0,
         workers: JoinSet::new(),
         admissions: JoinSet::new(),
+        inspections: JoinSet::new(),
+        removals: JoinSet::new(),
+        removal_preflight: false,
+        pending_removals: HashMap::new(),
+        unverified_teardowns: std::collections::HashSet::new(),
         receipts: HashMap::new(),
         routes: HashMap::new(),
         #[cfg(test)]
@@ -75,11 +86,21 @@ async fn run_inner(
             biased;
             () = &mut shutdown => break Ok(()),
             finished = dispatch.workers.join_next(), if !dispatch.workers.is_empty() => {
-                dispatch.finish_worker(finished.expect("worker completed"))
+                dispatch.finish_worker(finished.expect("worker completed"), false)
             }
             completed = dispatch.admissions.join_next(), if !dispatch.admissions.is_empty() => {
                 completed.expect("admission completed").map(|admission| {
                     dispatch.finish_admission(admission);
+                }).map_err(io::Error::other)
+            }
+            finished = dispatch.inspections.join_next(), if !dispatch.inspections.is_empty() => {
+                finished.expect("inspection completed").map(|inspection| {
+                    dispatch.finish_inspection(inspection);
+                }).map_err(io::Error::other)
+            }
+            finished = dispatch.removals.join_next(), if !dispatch.removals.is_empty() => {
+                finished.expect("removal completed").map(|(reply, outcome, stopped_worker)| {
+                    dispatch.finish_removal(reply, outcome, stopped_worker);
                 }).map_err(io::Error::other)
             }
             outcome = wait_for_project_request(&mut dispatch.selection) => {
@@ -110,6 +131,30 @@ type AdmissionResult =
 type CompletedAdmission = (ReplySender, Option<String>, AdmissionResult);
 type Receipt = ([u8; 32], Option<ControlReply>);
 
+struct WorkerHandle {
+    route: mpsc::Sender<RoutedRequest>,
+    cancel: Option<oneshot::Sender<()>>,
+    hook_filter: Option<ManagedHookFilter>,
+    reaped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    prior_teardown_unverified: bool,
+}
+
+struct PendingRemoval {
+    reply: ReplySender,
+    cleanup: Option<(InspectParams, Inspection, CleanupConfirmation)>,
+    id: String,
+}
+
+enum CompletedInspection {
+    Preview(ReplySender, Inspection),
+    Preflight(
+        ReplySender,
+        Box<InspectParams>,
+        CleanupConfirmation,
+        Inspection,
+    ),
+}
+
 struct Dispatcher {
     config: DispatchConfig,
     registry: ViewportRegistry,
@@ -121,7 +166,12 @@ struct Dispatcher {
     admissions: JoinSet<CompletedAdmission>,
     // Keep old keys reserved for the daemon's lifetime.
     receipts: HashMap<String, Receipt>,
-    routes: HashMap<String, mpsc::Sender<RoutedRequest>>,
+    routes: HashMap<String, WorkerHandle>,
+    inspections: JoinSet<CompletedInspection>,
+    removals: JoinSet<(ReplySender, RemoveTicketOutcome, bool)>,
+    removal_preflight: bool,
+    pending_removals: HashMap<String, PendingRemoval>,
+    unverified_teardowns: std::collections::HashSet<String>,
     #[cfg(test)]
     hooks: DispatchHooks,
 }
@@ -153,11 +203,34 @@ impl Dispatcher {
             ClientRequest::RefreshHarnessAuth { harness_id } => {
                 self.refresh_harness_auth(harness_id, reply);
             }
+            ClientRequest::InspectRemoveTicket { ticket_id } => {
+                self.inspect_removal(ticket_id, reply);
+            }
+            ClientRequest::RemoveTicket {
+                ticket_id,
+                cleanup_worktree,
+                force,
+                confirmation_token,
+            } => {
+                let confirmation = if force {
+                    CleanupConfirmation::Forced(confirmation_token)
+                } else {
+                    CleanupConfirmation::Unforced
+                };
+                self.remove_ticket(ticket_id, cleanup_worktree, confirmation, reply);
+            }
             ClientRequest::PtyInputBytes { ref ticket_id, .. }
             | ClientRequest::PtyResize { ref ticket_id, .. }
             | ClientRequest::TriageAction { ref ticket_id, .. }
             | ClientRequest::HookNotify { ref ticket_id, .. } => {
-                route_request(self.routes.get(ticket_id), RoutedRequest { request, reply });
+                if self.pending_removals.contains_key(ticket_id) {
+                    let _ = reply.send(error_reply(RequestError::Busy));
+                } else {
+                    route_request(
+                        self.routes.get(ticket_id).map(|worker| &worker.route),
+                        RoutedRequest { request, reply },
+                    );
+                }
             }
         }
     }
@@ -166,8 +239,221 @@ impl Dispatcher {
         self.selection.is_some() || self.auth_refresh.is_some()
     }
 
+    fn removal_in_progress(&self) -> bool {
+        self.removal_preflight || !self.pending_removals.is_empty() || !self.removals.is_empty()
+    }
+
+    fn removal_params(&self, id: &str) -> Result<InspectParams, RequestError> {
+        let (ticket, path) = self
+            .events
+            .ticket_record(id)
+            .ok_or(RequestError::NotFound)?;
+        Ok(InspectParams {
+            ticket,
+            path,
+            project: self.config.projects.active().cloned(),
+            root: self.config.worktree_root.clone(),
+            other_workspaces: self.events.other_active_workspaces(id),
+        })
+    }
+
+    fn removal_session(&self, id: &str) -> (bool, Option<ManagedHookFilter>) {
+        self.routes
+            .get(id)
+            .map_or((false, None), |worker| (true, worker.hook_filter.clone()))
+    }
+
+    fn inspect_removal(&mut self, id: String, reply: ReplySender) {
+        if self.removal_in_progress()
+            || self.project_request_pending()
+            || self.inspections.len() >= 8
+        {
+            let _ = reply.send(error_reply(RequestError::Busy));
+            return;
+        }
+        let params = match self.removal_params(&id) {
+            Ok(params) => params,
+            Err(error) => {
+                let _ = reply.send(error_reply(error));
+                return;
+            }
+        };
+        let (active, filter) = self.removal_session(&id);
+        self.inspections.spawn_blocking(move || {
+            CompletedInspection::Preview(
+                reply,
+                worktree_cleanup::inspect_ticket_removal(&params, active, filter.as_ref()),
+            )
+        });
+    }
+
+    fn remove_ticket(
+        &mut self,
+        id: String,
+        cleanup: bool,
+        confirmation: CleanupConfirmation,
+        reply: ReplySender,
+    ) {
+        if self.removal_in_progress()
+            || self.project_request_pending()
+            || !self.admissions.is_empty()
+        {
+            let _ = reply.send(error_reply(RequestError::Busy));
+            return;
+        }
+        let params = match self.removal_params(&id) {
+            Ok(params) => params,
+            Err(error) => {
+                let _ = reply.send(error_reply(error));
+                return;
+            }
+        };
+        if !cleanup {
+            self.stop_for_removal(PendingRemoval {
+                reply,
+                id,
+                cleanup: None,
+            });
+            return;
+        }
+        if !valid_ticket_id(&id) {
+            let _ = reply.send(error_reply(RequestError::InvalidRequest));
+            return;
+        }
+        self.removal_preflight = true;
+        let (active, filter) = self.removal_session(&id);
+        self.inspections.spawn_blocking(move || {
+            let check = worktree_cleanup::inspect_ticket_removal(&params, active, filter.as_ref());
+            CompletedInspection::Preflight(reply, Box::new(params), confirmation, check)
+        });
+    }
+
+    fn check_teardown(&self, inspection: &mut Inspection) {
+        let id = &inspection.summary.ticket_id;
+        if self.unverified_teardowns.contains(id) || self.events.teardown_unverified(id) {
+            inspection.block(
+                inspection.summary.ownership,
+                core_protocol::RemoveRefusalReason::SessionTeardownUnverified,
+                "The daemon could not verify that the ticket's PTY child exited. Dismiss the ticket to preserve the worktree and branch.".into(),
+            );
+        }
+    }
+
+    fn finish_inspection(&mut self, completed: CompletedInspection) {
+        match completed {
+            CompletedInspection::Preview(reply, mut inspection) => {
+                self.check_teardown(&mut inspection);
+                let _ = reply.send(ControlReply::RemoveInspection {
+                    inspection: inspection.summary,
+                });
+            }
+            CompletedInspection::Preflight(reply, params, confirmation, mut inspection) => {
+                self.removal_preflight = false;
+                if reply.is_closed() {
+                    return;
+                }
+                self.check_teardown(&mut inspection);
+                if let Some(outcome) = inspection.refusal(&confirmation, false) {
+                    let _ = reply.send(ControlReply::RemoveResult { outcome });
+                } else {
+                    self.stop_for_removal(PendingRemoval {
+                        reply,
+                        id: params.ticket.id.clone(),
+                        cleanup: Some((*params, inspection, confirmation)),
+                    });
+                }
+            }
+        }
+    }
+
+    fn stop_for_removal(&mut self, removal: PendingRemoval) {
+        let id = &removal.id;
+        if let Some(worker) = self.routes.get_mut(id) {
+            if removal.cleanup.is_some()
+                && let Err(error) = self.events.set_teardown_unverified(id, true)
+            {
+                eprintln!("event=removal_teardown_save_failed ticket={id:?} message={error:?}");
+                let _ = removal.reply.send(error_reply(RequestError::SessionIo));
+                return;
+            }
+            if let Some(cancel) = worker.cancel.take() {
+                let _ = cancel.send(());
+            }
+            self.pending_removals.insert(id.clone(), removal);
+        } else {
+            self.start_removal(removal, false);
+        }
+    }
+
+    fn start_removal(&mut self, removal: PendingRemoval, stopped_worker: bool) {
+        let PendingRemoval { reply, id, cleanup } = removal;
+        if let Some((mut params, inspection, confirmation)) = cleanup {
+            #[cfg(test)]
+            if let Some(hook) = &self.hooks.before_removal {
+                hook();
+            }
+            params.other_workspaces = self.events.other_active_workspaces(&id);
+            self.removals.spawn_blocking(move || {
+                (
+                    reply,
+                    worktree_cleanup::cleanup_ticket_worktree(
+                        &params,
+                        confirmation,
+                        inspection,
+                        stopped_worker,
+                    ),
+                    stopped_worker,
+                )
+            });
+        } else {
+            self.finish_removal(
+                reply,
+                worktree_cleanup::removal_outcome(id, RemoveStatus::Dismissed),
+                false,
+            );
+        }
+    }
+
+    fn finish_removal(
+        &mut self,
+        reply: ReplySender,
+        mut outcome: RemoveTicketOutcome,
+        stopped_worker: bool,
+    ) {
+        let id = &outcome.ticket_id;
+        let reconcile = if outcome.status == RemoveStatus::Dismissed || outcome.worktree_removed {
+            self.events
+                .remove_ticket(id)
+                .map(|removed| outcome.state_removed = removed)
+        } else {
+            Ok(())
+        };
+        let unregister = if outcome.state_removed {
+            self.unverified_teardowns.remove(id);
+            Ok(())
+        } else {
+            let lane = if stopped_worker {
+                self.events.fail_stopped_removal(id)
+            } else {
+                Ok(())
+            };
+            lane.and(self.events.unregister_ticket_workspace(id))
+        };
+        let response = match reconcile.and(unregister) {
+            Ok(()) => ControlReply::RemoveResult { outcome },
+            Err(error) => {
+                eprintln!("event=ticket_removal_snapshot_failed ticket={id:?} message={error:?}");
+                error_reply(RequestError::SessionIo)
+            }
+        };
+        let _ = reply.send(response);
+    }
+
     fn select_project(&mut self, path: String, reply: ReplySender) {
-        if self.project_request_pending() || !self.admissions.is_empty() {
+        if self.project_request_pending()
+            || !self.admissions.is_empty()
+            || self.removal_in_progress()
+        {
             let _ = reply.send(error_reply(RequestError::Busy));
             return;
         }
@@ -181,7 +467,10 @@ impl Dispatcher {
     }
 
     fn refresh_harness_auth(&mut self, harness_id: Option<String>, reply: ReplySender) {
-        if self.project_request_pending() || !self.admissions.is_empty() {
+        if self.project_request_pending()
+            || !self.admissions.is_empty()
+            || self.removal_in_progress()
+        {
             let _ = reply.send(error_reply(RequestError::Busy));
             return;
         }
@@ -208,6 +497,8 @@ impl Dispatcher {
         Ok(self.receipts.get(key))
     }
 
+    // Admission reuses the existing wire reply and only returns Ok/Error variants.
+    #[allow(clippy::result_large_err)]
     fn check_admission(
         &self,
         request: &ClientRequest,
@@ -233,7 +524,7 @@ impl Dispatcher {
                 error_reply(RequestError::InvalidRequest)
             });
         }
-        if self.project_request_pending() {
+        if self.project_request_pending() || self.removal_in_progress() {
             return Err(error_reply(RequestError::Busy));
         }
         check_project_revision(&self.config.projects, *expected_project_revision)
@@ -376,10 +667,40 @@ impl Dispatcher {
     fn finish_worker(
         &mut self,
         finished: Result<WorkerResult, tokio::task::JoinError>,
+        shutting_down: bool,
     ) -> io::Result<()> {
         let (id, result) = finished.map_err(io::Error::other)?;
-        self.routes.remove(&id);
+        let reaped = self.routes.remove(&id).is_some_and(|worker| {
+            !worker.prior_teardown_unverified
+                && worker.reaped.load(std::sync::atomic::Ordering::Acquire)
+        });
+        if !reaped {
+            self.unverified_teardowns.insert(id.clone());
+        }
+        let persisted = self.events.set_teardown_unverified(&id, !reaped);
+        if let Some(removal) = self.pending_removals.remove(&id) {
+            if removal.cleanup.is_none() || (reaped && result.is_ok() && persisted.is_ok()) {
+                self.start_removal(removal, true);
+            } else {
+                let diagnostic = result.and(persisted).err().map_or_else(
+                    || "no exit status reported".into(),
+                    |error| error.to_string(),
+                );
+                let mut outcome =
+                    worktree_cleanup::removal_outcome(id, RemoveStatus::PartialFailure);
+                outcome.warnings.push(format!(
+                    "Ticket worker teardown could not be verified: {diagnostic}"
+                ));
+                outcome.guidance = Some("Inspect the session status before trying cleanup again, or choose Dismiss only.".into());
+                self.finish_removal(removal.reply, outcome, true);
+            }
+            return Ok(());
+        }
+        persisted?;
         if let Err(error) = result {
+            if shutting_down {
+                return Err(error);
+            }
             eprintln!(
                 "event=ticket_session_failed ticket={id:?} message={:?}",
                 error.to_string()
@@ -392,13 +713,27 @@ impl Dispatcher {
     fn add_worker(&mut self, session: TicketSession) {
         let id = session.ticket_id().to_owned();
         let (sender, receiver) = mpsc::channel(8);
-        self.routes.insert(id.clone(), sender);
+        let (cancel, cancelled) = oneshot::channel();
+        self.routes.insert(
+            id.clone(),
+            WorkerHandle {
+                route: sender,
+                cancel: Some(cancel),
+                hook_filter: session.hook_filter(),
+                reaped: session.reap_confirmation(),
+                prior_teardown_unverified: self.events.teardown_unverified(&id)
+                    || self.unverified_teardowns.contains(&id),
+            },
+        );
         let mut shutdown = self.stop.subscribe();
         let events = self.events.clone();
         self.workers.spawn(async move {
             let result = session
                 .run(receiver, events, async {
-                    let _ = shutdown.changed().await;
+                    tokio::select! {
+                        _ = shutdown.changed() => {}
+                        _ = cancelled => {}
+                    }
                 })
                 .await;
             (id, result)
@@ -421,10 +756,29 @@ impl Dispatcher {
             result = result.and(cancel_admission(joined).await);
         }
         while let Some(joined) = self.workers.join_next().await {
-            let cleanup = joined
-                .map_err(io::Error::other)
-                .and_then(|(id, stopped)| stopped.and_then(|()| self.events.complete_ticket(&id)));
+            let cleanup = self.finish_worker(joined, true);
             result = result.and(cleanup);
+        }
+        while let Some(joined) = self.inspections.join_next().await {
+            result = result.and(joined.map_err(io::Error::other).map(
+                |completed| match completed {
+                    CompletedInspection::Preview(reply, inspection) => {
+                        let _ = reply.send(ControlReply::RemoveInspection {
+                            inspection: inspection.summary,
+                        });
+                    }
+                    CompletedInspection::Preflight(reply, _, _, _) => {
+                        let _ = reply.send(error_reply(RequestError::SessionIo));
+                    }
+                },
+            ));
+        }
+        while let Some(joined) = self.removals.join_next().await {
+            result = result.and(joined.map_err(io::Error::other).map(
+                |(reply, outcome, stopped_worker)| {
+                    self.finish_removal(reply, outcome, stopped_worker)
+                },
+            ));
         }
         result
     }
@@ -486,6 +840,7 @@ struct PendingProjectRequest<T> {
 struct DispatchHooks {
     admission: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     selection: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    before_removal: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 fn begin_selection(

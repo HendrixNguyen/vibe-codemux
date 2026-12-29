@@ -17,6 +17,8 @@ struct StoredTicket {
     // Keep the native path even on systems with paths that cannot be sent
     // as a JSON string. This is metadata, never an authorization to run a worker.
     worktree: Option<OsString>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    teardown_unverified: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,6 +88,56 @@ impl TicketState {
     #[cfg(test)]
     fn tickets(&self) -> impl Iterator<Item = &TaskTicket> {
         self.snapshot.tickets.values().map(|record| &record.ticket)
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<(&TaskTicket, Option<&std::ffi::OsStr>)> {
+        let record = self.snapshot.tickets.get(id)?;
+        Some((&record.ticket, record.worktree.as_deref()))
+    }
+
+    pub(crate) fn teardown_unverified(&self, id: &str) -> bool {
+        self.snapshot
+            .tickets
+            .get(id)
+            .is_some_and(|record| record.teardown_unverified)
+    }
+
+    pub(crate) fn set_teardown_unverified(&mut self, id: &str, value: bool) -> io::Result<()> {
+        let Some(record) = self
+            .snapshot
+            .tickets
+            .get_mut(id)
+            .filter(|r| r.teardown_unverified != value)
+        else {
+            return Ok(());
+        };
+        record.teardown_unverified = value;
+        if let Err(error) = self.write_snapshot() {
+            self.snapshot
+                .tickets
+                .get_mut(id)
+                .expect("existing ticket")
+                .teardown_unverified = !value;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove(&mut self, id: &str) -> io::Result<bool> {
+        let Some(record) = self.snapshot.tickets.remove(id) else {
+            return Ok(false);
+        };
+        let completed = self.snapshot.completed.clone();
+        let archived = self.snapshot.archived.clone();
+        self.snapshot.completed.retain(|old| old != id);
+        self.snapshot.archived.retain(|old| old != id);
+        if let Err(error) = self.write_snapshot() {
+            self.snapshot.tickets.insert(id.to_owned(), record);
+            self.snapshot.completed = completed;
+            self.snapshot.archived = archived;
+            return Err(error);
+        }
+        Ok(true)
     }
 
     pub(crate) fn completed(&self) -> &VecDeque<String> {
@@ -180,7 +232,11 @@ impl TicketState {
                 .get(&id)
                 .and_then(|record| record.worktree.clone())
         });
-        let next = StoredTicket { ticket, worktree };
+        let next = StoredTicket {
+            ticket,
+            worktree,
+            teardown_unverified: self.teardown_unverified(&id),
+        };
         let prior_completion = self.snapshot.completed.iter().position(|old| old == &id);
         let prior_archived = self.snapshot.archived.iter().position(|old| old == &id);
         if prior_completion.is_none()
@@ -279,6 +335,36 @@ mod tests {
             Some(worktree.as_os_str())
         );
     }
+    #[test]
+    fn tc_111_11_remove_is_atomic_and_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = TicketState::open(directory.path()).unwrap();
+        let archived = ticket("T-1", TicketLane::Merged);
+        let unrelated = ticket("T-2", TicketLane::ReadyToMerge);
+        state.replace(archived.clone(), None).unwrap();
+        state.replace(unrelated.clone(), None).unwrap();
+        state.complete(["T-1".into()].into(), "T-1").unwrap();
+        let path = state.path.clone();
+        let before = std::fs::read(&path).unwrap();
+        state.path = directory.path().join("blocked");
+        std::fs::create_dir(&state.path).unwrap();
+
+        assert!(state.remove("T-1").is_err());
+        assert_eq!(state.get("T-1"), Some((&archived, None)));
+        assert_eq!(state.snapshot.completed, ["T-1"]);
+        assert_eq!(state.snapshot.archived, ["T-1"]);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        state.path = path;
+        assert!(state.remove("T-1").unwrap());
+        assert!(!state.remove("T-1").unwrap());
+        let reopened = TicketState::open(directory.path()).unwrap();
+        assert!(reopened.get("T-1").is_none());
+        assert_eq!(reopened.get("T-2"), Some((&unrelated, None)));
+        assert!(reopened.snapshot.completed.is_empty());
+        assert!(reopened.snapshot.archived.is_empty());
+    }
+
     #[test]
     fn restart_replays_recent_completions_and_archives_previous_sessions() {
         let directory = tempfile::tempdir().unwrap();

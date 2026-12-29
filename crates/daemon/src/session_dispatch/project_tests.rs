@@ -717,15 +717,8 @@ async fn exercise_auth_deadline(stage: DelayedProbeStage, blocked: std::sync::mp
     fixture.finish().await;
 }
 
-#[tokio::test]
-async fn pending_receipt_survives_disconnect_over_native_ipc() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let repo_path = root.join("repo");
-    write_worker_config(&repo_path, "fixture");
-    let endpoint = private_endpoint(root);
-    let repo = git2::Repository::init(&repo_path).unwrap();
+fn commit_worker_repo(repo_path: &Path) -> git2::Repository {
+    let repo = git2::Repository::init(repo_path).unwrap();
     repo.set_head("refs/heads/main").unwrap();
     let mut index = repo.index().unwrap();
     index
@@ -735,6 +728,19 @@ async fn pending_receipt_survives_disconnect_over_native_ipc() {
     let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
     repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
         .unwrap();
+    drop(tree);
+    repo
+}
+
+#[tokio::test]
+async fn pending_receipt_survives_disconnect_over_native_ipc() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo_path = root.join("repo");
+    write_worker_config(&repo_path, "fixture");
+    let endpoint = private_endpoint(root);
+    let repo = commit_worker_repo(&repo_path);
     let server = IpcServer::bind(&endpoint).unwrap();
     let events = server.publisher();
     let mut projects = ProjectState::initialize(
@@ -870,4 +876,147 @@ async fn assert_receipt_reconciliation_during_refresh(
     assert_eq!(request(endpoint, &retry).await["code"], "busy");
     retry.as_object_mut().unwrap().remove("client_request_key");
     assert_eq!(request(endpoint, &retry).await["code"], "busy");
+}
+
+#[tokio::test]
+async fn tc_111_07_failed_reap_blocks_cleanup_retries() {
+    check_active_removal_failure(true).await;
+}
+
+#[tokio::test]
+async fn tc_111_07_post_stop_risk_refuses_deletion_and_updates_lane() {
+    check_active_removal_failure(false).await;
+}
+
+async fn check_active_removal_failure(fail_reap: bool) {
+    use crate::{
+        admission::TrustedProject, ticket_state::TicketState, worktree::ProvisionedWorktree,
+    };
+    use core_protocol::{RemoveRefusalReason, RemoveStatus, TicketLane};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project_path = root.join("repo");
+    write_worker_config(&project_path, "codex");
+    let repo = commit_worker_repo(&project_path);
+    let endpoint = private_endpoint(root);
+    let server = IpcServer::bind_with_ticket_state(&endpoint, root).unwrap();
+    let events = server.publisher();
+    let project = TrustedProject::new(&project_path).unwrap();
+    let projects = ProjectState::initialize(root, Some(project.clone()), &events).unwrap();
+    let worktree_root = root.join("worktrees");
+    let registry = ViewportRegistry::default();
+    let admission = TicketSession::provision_and_start(
+        &project,
+        CreateSessionParams {
+            base: "main",
+            harness: "codex",
+            title: "Reap failure",
+            prompt: "",
+            mode: CreateTicketMode::Interactive,
+            root: Some(&worktree_root),
+        },
+        (registry.clone(), &events, &endpoint),
+    )
+    .unwrap();
+    let id = admission.ticket;
+    let ProvisionedWorktree { path, branch } = admission.worktree;
+    let mut session = admission.session;
+    session.fail_reap = fail_reap;
+    events.register_ticket_workspace(&id, path.clone());
+    assert!(path.join(".codex/hooks.json").is_file());
+    let (tx, rx) = mpsc::channel(8);
+    let late_file = path.join("late-risk.txt");
+    let before_removal = if fail_reap {
+        None
+    } else {
+        std::fs::write(&late_file, "written before shutdown").unwrap();
+        let late_file = late_file.clone();
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            std::fs::write(&late_file, "changed during shutdown").unwrap();
+        });
+        Some(hook)
+    };
+    let task = tokio::spawn(run_inner(
+        Some(session),
+        DispatchConfig {
+            projects,
+            worktree_root,
+            ipc_endpoint: endpoint,
+        },
+        registry.clone(),
+        rx,
+        events.clone(),
+        std::future::pending(),
+        DispatchHooks {
+            before_removal,
+            ..Default::default()
+        },
+    ));
+    let inspect = ClientRequest::InspectRemoveTicket {
+        ticket_id: id.clone(),
+    };
+    let ControlReply::RemoveInspection { inspection } = reply(route(&tx, inspect)).await else {
+        panic!("expected an active inspection");
+    };
+    assert!(
+        inspection.active_session && inspection.can_cleanup,
+        "{inspection:?}"
+    );
+    let cleanup = ClientRequest::RemoveTicket {
+        ticket_id: id.clone(),
+        cleanup_worktree: true,
+        force: true,
+        confirmation_token: inspection.confirmation_token.clone(),
+    };
+    let ControlReply::RemoveResult { outcome } = reply(route(&tx, cleanup.clone())).await else {
+        panic!("expected a structured teardown result");
+    };
+    assert!(!outcome.state_removed);
+    assert!(registry.register(&id, 10, 10).is_ok());
+    assert!(
+        !path.join(".codex/hooks.json").exists(),
+        "managed hooks restored before returning"
+    );
+    let state = TicketState::open(root).unwrap();
+    assert_eq!(state.teardown_unverified(&id), fail_reap);
+    assert!(matches!(
+        state.get(&id).unwrap().0.lane,
+        TicketLane::Failed { .. }
+    ));
+    if fail_reap {
+        assert_eq!(outcome.status, RemoveStatus::PartialFailure);
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("injected PTY reap timeout"))
+        );
+        let ControlReply::RemoveResult { outcome } = reply(route(&tx, cleanup)).await else {
+            panic!("expected a structured refusal");
+        };
+        assert_eq!(
+            outcome.refusal_reason,
+            Some(RemoveRefusalReason::SessionTeardownUnverified)
+        );
+    } else {
+        assert_eq!(outcome.status, RemoveStatus::Refused);
+        assert_eq!(
+            outcome.refusal_reason,
+            Some(RemoveRefusalReason::RequiresForceConfirmation)
+        );
+        let refreshed = outcome.inspection.unwrap();
+        assert!(!refreshed.active_session);
+        assert_eq!(refreshed.untracked_files, inspection.untracked_files);
+        assert_ne!(refreshed.confirmation_token, inspection.confirmation_token);
+        assert_eq!(
+            std::fs::read_to_string(late_file).unwrap(),
+            "changed during shutdown"
+        );
+    }
+    assert!(path.join(".git").is_file());
+    assert!(repo.find_worktree(&id).is_ok());
+    assert!(repo.find_branch(&branch, git2::BranchType::Local).is_ok());
+    drop(tx);
+    task.await.unwrap().unwrap();
 }

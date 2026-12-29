@@ -10,7 +10,7 @@ use core_protocol::ProjectConfig;
 #[cfg(any(windows, test))]
 mod mount_point;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(unix)]
 use unix::{LinkPlan, OwnedLink};
 #[cfg(windows)]

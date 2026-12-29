@@ -371,3 +371,121 @@ fn create_ticket_revision_is_optional_and_validated() {
         assert!(decode(wire.clone()).is_err());
     }
 }
+
+#[test]
+fn tc_111_01_ticket_removal_wire_tags_and_default_force() {
+    use core_protocol::{
+        RemoveRefusalReason, RemoveStatus, RemoveTicketInspection, RemoveTicketOutcome,
+        WorktreeOwnershipStatus,
+    };
+
+    assert_message(
+        ClientRequest::InspectRemoveTicket {
+            ticket_id: "T-1".into(),
+        },
+        json!({"protocol_version": 1, "request": "inspect_remove_ticket", "ticket_id": "T-1"}),
+    );
+    let mut wire = json!({
+        "protocol_version": 1, "request": "remove_ticket", "ticket_id": "T-1",
+        "cleanup_worktree": true
+    });
+    assert_eq!(
+        serde_json::from_value::<ControlMessage<ClientRequest>>(wire.clone())
+            .unwrap()
+            .payload,
+        ClientRequest::RemoveTicket {
+            ticket_id: "T-1".into(),
+            cleanup_worktree: true,
+            force: false,
+            confirmation_token: None,
+        },
+    );
+    for force in [false, true] {
+        wire["force"] = force.into();
+        if force {
+            wire["confirmation_token"] = "reviewed-risk".into();
+        }
+        assert_message(
+            ClientRequest::RemoveTicket {
+                ticket_id: "T-1".into(),
+                cleanup_worktree: true,
+                force,
+                confirmation_token: force.then(|| "reviewed-risk".into()),
+            },
+            wire.clone(),
+        );
+    }
+    assert_message(
+        ServerEvent::TicketRemoved {
+            ticket_id: "T-1".into(),
+        },
+        json!({"protocol_version": 1, "event": "ticket_removed", "ticket_id": "T-1"}),
+    );
+
+    let inspection = RemoveTicketInspection {
+        ticket_id: "T-1".into(),
+        active_session: true,
+        worktree_present: true,
+        worktree_path: Some("/managed/T-1".into()),
+        branch_name: Some("fleet/t-1-fixture".into()),
+        base_branch: Some("main".into()),
+        ownership: WorktreeOwnershipStatus::Owned,
+        can_cleanup: true,
+        cleanup_blocked_reason: None,
+        dirty_files: 1,
+        untracked_files: 2,
+        unmerged_commits: 3,
+        unmerged_check_indeterminate: false,
+        staged_check_indeterminate: false,
+        tracked_check_indeterminate: false,
+        confirmation_token: None,
+        warnings: vec![],
+    };
+    let summary = json!({
+        "ticket_id": "T-1", "active_session": true, "worktree_present": true,
+        "worktree_path": "/managed/T-1", "branch_name": "fleet/t-1-fixture", "base_branch": "main",
+        "ownership": "owned", "can_cleanup": true, "cleanup_blocked_reason": null,
+        "dirty_files": 1, "untracked_files": 2, "unmerged_commits": 3,
+        "unmerged_check_indeterminate": false, "warnings": []
+    });
+    assert_message(
+        ControlReply::RemoveInspection {
+            inspection: inspection.clone(),
+        },
+        json!({"protocol_version": 1, "response": "remove_inspection", "inspection": summary}),
+    );
+    let mut with_token = summary.clone();
+    with_token["confirmation_token"] = "reviewed-risk".into();
+    assert_message(
+        ControlReply::RemoveInspection {
+            inspection: RemoveTicketInspection {
+                confirmation_token: Some("reviewed-risk".into()),
+                ..inspection.clone()
+            },
+        },
+        json!({"protocol_version": 1, "response": "remove_inspection", "inspection": with_token}),
+    );
+    assert_message(
+        ControlReply::RemoveResult {
+            outcome: RemoveTicketOutcome {
+                ticket_id: "T-1".into(),
+                status: RemoveStatus::Refused,
+                worktree_removed: false,
+                branch_deleted: false,
+                state_removed: false,
+                refusal_reason: Some(RemoveRefusalReason::RequiresForceConfirmation),
+                inspection: Some(inspection),
+                warnings: vec![],
+                guidance: None,
+            },
+        },
+        json!({
+            "protocol_version": 1, "response": "remove_result",
+            "outcome": {
+                "ticket_id": "T-1", "status": "refused", "worktree_removed": false,
+                "branch_deleted": false, "state_removed": false, "refusal_reason": "requires_force_confirmation",
+                "inspection": summary, "warnings": [], "guidance": null
+            }
+        }),
+    );
+}

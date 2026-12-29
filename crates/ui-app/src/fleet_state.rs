@@ -77,19 +77,20 @@ pub fn control_endpoint() -> OsString {
 /// The subscriber is read-only. Submit `CreateTicket` on a separate one-shot
 /// command connection and never retry the submission on reconnect.
 pub fn use_fleet_ui_state(endpoint: OsString) -> FleetUiState {
-    use_fleet_ui_state_inner(endpoint, None)
+    use_fleet_ui_state_inner(endpoint, None, None)
 }
 
 pub fn use_fleet_ui_state_with_launch(
     endpoint: OsString,
     launch: DaemonLaunchController,
 ) -> FleetUiState {
-    use_fleet_ui_state_inner(endpoint, Some(launch))
+    use_fleet_ui_state_inner(endpoint, Some(launch), None)
 }
 
-fn use_fleet_ui_state_inner(
+pub(crate) fn use_fleet_ui_state_inner(
     endpoint: OsString,
     launch: Option<DaemonLaunchController>,
+    on_ticket_removed: Option<EventHandler<String>>,
 ) -> FleetUiState {
     let mut daemon_connected = use_signal(|| false);
     let mut connection_generation = use_signal(|| 0_u64);
@@ -168,6 +169,12 @@ fn use_fleet_ui_state_inner(
                             .is_none_or(|current| current.revision < project.revision);
                         if newer {
                             project_snapshot.set(Some(*project));
+                        }
+                    }
+                    Some(Update::TicketRemoved(id)) => {
+                        tickets.write().remove(&id);
+                        if let Some(on_ticket_removed) = on_ticket_removed {
+                            on_ticket_removed.call(id);
                         }
                     }
                     Some(Update::Ticket(ticket)) => {

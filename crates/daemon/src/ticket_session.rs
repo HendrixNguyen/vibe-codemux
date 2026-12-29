@@ -8,6 +8,10 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use crate::admission::{HarnessUnavailableError, ResolvedHarness, resolve_harness};
@@ -73,6 +77,9 @@ pub struct TicketSession {
     viewport: ViewportInput,
     exits: mpsc::UnboundedReceiver<PtyExitEvent>,
     exit: Option<PtyExitEvent>,
+    reaped: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(crate) fail_reap: bool,
     lanes: Option<Lanes>,
     watched_ticket: Option<TaskTicket>,
     watcher: Option<Watcher>,
@@ -137,6 +144,7 @@ impl TicketSession {
                     lanes::initial_ticket(ticket, harness, worktree.branch.clone(), title);
                 if let Some(lanes) = &mut session.lanes {
                     lanes.set_title(title);
+                    lanes.set_branch(worktree.branch.clone());
                 } else {
                     session.watched_ticket = Some(initial.clone());
                 }
@@ -173,6 +181,16 @@ impl TicketSession {
             worktree: admission.worktree,
             session: admission.session?,
         })
+    }
+
+    pub(crate) fn hook_filter(&self) -> Option<hooks::ManagedHookFilter> {
+        self._hook_config
+            .as_ref()
+            .map(hooks::HookConfigGuard::diff_filter)
+    }
+
+    pub(crate) fn reap_confirmation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.reaped)
     }
 
     pub fn ticket_id(&self) -> &str {
@@ -359,6 +377,9 @@ impl TicketSession {
             _hook_config,
             mut exits,
             exit,
+            reaped,
+            #[cfg(test)]
+            fail_reap,
             ..
         } = self;
         // Native backends request termination on drop but reap on a thread.
@@ -373,6 +394,20 @@ impl TicketSession {
                 .ok_or_else(|| io::Error::other("PTY reaper ended without child status"))?,
         };
         drop(_hook_config);
+        #[cfg(test)]
+        if fail_reap {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "injected PTY reap timeout",
+            ));
+        }
+        reaped.store(
+            !matches!(
+                event.outcome,
+                core_protocol::PtyExitOutcome::WaitFailed { .. }
+            ),
+            Ordering::Release,
+        );
         retirement?;
         Ok(event)
     }
@@ -673,6 +708,9 @@ impl PreparedSession {
                 viewport,
                 exits,
                 exit: None,
+                reaped: Arc::default(),
+                #[cfg(test)]
+                fail_reap: false,
                 lanes,
                 watched_ticket: None,
                 watcher: None,
@@ -884,6 +922,8 @@ mod tests {
             viewport,
             exits,
             exit: None,
+            reaped: Arc::default(),
+            fail_reap: false,
             lanes: Some(lanes),
             watched_ticket: None,
             watcher: None,

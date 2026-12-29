@@ -223,6 +223,7 @@ async fn exchange(
             ControlReply::Error { code } => {
                 Err(io::Error::other(format!("daemon rejected hook: {code:?}")))
             }
+            _ => Err(invalid("unexpected hook reply")),
         };
     }
 }

@@ -161,7 +161,7 @@ fn interpret_triage_reply(
         Ok(ControlReply::Error { code }) => Err(TriageActionError::Rejected(code)),
         Err(CommandError::InvalidRequest) => Err(TriageActionError::InvalidRequest),
         Err(CommandError::ConnectFailed) => Err(TriageActionError::ConnectFailed),
-        Err(CommandError::ReplyLost) => Err(TriageActionError::ReplyLost),
+        Ok(_) | Err(CommandError::ReplyLost) => Err(TriageActionError::ReplyLost),
     }
 }
 
@@ -354,6 +354,7 @@ pub fn DrawerActionFooter(
     daemon_connected: bool,
     #[props(default)] on_action_triggered: Option<EventHandler<FooterAction>>,
     #[props(default)] on_action_result: Option<EventHandler<TriageActionOutcome>>,
+    #[props(default)] on_request_remove: Option<EventHandler<String>>,
 ) -> Element {
     let state = use_footer_state(&ticket_id);
     state.select(&ticket_id);
@@ -362,6 +363,8 @@ pub fn DrawerActionFooter(
     let states =
         evaluate_button_states(ticket.as_ref(), daemon_connected, pending_action.is_some());
     let feedback_kind = state.feedback(pending_action);
+    let can_remove = daemon_connected && ticket.is_some();
+    let remove_ticket_id = ticket_id.clone();
     let trigger = use_callback(move |action| {
         if daemon_connected && let Some(ticket) = &ticket {
             state.submit(
@@ -395,6 +398,20 @@ pub fn DrawerActionFooter(
                         class: action.class(),
                         onclick: move |_| trigger.call(action),
                         {action.label()}
+                    }
+                }
+                if let Some(remove) = on_request_remove {
+                    button {
+                        id: "drawer-action-remove",
+                        r#type: "button",
+                        class: FOOTER_ABORT_CLASS,
+                        disabled: !can_remove,
+                        onclick: move |_| {
+                            if can_remove {
+                                remove.call(remove_ticket_id.clone());
+                            }
+                        },
+                        "Remove"
                     }
                 }
             }
