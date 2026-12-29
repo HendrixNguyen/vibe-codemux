@@ -149,7 +149,20 @@ mod tests {
         }
         let canonical_checkout = checkout.canonicalize().unwrap();
 
-        let mut entries = vec![
+        #[cfg(unix)]
+        let boundary_links = {
+            let link_in_to_out = checkout.join("link-out");
+            let link_out_to_in = root.path().join("link-in");
+            std::os::unix::fs::symlink(&sibling_a, &link_in_to_out).unwrap();
+            std::os::unix::fs::symlink(&nested, &link_out_to_in).unwrap();
+            assert!(!path_outside_checkout(&link_in_to_out, &canonical_checkout));
+            assert!(!path_outside_checkout(&link_out_to_in, &canonical_checkout));
+            vec![link_in_to_out, link_out_to_in]
+        };
+        #[cfg(not(unix))]
+        let boundary_links: Vec<PathBuf> = Vec::new();
+
+        let entries = boundary_links.into_iter().chain([
             checkout.clone(),
             nested.clone(),
             PathBuf::from("."),
@@ -157,18 +170,7 @@ mod tests {
             sibling_b.clone(),
             sibling_a.clone(),
             sibling_b.clone(),
-        ];
-        #[cfg(unix)]
-        {
-            let link_in_to_out = checkout.join("link-out");
-            let link_out_to_in = root.path().join("link-in");
-            std::os::unix::fs::symlink(&sibling_a, &link_in_to_out).unwrap();
-            std::os::unix::fs::symlink(&nested, &link_out_to_in).unwrap();
-            assert!(!path_outside_checkout(&link_in_to_out, &canonical_checkout));
-            assert!(!path_outside_checkout(&link_out_to_in, &canonical_checkout));
-            entries.insert(0, link_in_to_out);
-            entries.insert(1, link_out_to_in);
-        }
+        ]);
 
         let raw = env::join_paths(entries).unwrap();
         let filtered = filter_trusted_path(Some(&raw), &canonical_checkout).unwrap();
