@@ -92,7 +92,10 @@ fn interpret_selection_reply(
             ControlReply::Ok { .. }
             | ControlReply::RemoveInspection { .. }
             | ControlReply::RemoveResult { .. }
-            | ControlReply::AuthSessionStarted { .. },
+            | ControlReply::AuthSessionStarted { .. }
+            | ControlReply::Harnesses { .. }
+            | ControlReply::Status { .. }
+            | ControlReply::Diff { .. },
         )
         | Err(CommandError::ReplyLost) => Err(SelectProjectError::ReplyLost),
     }

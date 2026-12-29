@@ -317,7 +317,10 @@ fn interpret_input_reply(result: Result<ControlReply, CommandError>) -> Result<(
             ControlReply::Ok { .. }
             | ControlReply::RemoveInspection { .. }
             | ControlReply::RemoveResult { .. }
-            | ControlReply::AuthSessionStarted { .. },
+            | ControlReply::AuthSessionStarted { .. }
+            | ControlReply::Harnesses { .. }
+            | ControlReply::Status { .. }
+            | ControlReply::Diff { .. },
         )
         | Err(CommandError::ReplyLost) => Err(PtyInputError::ReplyLost),
         Err(CommandError::InvalidRequest) => Err(PtyInputError::InvalidInput),

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::TaskTicket;
+use crate::{DiffFile, TaskTicket, TicketDiff};
 
 /// The wire version used when creating a control message.
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -131,6 +131,17 @@ pub enum ClientRequest {
         rows: u16,
         cols: u16,
     },
+    /// Read cached harness availability and auth readiness for the active project.
+    ListHarnesses,
+    /// Read in-memory ticket snapshots (all replayable tickets or one ticket by ID).
+    GetStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket_id: Option<String>,
+    },
+    /// Inspect aggregate and per-file diff statistics for a ticket's worktree.
+    InspectDiff {
+        ticket_id: String,
+    },
 }
 
 /// Advisory signals from a running harness. Hooks never carry operator approval.
@@ -257,7 +268,7 @@ pub enum PtyExitOutcome {
 }
 
 /// Reply to one request on a command connection, separate from event frames.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "response", rename_all = "snake_case")]
 pub enum ControlReply {
     Ok {
@@ -276,6 +287,22 @@ pub enum ControlReply {
     },
     AuthSessionStarted {
         session: AuthSessionInfo,
+    },
+    Harnesses {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        harnesses: BTreeMap<String, ProjectHarness>,
+    },
+    Status {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        active_worktree_count: usize,
+        tickets: Vec<TaskTicket>,
+    },
+    Diff {
+        ticket_id: String,
+        diff: TicketDiff,
+        files: Vec<DiffFile>,
     },
 }
 

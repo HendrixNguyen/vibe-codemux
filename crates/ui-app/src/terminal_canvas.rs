@@ -490,7 +490,10 @@ async fn drain_resizes(
             Ok(
                 ControlReply::RemoveInspection { .. }
                 | ControlReply::RemoveResult { .. }
-                | ControlReply::AuthSessionStarted { .. },
+                | ControlReply::AuthSessionStarted { .. }
+                | ControlReply::Harnesses { .. }
+                | ControlReply::Status { .. }
+                | ControlReply::Diff { .. },
             )
             | Err(CommandError::ReplyLost) => Err(PtyResizeError::ReplyLost),
         };

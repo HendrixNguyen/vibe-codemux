@@ -91,6 +91,11 @@ async fn run_inner(
                     dispatch.maybe_start_pending_auth_reprobe();
                 }).map_err(io::Error::other)
             }
+            finished = dispatch.diff_inspections.join_next(), if !dispatch.diff_inspections.is_empty() => {
+                finished.expect("diff inspection completed").map(|(reply, response)| {
+                    let _ = reply.send(response);
+                }).map_err(io::Error::other)
+            }
             finished = dispatch.removals.join_next(), if !dispatch.removals.is_empty() => {
                 finished.expect("removal completed").map(|(reply, outcome, stopped_worker)| {
                     dispatch.finish_removal(reply, outcome, stopped_worker);
@@ -190,6 +195,8 @@ struct Dispatcher {
     receipts: HashMap<String, Receipt>,
     routes: HashMap<String, WorkerHandle>,
     inspections: JoinSet<CompletedInspection>,
+    diff_registrations: HashMap<String, crate::diff_watcher::Registration>,
+    diff_inspections: JoinSet<(ReplySender, ControlReply)>,
     removals: JoinSet<(ReplySender, RemoveTicketOutcome, bool)>,
     removal_preflight: bool,
     pending_removals: HashMap<String, PendingRemoval>,
@@ -219,6 +226,8 @@ impl Dispatcher {
             workers: JoinSet::new(),
             admissions: JoinSet::new(),
             inspections: JoinSet::new(),
+            diff_registrations: HashMap::new(),
+            diff_inspections: JoinSet::new(),
             removals: JoinSet::new(),
             removal_preflight: false,
             pending_removals: HashMap::new(),
@@ -290,6 +299,15 @@ impl Dispatcher {
                     CleanupConfirmation::Unforced
                 };
                 self.remove_ticket(ticket_id, cleanup_worktree, confirmation, reply);
+            }
+            ClientRequest::ListHarnesses => {
+                self.list_harnesses(reply);
+            }
+            ClientRequest::GetStatus { ticket_id } => {
+                self.get_status(ticket_id.as_deref(), reply);
+            }
+            ClientRequest::InspectDiff { ticket_id } => {
+                self.inspect_diff(ticket_id, reply);
             }
             ClientRequest::PtyInputBytes { ref ticket_id, .. }
             | ClientRequest::PtyResize { ref ticket_id, .. }
@@ -502,6 +520,7 @@ impl Dispatcher {
         };
         let unregister = if outcome.state_removed {
             self.unverified_teardowns.remove(id);
+            self.diff_registrations.remove(id);
             Ok(())
         } else {
             let lane = if stopped_worker {
@@ -934,6 +953,12 @@ impl Dispatcher {
         shutting_down: bool,
     ) -> io::Result<()> {
         let (id, result) = finished.map_err(io::Error::other)?;
+        if let Some(reg) = self.diff_registrations.get_mut(&id) {
+            #[cfg(any(unix, windows))]
+            {
+                reg.managed_hook = None;
+            }
+        }
         let reaped = self.routes.remove(&id).is_some_and(|worker| {
             !worker.prior_teardown_unverified
                 && worker.reaped.load(std::sync::atomic::Ordering::Acquire)
@@ -976,6 +1001,9 @@ impl Dispatcher {
 
     fn add_worker(&mut self, session: TicketSession) {
         let id = session.ticket_id().to_owned();
+        if let Some(reg) = session.diff_registration() {
+            self.diff_registrations.insert(id.clone(), reg);
+        }
         let (sender, receiver) = mpsc::channel(8);
         let (cancel, cancelled) = oneshot::channel();
         self.routes.insert(
@@ -1067,8 +1095,151 @@ impl Dispatcher {
                 },
             ));
         }
+        while let Some(joined) = self.diff_inspections.join_next().await {
+            result = result.and(joined.map_err(io::Error::other).map(|(reply, response)| {
+                let _ = reply.send(response);
+            }));
+        }
         result
     }
+
+    fn list_harnesses(&self, reply: ReplySender) {
+        let (project, harnesses) = self.config.projects.active().map_or_else(
+            || (None, std::collections::BTreeMap::new()),
+            |binding| {
+                (
+                    Some(binding.info.path.clone()),
+                    binding.info.harnesses.clone(),
+                )
+            },
+        );
+        let _ = reply.send(ControlReply::Harnesses { project, harnesses });
+    }
+
+    fn get_status(&self, ticket_id: Option<&str>, reply: ReplySender) {
+        if let Some(id) = ticket_id
+            && !valid_read_ticket_id(id)
+        {
+            let _ = reply.send(error_reply(RequestError::InvalidRequest));
+            return;
+        }
+        let project = self.config.projects.active().map(|b| b.info.path.clone());
+        let response = match self.events.status_snapshot(ticket_id) {
+            Ok((active_worktree_count, tickets)) => ControlReply::Status {
+                project,
+                active_worktree_count,
+                tickets,
+            },
+            Err(code) => error_reply(code),
+        };
+        let _ = reply.send(response);
+    }
+
+    fn inspect_diff(&mut self, ticket_id: String, reply: ReplySender) {
+        if !valid_read_ticket_id(&ticket_id) {
+            let _ = reply.send(error_reply(RequestError::InvalidRequest));
+            return;
+        }
+        let Some((ticket, worktree_path)) = self.events.ticket_record(&ticket_id) else {
+            let _ = reply.send(error_reply(RequestError::NotFound));
+            return;
+        };
+        if self.diff_inspections.len() >= 8 {
+            let _ = reply.send(error_reply(RequestError::Busy));
+            return;
+        }
+        let cached_reg = self
+            .diff_registrations
+            .get(&ticket_id)
+            .cloned()
+            .map(|mut reg| {
+                #[cfg(any(unix, windows))]
+                if !self.routes.contains_key(&ticket_id) {
+                    reg.managed_hook = None;
+                }
+                reg
+            });
+        if cached_reg.is_none() && worktree_path.is_none() {
+            let _ = reply.send(ControlReply::Diff {
+                ticket_id,
+                diff: ticket.diff,
+                files: Vec::new(),
+            });
+            return;
+        }
+        let active_project = self.config.projects.active().map(|b| {
+            (
+                PathBuf::from(&b.info.path),
+                b.info.default_base_branch.clone(),
+            )
+        });
+        self.diff_inspections.spawn_blocking(move || {
+            let response = match resolve_diff_registration(
+                cached_reg,
+                &ticket_id,
+                worktree_path,
+                &ticket.branch_name,
+                active_project,
+            )
+            .and_then(|reg| reg.scan_detailed())
+            {
+                Ok(details) => ControlReply::Diff {
+                    ticket_id,
+                    diff: core_protocol::TicketDiff {
+                        added: details.stats.added,
+                        removed: details.stats.removed,
+                        files_changed: details.stats.files_changed,
+                    },
+                    files: details.files,
+                },
+                Err(_) => error_reply(RequestError::SessionIo),
+            };
+            (reply, response)
+        });
+    }
+}
+
+fn valid_read_ticket_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
+}
+
+fn resolve_diff_registration(
+    cached: Option<crate::diff_watcher::Registration>,
+    ticket_id: &str,
+    worktree_path: Option<PathBuf>,
+    branch_name: &str,
+    active_project: Option<(PathBuf, String)>,
+) -> io::Result<crate::diff_watcher::Registration> {
+    if let Some(reg) = cached {
+        return Ok(reg);
+    }
+    let worktree = worktree_path.ok_or_else(|| io::Error::other("missing worktree path"))?;
+    let (primary_repo, base_branch) = if let Some((repo, base)) = active_project {
+        (repo, base)
+    } else {
+        let repo = git2::Repository::open(&worktree).map_err(io::Error::other)?;
+        let common = repo.commondir().to_path_buf();
+        let primary_git = git2::Repository::open(&common).map_err(io::Error::other)?;
+        let primary = primary_git
+            .workdir()
+            .ok_or_else(|| io::Error::other("bare primary repository"))?
+            .to_path_buf();
+        let config = core_protocol::ProjectConfig::load_with_reader(
+            &primary,
+            crate::project_state::read_regular_config_file,
+        )
+        .map_err(io::Error::other)?;
+        (primary, config.base_branch)
+    };
+    Ok(crate::diff_watcher::Registration {
+        ticket_id: ticket_id.to_owned(),
+        primary_repo,
+        worktree,
+        branch: branch_name.to_owned(),
+        base_branch,
+        #[cfg(any(unix, windows))]
+        managed_hook: None,
+    })
 }
 
 async fn cancel_admission(

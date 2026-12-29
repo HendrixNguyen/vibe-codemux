@@ -189,6 +189,12 @@ impl TicketSession {
             .map(hooks::HookConfigGuard::diff_filter)
     }
 
+    pub(crate) fn diff_registration(&self) -> Option<Registration> {
+        self.watcher
+            .as_ref()
+            .and_then(|watcher| watcher.registration(&self.ticket).cloned())
+    }
+
     pub(crate) fn reap_confirmation(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.reaped)
     }

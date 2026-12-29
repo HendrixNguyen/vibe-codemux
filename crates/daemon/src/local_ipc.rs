@@ -329,6 +329,33 @@ impl EventPublisher {
             .ticket_record(id)
     }
 
+    pub(crate) fn status_snapshot(
+        &self,
+        ticket_id: Option<&str>,
+    ) -> Result<(usize, Vec<TaskTicket>), RequestError> {
+        let current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let active_worktree_count = current.active_worktree_count();
+        if let Some(id) = ticket_id {
+            let Some((ticket, _)) = current.ticket_record(id) else {
+                return Err(RequestError::NotFound);
+            };
+            return Ok((active_worktree_count, vec![ticket]));
+        }
+        let tickets = if let Some(state) = &current.state {
+            state.replayable_tickets().cloned().collect()
+        } else {
+            current
+                .frames
+                .keys()
+                .filter_map(|id| current.ticket_record(id).map(|(ticket, _)| ticket))
+                .collect()
+        };
+        Ok((active_worktree_count, tickets))
+    }
+
     pub(crate) fn remove_ticket(&self, id: &str) -> io::Result<bool> {
         let frame = encode(ServerEvent::TicketRemoved {
             ticket_id: id.to_owned(),

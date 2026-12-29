@@ -72,7 +72,10 @@ fn inspection(reply: ControlReply, id: &str) -> Result<RemoveTicketInspection, R
         ControlReply::Ok { .. }
         | ControlReply::RemoveInspection { .. }
         | ControlReply::RemoveResult { .. }
-        | ControlReply::AuthSessionStarted { .. } => Err(RemoveTicketError::ReplyLost),
+        | ControlReply::AuthSessionStarted { .. }
+        | ControlReply::Harnesses { .. }
+        | ControlReply::Status { .. }
+        | ControlReply::Diff { .. } => Err(RemoveTicketError::ReplyLost),
     }
 }
 
@@ -83,7 +86,10 @@ fn outcome(reply: ControlReply, id: &str) -> Result<RemoveTicketOutcome, RemoveT
         ControlReply::Ok { .. }
         | ControlReply::RemoveInspection { .. }
         | ControlReply::RemoveResult { .. }
-        | ControlReply::AuthSessionStarted { .. } => Err(RemoveTicketError::ReplyLost),
+        | ControlReply::AuthSessionStarted { .. }
+        | ControlReply::Harnesses { .. }
+        | ControlReply::Status { .. }
+        | ControlReply::Diff { .. } => Err(RemoveTicketError::ReplyLost),
     }
 }
 
