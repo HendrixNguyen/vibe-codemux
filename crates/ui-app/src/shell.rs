@@ -8,13 +8,15 @@ use crate::chrome::{InputMode, RepositoryLabel, StatusFooterBar, TopCommandHeade
 use crate::create_ticket::SubmitState;
 use crate::daemon_launch::{DaemonLaunchConfig, launch_policy, use_daemon_launch};
 use crate::drawer_footer::DrawerActionFooter;
-use crate::fleet_state::{FleetUiState, control_endpoint, use_fleet_ui_state_with_launch};
+use crate::fleet_state::{FleetUiState, control_endpoint, use_fleet_ui_state_inner};
 use crate::inspection_drawer::{
     DrawerKeyAction, DrawerView, InspectionContext, InspectionDrawer, evaluate_drawer_key,
 };
 use crate::modal_router::{DRAWER_STREAM_STATUS_CLASS, DrawerTerminalBody, use_passthrough_router};
 use crate::project_picker::ProjectPicker;
 use crate::project_switch::{ProjectSwitchState, use_project_switch};
+use crate::remove_modal::RemoveTicketModal;
+use crate::remove_ticket::RemoveModalPhase;
 use crate::spawn_modal::{ModalKeyAction, SpawnContext, SpawnTicketModal, evaluate_modal_key};
 use crate::ticket_board::TicketBoard;
 use crate::ticket_navigation::{
@@ -89,14 +91,50 @@ pub fn App() -> Element {
     });
     let policy = launch_policy(&endpoint, config.no_autostart.as_deref());
     let launch = use_daemon_launch(policy, config);
-    let fleet = use_fleet_ui_state_with_launch(endpoint.clone(), launch);
-    use_context_provider(|| fleet);
     let mut input_mode = use_signal(InputMode::default);
     use_context_provider(|| input_mode);
     let text_input_focused = use_signal(|| false);
     use_context_provider(|| TextInputFocus(text_input_focused));
     let mut submission = use_signal(SubmitState::default);
+    let mut remove_modal_ticket = use_signal(|| None::<String>);
+    let mut remove_phase = use_signal(|| RemoveModalPhase::Inspecting);
     let mut workspace_element = use_signal(|| None::<Rc<MountedData>>);
+    let mut inspected_ticket = use_signal(|| None::<String>);
+    let focus_workspace = use_callback(move |()| {
+        if let Some(element) = workspace_element.peek().clone() {
+            spawn(async move {
+                let _ = element.set_focus(true).await;
+            });
+        }
+    });
+    let close_modal = use_callback(move |()| {
+        submission.set(SubmitState::Idle);
+        remove_modal_ticket.set(None);
+        remove_phase.set(RemoveModalPhase::Inspecting);
+        input_mode.set(InputMode::Normal);
+        focus_workspace.call(());
+    });
+    let close_inspection = use_callback(move |()| {
+        inspected_ticket.set(None);
+        if *input_mode.peek() != InputMode::PtyPassthrough {
+            focus_workspace.call(());
+        }
+    });
+    let on_ticket_removed = use_callback(move |id: String| {
+        if inspected_ticket.peek().as_ref() == Some(&id) {
+            close_inspection.call(());
+        }
+        if remove_modal_ticket.peek().as_ref() == Some(&id)
+            && !matches!(
+                *remove_phase.peek(),
+                RemoveModalPhase::Removing | RemoveModalPhase::Finished
+            )
+        {
+            close_modal.call(());
+        }
+    });
+    let fleet = use_fleet_ui_state_inner(endpoint.clone(), Some(launch), Some(on_ticket_removed));
+    use_context_provider(|| fleet);
     let picker = try_use_context::<ProjectPicker>().unwrap_or_else(ProjectPicker::native);
     let switch = use_project_switch(fleet, endpoint.clone(), picker);
     let switching = switch.state;
@@ -142,7 +180,6 @@ pub fn App() -> Element {
     let mut selected_ticket = use_signal(|| None::<String>);
     let mut focused_row = use_signal(|| None::<String>);
     use_context_provider(|| RowFocus(focused_row));
-    let mut inspected_ticket = use_signal(|| None::<String>);
     let mut drawer_view = use_signal(DrawerView::default);
     let can_navigate = use_memo(move || !visible_tickets.read().is_empty());
 
@@ -160,13 +197,6 @@ pub fn App() -> Element {
         stream_status: viewport.status,
     });
 
-    let focus_workspace = use_callback(move |()| {
-        if let Some(element) = workspace_element.peek().clone() {
-            spawn(async move {
-                let _ = element.set_focus(true).await;
-            });
-        }
-    });
     let passthrough = use_passthrough_router(
         fleet,
         endpoint.clone(),
@@ -177,17 +207,16 @@ pub fn App() -> Element {
         focus_workspace,
     );
     use_context_provider(|| passthrough.paste_from_dom);
-    let close_modal = use_callback(move |()| {
-        submission.set(SubmitState::Idle);
-        input_mode.set(InputMode::Normal);
-        focus_workspace.call(());
-    });
     let close_drawer = use_callback(move |()| {
-        inspected_ticket.set(None);
-        let was_passthrough = *input_mode.peek() == InputMode::PtyPassthrough;
+        close_inspection.call(());
         passthrough.reconcile.call(());
-        if !was_passthrough {
-            focus_workspace.call(());
+    });
+    let open_remove = use_callback(move |id: String| {
+        if *input_mode.peek() != InputMode::ModalOpen && fleet.tickets.peek().contains_key(&id) {
+            passthrough.exit_intentionally.call(());
+            remove_modal_ticket.set(Some(id));
+            input_mode.set(InputMode::ModalOpen);
+            passthrough.reconcile.call(());
         }
     });
     let start_daemon = use_callback(move |()| {
@@ -217,7 +246,7 @@ pub fn App() -> Element {
                 let mode = *input_mode.peek();
                 let in_text_input = *text_input_focused.peek();
                 if !event.is_composing() && !event.is_auto_repeating() {
-                    let submitting = matches!(*submission.peek(), SubmitState::Submitting);
+                    let submitting = matches!(*submission.peek(), SubmitState::Submitting) || *remove_phase.peek() == RemoveModalPhase::Removing;
                     match evaluate_modal_key(
                         mode,
                         &event.key(),
@@ -376,6 +405,7 @@ pub fn App() -> Element {
                                 ticket,
                                 daemon_connected: connected,
                                 on_action_triggered: move |_| passthrough.exit_intentionally.call(()),
+                                on_request_remove: Some(open_remove),
                             }
                         }),
                         body: Some({
@@ -420,7 +450,24 @@ pub fn App() -> Element {
                 can_navigate: can_navigate(),
                 can_create,
             }
-            if input_mode() == InputMode::ModalOpen {
+            if let Some(id) = remove_modal_ticket() {
+                RemoveTicketModal {
+                    key: "{id}",
+                    endpoint,
+                    ticket_id: id,
+                    connected,
+                    phase: remove_phase,
+                    on_close: close_modal,
+                    on_removed: move |(id, keep_alert): (String, bool)| {
+                        if inspected_ticket.peek().as_ref() == Some(&id) {
+                            close_drawer.call(());
+                        }
+                        if !keep_alert {
+                            close_modal.call(());
+                        }
+                    },
+                }
+            } else if input_mode() == InputMode::ModalOpen {
                 SpawnTicketModal {
                     endpoint,
                     fleet,

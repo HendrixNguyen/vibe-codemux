@@ -20,6 +20,8 @@ struct Receipt {
     repository: String,
     admin: String,
     checkout: String,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 fn expected(primary: &Path, repository: &Path, admin: &Path, checkout: &Path) -> Receipt {
@@ -29,6 +31,7 @@ fn expected(primary: &Path, repository: &Path, admin: &Path, checkout: &Path) ->
         repository: repo_hash(repository),
         admin: repo_hash(admin),
         checkout: repo_hash(checkout),
+        branch: None,
     }
 }
 
@@ -37,9 +40,14 @@ pub(crate) fn write(
     repository: &Path,
     admin: &Path,
     checkout: &Path,
+    branch: &str,
 ) -> io::Result<()> {
-    let bytes = serde_json::to_vec(&expected(primary, repository, admin, checkout))
-        .map_err(io::Error::other)?;
+    let receipt = Receipt {
+        version: 2,
+        branch: Some(branch.to_owned()),
+        ..expected(primary, repository, admin, checkout)
+    };
+    let bytes = serde_json::to_vec(&receipt).map_err(io::Error::other)?;
     let mut file = fs::File::create_new(admin.join(FILE))?;
     file.write_all(&bytes)?;
     file.sync_all()?;
@@ -64,28 +72,40 @@ pub(crate) fn inspect(
     admin: &Path,
     checkout: &Path,
 ) -> (Evidence, &'static str) {
+    match owned_branch(primary, repository, admin, checkout) {
+        Ok(_) => (Evidence::Owned, "matching ownership receipt"),
+        Err(error) => error,
+    }
+}
+
+pub(crate) fn owned_branch(
+    primary: &Path,
+    repository: &Path,
+    admin: &Path,
+    checkout: &Path,
+) -> Result<Option<String>, (Evidence, &'static str)> {
     let path = admin.join(FILE);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return (
+            return Err((
                 Evidence::Legacy,
                 "ownership receipt absent (legacy or foreign)",
-            );
+            ));
         }
-        Err(_) => return (Evidence::Inaccessible, "ownership receipt inaccessible"),
+        Err(_) => return Err((Evidence::Inaccessible, "ownership receipt inaccessible")),
     };
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > MAX_SIZE {
-        return (
+        return Err((
             Evidence::Ambiguous,
             "ownership receipt is not a small ordinary file",
-        );
+        ));
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         if metadata.file_attributes() & 0x400 != 0 {
-            return (Evidence::Ambiguous, "ownership receipt is a reparse point");
+            return Err((Evidence::Ambiguous, "ownership receipt is a reparse point"));
         }
     }
     let mut bytes = Vec::new();
@@ -93,20 +113,26 @@ pub(crate) fn inspect(
         .and_then(|f| f.take(MAX_SIZE + 1).read_to_end(&mut bytes))
         .is_err()
     {
-        return (Evidence::Inaccessible, "ownership receipt unreadable");
+        return Err((Evidence::Inaccessible, "ownership receipt unreadable"));
     }
     if bytes.len() as u64 > MAX_SIZE {
-        return (Evidence::Ambiguous, "ownership receipt too large");
+        return Err((Evidence::Ambiguous, "ownership receipt too large"));
     }
-    let receipt: Receipt = match serde_json::from_slice(&bytes) {
-        Ok(receipt) => receipt,
-        Err(_) => return (Evidence::Ambiguous, "malformed ownership receipt"),
-    };
-    if receipt.version != 1 {
-        return (Evidence::Ambiguous, "unsupported ownership receipt version");
+    let mut receipt: Receipt = serde_json::from_slice(&bytes)
+        .map_err(|_| (Evidence::Ambiguous, "malformed ownership receipt"))?;
+    let branch = receipt.branch.take();
+    match (receipt.version, branch.as_ref()) {
+        (1, None) | (2, Some(_)) => {}
+        _ => {
+            return Err((
+                Evidence::Ambiguous,
+                "unsupported ownership receipt version or branch",
+            ));
+        }
     }
+    receipt.version = 1;
     if receipt != expected(primary, repository, admin, checkout) {
-        return (Evidence::Foreign, "ownership receipt path binding mismatch");
+        return Err((Evidence::Foreign, "ownership receipt path binding mismatch"));
     }
-    (Evidence::Owned, "matching ownership receipt")
+    Ok(branch)
 }

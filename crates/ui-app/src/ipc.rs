@@ -63,6 +63,7 @@ pub(crate) enum Update {
     ActiveWorktreeCount(usize),
     Ticket(Box<TaskTicket>),
     ProjectChanged(Box<ProjectSnapshot>),
+    TicketRemoved(String),
 }
 
 /// Keep the native I/O reactor off the UI thread. Dropping the receiver
@@ -213,14 +214,14 @@ pub(crate) fn is_local_pipe_path(endpoint: &OsStr) -> bool {
         .is_some_and(|name| !name.is_empty() && !name.contains(['\\', '/', '\0']))
 }
 
-// The existing module covers the private IPC subscriber.
-
+// Private transport and subscriber tests.
 #[cfg(test)]
 mod tests;
 
 fn event_update(event: ServerEvent) -> Option<Update> {
     Some(match event {
         ServerEvent::TicketUpdated { ticket } => Update::Ticket(Box::new(ticket)),
+        ServerEvent::TicketRemoved { ticket_id } => Update::TicketRemoved(ticket_id),
         ServerEvent::ActiveWorktreeCount { count } => Update::ActiveWorktreeCount(count),
         ServerEvent::ProjectChanged {
             project,

@@ -103,6 +103,18 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         harness_id: Option<String>,
     },
+    // AFM-111: Ticket removal inspection & cleanup
+    InspectRemoveTicket {
+        ticket_id: String,
+    },
+    RemoveTicket {
+        ticket_id: String,
+        cleanup_worktree: bool,
+        #[serde(default)]
+        force: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_token: Option<String>,
+    },
 }
 
 /// Advisory signals from a running harness. Hooks never carry operator approval.
@@ -152,6 +164,10 @@ pub enum ServerEvent {
         project: Option<ProjectInfo>,
         recent_projects: Vec<String>,
         revision: u64,
+    },
+    // AFM-111: Ticket removal inspection & cleanup
+    TicketRemoved {
+        ticket_id: String,
     },
 }
 
@@ -211,6 +227,13 @@ pub enum ControlReply {
     Error {
         code: RequestError,
     },
+    // AFM-111: Ticket removal inspection & cleanup
+    RemoveInspection {
+        inspection: RemoveTicketInspection,
+    },
+    RemoveResult {
+        outcome: RemoveTicketOutcome,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -226,4 +249,89 @@ pub enum RequestError {
     HarnessUnavailable,
     /// Admission failed and at least one owned resource could not be rolled back.
     AdmissionCleanupFailed,
+}
+
+// AFM-111: Ticket removal inspection & cleanup
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeOwnershipStatus {
+    Owned,
+    Legacy,
+    Foreign,
+    Ambiguous,
+    Inaccessible,
+    Missing,
+    ProjectMismatch,
+    PrimaryOrOutsideRoot,
+    Locked,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoveTicketInspection {
+    pub ticket_id: String,
+    pub active_session: bool,
+    pub worktree_present: bool,
+    pub worktree_path: Option<String>,
+    pub branch_name: Option<String>,
+    pub base_branch: Option<String>,
+    pub ownership: WorktreeOwnershipStatus,
+    pub can_cleanup: bool,
+    pub cleanup_blocked_reason: Option<String>,
+    pub dirty_files: u64,
+    pub untracked_files: u64,
+    pub unmerged_commits: u64,
+    pub unmerged_check_indeterminate: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub staged_check_indeterminate: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tracked_check_indeterminate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_token: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+impl RemoveTicketInspection {
+    pub fn requires_force_confirmation(&self) -> bool {
+        self.dirty_files > 0
+            || self.untracked_files > 0
+            || self.unmerged_commits > 0
+            || self.unmerged_check_indeterminate
+            || self.staged_check_indeterminate
+            || self.tracked_check_indeterminate
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoveRefusalReason {
+    OwnershipUnverified,
+    WorktreeLocked,
+    PrimaryOrOutsideRoot,
+    ProjectMismatch,
+    InvalidBranchName,
+    RequiresForceConfirmation,
+    SessionTeardownUnverified,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoveStatus {
+    Dismissed,
+    Removed,
+    Refused,
+    PartialFailure,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoveTicketOutcome {
+    pub ticket_id: String,
+    pub status: RemoveStatus,
+    pub worktree_removed: bool,
+    pub branch_deleted: bool,
+    pub state_removed: bool,
+    pub refusal_reason: Option<RemoveRefusalReason>,
+    pub inspection: Option<RemoveTicketInspection>,
+    pub warnings: Vec<String>,
+    pub guidance: Option<String>,
 }

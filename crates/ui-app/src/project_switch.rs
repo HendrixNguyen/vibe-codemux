@@ -88,9 +88,7 @@ fn interpret_selection_reply(
         Ok(ControlReply::Error { code }) => Err(SelectProjectError::Rejected(code)),
         Err(CommandError::InvalidRequest) => Err(SelectProjectError::InvalidPath),
         Err(CommandError::ConnectFailed) => Err(SelectProjectError::ConnectFailed),
-        Ok(ControlReply::Ok { .. }) | Err(CommandError::ReplyLost) => {
-            Err(SelectProjectError::ReplyLost)
-        }
+        Ok(_) | Err(CommandError::ReplyLost) => Err(SelectProjectError::ReplyLost),
     }
 }
 

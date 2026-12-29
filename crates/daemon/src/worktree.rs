@@ -11,7 +11,7 @@ use std::{
 };
 
 use core_protocol::ProjectConfig;
-use git2::{ErrorCode, Reference, Repository};
+use git2::{ErrorCode, Oid, Reference, Repository};
 use sha2::{Digest, Sha256};
 
 type Cause = Box<dyn Error + Send + Sync>;
@@ -171,22 +171,8 @@ fn provision_inner<'repo>(
     if expected_base.is_some_and(|base| base != config.base_branch) {
         return Err(invalid("requested base does not match configured base branch").into());
     }
-    let base_ref = format!("refs/heads/{}", config.base_branch);
-    if !Reference::is_valid_name(&base_ref) {
-        return Err(invalid("invalid configured base branch").into());
-    }
-    let mut reference = repo.find_reference(&base_ref)?;
-    let mut seen = HashSet::new();
-    while let Some(target) = reference.symbolic_target()? {
-        if !target.starts_with("refs/heads/") || !seen.insert(target.to_owned()) {
-            return Err(invalid("nonlocal or cyclic configured base branch").into());
-        }
-        reference = repo.find_reference(target)?;
-    }
-    let base = reference
-        .target()
-        .ok_or_else(|| invalid("invalid base branch"))?;
-    let commit = repo.find_commit(base)?;
+    let base = resolve_local_base(repo, &config.base_branch)?;
+    let commit = repo.find_commit(base.tip?)?;
 
     let default_root;
     let root = match root {
@@ -237,7 +223,7 @@ fn provision_inner<'repo>(
     check_filters(&linked, &commit.tree()?)?;
     linked.checkout_head(None)?;
     repo.find_worktree(ticket_id)?.validate()?;
-    crate::worktree_receipt::write(&checkout, &git_dir, &metadata, &path)?;
+    crate::worktree_receipt::write(&checkout, &git_dir, &metadata, &path, &branch)?;
     checkpoint(Stage::Receipt, &path)?;
     Ok(ProvisionedWorktree { branch, path })
 }
@@ -246,6 +232,50 @@ pub(crate) fn valid_ticket_id(ticket_id: &str) -> bool {
     ticket_id.strip_prefix("T-").is_some_and(|number| {
         !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
     })
+}
+
+pub(crate) struct LocalBase {
+    pub(crate) tip: Result<Oid, Cause>,
+    pub(crate) branches: Vec<String>,
+}
+
+/// Preserve local names even when the configured base cannot resolve to a commit.
+pub(crate) fn resolve_local_base(repo: &Repository, branch: &str) -> io::Result<LocalBase> {
+    let mut name = format!("refs/heads/{branch}");
+    if !Reference::is_valid_name(&name) {
+        return Err(invalid("invalid configured base branch"));
+    }
+    let mut branches = Vec::new();
+    let mut stayed_local = true;
+    let invalid_chain = || invalid("nonlocal or cyclic configured base branch");
+    let tip = (|| {
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(name.clone()) {
+                return Err(invalid_chain().into());
+            }
+            if let Some(branch) = name.strip_prefix("refs/heads/") {
+                branches.push(branch.to_owned());
+            } else {
+                stayed_local = false;
+            }
+            let reference = repo.find_reference(&name)?;
+            if let Some(next) = reference.symbolic_target()? {
+                name = next.to_owned();
+            } else {
+                let tip = reference
+                    .target()
+                    .ok_or_else(|| invalid("invalid base branch"))?;
+                return Ok(repo.find_commit(tip)?.id());
+            }
+        }
+    })();
+    let tip = if stayed_local {
+        tip
+    } else {
+        Err(invalid_chain().into())
+    };
+    Ok(LocalBase { tip, branches })
 }
 
 pub(crate) fn repo_hash(checkout: &Path) -> String {
@@ -276,7 +306,7 @@ fn check_head(repo: &Repository, branch: &str) -> Result<(), Cause> {
     Ok(())
 }
 
-fn ensure_unselected(repo: &Repository, branch: &str) -> Result<(), Cause> {
+pub(crate) fn ensure_unselected(repo: &Repository, branch: &str) -> Result<(), Cause> {
     check_head(repo, branch)?;
     for name in repo.worktrees()?.iter() {
         let wt =
@@ -447,23 +477,27 @@ pub(super) fn is_transient_remove_error(error: &io::Error) -> bool {
     ) || matches!(error.raw_os_error(), Some(5 | 32 | 145))
 }
 
-fn remove_dir_all_with_retry(path: &Path) -> io::Result<()> {
-    // Windows can briefly retain process, working directory, or executable handles.
-    #[cfg(windows)]
-    const WINDOWS_ROLLBACK_RETRY_DELAYS: &[Duration] = &[
-        Duration::from_millis(10),
-        Duration::from_millis(20),
-        Duration::from_millis(40),
-        Duration::from_millis(80),
-        Duration::from_millis(150),
-        Duration::from_millis(250),
-        Duration::from_millis(450),
-    ];
+// Windows can briefly retain process, working directory, or executable handles.
+#[cfg(windows)]
+pub(crate) const WINDOWS_ROLLBACK_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(150),
+    Duration::from_millis(250),
+    Duration::from_millis(450),
+];
+pub(crate) fn retry_worktree_removal(remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     #[cfg(windows)]
     let (is_retryable, delays) = (is_transient_remove_error, WINDOWS_ROLLBACK_RETRY_DELAYS);
     #[cfg(not(windows))]
     let (is_retryable, delays) = (|_: &io::Error| false, &[][..]);
-    remove_dir_all_retrying(|| fs::remove_dir_all(path), is_retryable, delays)
+    remove_dir_all_retrying(remove, is_retryable, delays)
+}
+
+pub(crate) fn remove_dir_all_with_retry(path: &Path) -> io::Result<()> {
+    retry_worktree_removal(|| fs::remove_dir_all(path))
 }
 
 #[derive(Default)]

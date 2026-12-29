@@ -115,8 +115,9 @@ fn interpret_ticket_reply(
         ControlReply::Ok {
             ticket_id: Some(ticket_id),
         } if !ticket_id.is_empty() => Ok(CreateTicketOutcome::Created { ticket_id }),
-        ControlReply::Ok { .. } => Err(reply_lost()),
+
         ControlReply::Error { code } => Err(CreateTicketError::Rejected(code)),
+        _ => Err(reply_lost()),
     }
 }
 
@@ -161,7 +162,7 @@ fn interpret_refresh_reply(result: Result<ControlReply, CommandError>) -> Result
         Ok(ControlReply::Ok { ticket_id: None }) => Ok(()),
         Ok(ControlReply::Error { code }) => Err(code),
         Err(CommandError::InvalidRequest) => Err(RequestError::InvalidRequest),
-        Ok(ControlReply::Ok { .. }) | Err(_) => Err(RequestError::SessionIo),
+        Ok(_) | Err(_) => Err(RequestError::SessionIo),
     }
 }
 

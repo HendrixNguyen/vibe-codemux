@@ -71,28 +71,13 @@ pub fn quarantine_stale(primary: &Path, root: &Path, name: &str) -> io::Result<P
     if evidence != Evidence::Owned {
         return Err(invalid(reason));
     }
-    let record = repo.find_worktree(name).map_err(io::Error::other)?;
-    // Canonicalize the existing parent only. Windows Git may record a
-    // non-verbatim spelling even though the managed root is canonical.
-    let record_path = record.path();
-    if record_path.file_name() != Some(std::ffi::OsStr::new(name))
-        || record_path
-            .parent()
-            .ok_or_else(|| invalid("Git checkout path has no parent"))?
-            .canonicalize()?
-            != parent
-    {
-        return Err(invalid("Git records a different checkout path"));
-    }
+    managed_record(&repo, &checkout, name)?;
     require_absent(&checkout, "checkout still exists")?;
     require_absent(&admin.join("locked"), "worktree is locked")?;
 
     // Keep the complete Git admin record on the same filesystem, outside
     // worktrees/, so an operator can undo the operation if needed.
-    let backup = tempfile::Builder::new()
-        .prefix("fleet-worktree-quarantine-")
-        .tempdir_in(&gitdir)?
-        .keep();
+    let backup = quarantine_directory(&gitdir)?;
     let target = backup.join(name);
     if let Err(error) = fs::rename(&admin, &target) {
         let _ = fs::remove_dir(&backup);
@@ -101,7 +86,14 @@ pub fn quarantine_stale(primary: &Path, root: &Path, name: &str) -> io::Result<P
     Ok(target)
 }
 
-fn require_absent(path: &Path, message: &'static str) -> io::Result<()> {
+pub(crate) fn quarantine_directory(gitdir: &Path) -> io::Result<PathBuf> {
+    Ok(tempfile::Builder::new()
+        .prefix("fleet-worktree-quarantine-")
+        .tempdir_in(gitdir)?
+        .keep())
+}
+
+pub(crate) fn require_absent(path: &Path, message: &'static str) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -226,38 +218,13 @@ fn discover_one(
     if expected_admin.canonicalize()? != expected_admin {
         return Err(invalid("worktree metadata is not at its expected path"));
     }
-    let record = repo.find_worktree(name).map_err(io::Error::other)?;
-    record.validate().map_err(io::Error::other)?;
-    if record.path().canonicalize()? != checkout {
-        return Err(invalid(
-            "Git worktree path does not match the managed checkout",
-        ));
-    }
-    let linked = Repository::open(&checkout).map_err(io::Error::other)?;
-    if !linked.is_worktree()
-        || linked.commondir().canonicalize()? != gitdir
-        || linked.path().canonicalize()? != expected_admin
-        || linked
-            .workdir()
-            .ok_or_else(|| invalid("linked checkout has no workdir"))?
-            .canonicalize()?
-            != checkout
-    {
-        return Err(invalid(
-            "linked checkout does not point back to the expected repository",
-        ));
-    }
+    managed_record(repo, &checkout, name)?
+        .validate()
+        .map_err(io::Error::other)?;
+    let linked = open_managed_checkout(&checkout, gitdir, &expected_admin)?;
     let head = linked.head().map_err(io::Error::other)?;
     let branch = head.shorthand().map_err(io::Error::other)?;
-    let prefix = format!("fleet/{}-", name.to_ascii_lowercase());
-    if !head.is_branch()
-        || !branch.strip_prefix(&prefix).is_some_and(|slug| {
-            !slug.is_empty()
-                && slug
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-    {
+    if !head.is_branch() || !valid_ticket_branch(name, branch) {
         return Err(invalid(
             "linked checkout is not on the expected Fleet branch",
         ));
@@ -265,7 +232,60 @@ fn discover_one(
     Ok((checkout, branch.to_owned()))
 }
 
-fn ordinary_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn managed_record(
+    repo: &Repository,
+    checkout: &Path,
+    name: &str,
+) -> io::Result<git2::Worktree> {
+    let record = repo.find_worktree(name).map_err(io::Error::other)?;
+    let path = record.path();
+    // The parent can be canonicalized even when the checkout is absent.
+    if path.file_name() != checkout.file_name()
+        || path
+            .parent()
+            .ok_or_else(|| invalid("Git checkout has no parent"))?
+            .canonicalize()?
+            .as_path()
+            != checkout.parent().expect("managed checkout parent")
+    {
+        return Err(invalid("Git records a different checkout path"));
+    }
+    Ok(record)
+}
+
+pub(crate) fn open_managed_checkout(
+    checkout: &Path,
+    gitdir: &Path,
+    admin: &Path,
+) -> io::Result<Repository> {
+    let linked = Repository::open(checkout).map_err(io::Error::other)?;
+    if !linked.is_worktree()
+        || linked.commondir().canonicalize()? != gitdir
+        || linked.path().canonicalize()? != admin
+        || linked
+            .workdir()
+            .ok_or_else(|| invalid("linked checkout has no workdir"))?
+            .canonicalize()?
+            != checkout
+    {
+        return Err(invalid(
+            "Checkout does not point to the expected Git worktree",
+        ));
+    }
+    Ok(linked)
+}
+
+pub(crate) fn valid_ticket_branch(name: &str, branch: &str) -> bool {
+    let prefix = format!("fleet/{}-", name.to_ascii_lowercase());
+    branch.strip_prefix(&prefix).is_some_and(|slug| {
+        !slug.is_empty()
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+pub(crate) fn ordinary_directory(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(invalid("expected an ordinary managed directory"));

@@ -35,10 +35,10 @@ use windows_sys::Win32::System::{
 
 use super::{at_path, invalid, mount_point::mount_point};
 
-const SHARED: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+pub(crate) const SHARED: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Identity(u64, [u8; 16]);
+pub(crate) struct Identity(u64, [u8; 16]);
 
 #[derive(Debug)]
 pub(super) struct LinkPlan {
@@ -91,7 +91,7 @@ impl LinkPlan {
             }
         }
         for other in prior {
-            if self.parent == other.parent && same_leaf(self.leaf(), other.leaf())? {
+            if self.parent == other.parent && same_path_component(self.leaf(), other.leaf())? {
                 return Err(invalid(&self.destination, "duplicate dependency path"));
             }
         }
@@ -165,7 +165,7 @@ impl OwnedLink {
     }
 }
 
-pub(super) fn reparse(metadata: &Metadata) -> bool {
+pub(crate) fn reparse(metadata: &Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
@@ -208,7 +208,7 @@ fn lock_parents(worktree: &Path, relative: &Path) -> io::Result<(Vec<File>, Iden
     Ok((locks, id))
 }
 
-fn lock_directory(path: &Path) -> io::Result<File> {
+pub(crate) fn lock_directory(path: &Path) -> io::Result<File> {
     let directory = open_entry(
         path,
         FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
@@ -228,7 +228,7 @@ fn lock_directory(path: &Path) -> io::Result<File> {
 // Ordinal comparison on the original UTF-16 units: no lossy conversion or
 // multi-character expansions. Conservatively reject case-only duplicates even
 // in a case-sensitive destination parent.
-fn same_leaf(left: &OsStr, right: &OsStr) -> io::Result<bool> {
+pub(crate) fn same_path_component(left: &OsStr, right: &OsStr) -> io::Result<bool> {
     let left: Vec<_> = left.encode_wide().collect();
     let right: Vec<_> = right.encode_wide().collect();
     // SAFETY: both slices contain exactly the specified number of UTF-16 units
@@ -292,7 +292,7 @@ fn create_directory(parent: &File, leaf: &OsStr) -> io::Result<File> {
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-fn open_entry(path: &Path, access: u32, share: u32) -> io::Result<File> {
+pub(crate) fn open_entry(path: &Path, access: u32, share: u32) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(access)
         .share_mode(share)
@@ -314,7 +314,7 @@ fn query<T>(entry: &File, class: FILE_INFO_BY_HANDLE_CLASS, info: &mut T) -> io:
     checked(result)
 }
 
-fn identity(entry: &File) -> io::Result<Identity> {
+pub(crate) fn identity(entry: &File) -> io::Result<Identity> {
     let mut info = FILE_ID_INFO::default();
     query(entry, FileIdInfo, &mut info)?;
     Ok(Identity(info.VolumeSerialNumber, info.FileId.Identifier))
@@ -345,7 +345,7 @@ fn set_junction(entry: &File, bytes: &[u8]) -> io::Result<()> {
     checked(result)
 }
 
-fn delete_entry(entry: &File) -> io::Result<()> {
+pub(crate) fn delete_entry(entry: &File) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: Windows reads this record from the initialized struct; entry is
     // the original live, no-follow handle opened with DELETE access.

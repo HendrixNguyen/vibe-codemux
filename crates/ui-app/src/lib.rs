@@ -13,6 +13,8 @@ pub mod modal_router;
 pub mod project_picker;
 pub mod project_switch;
 pub mod pty_input;
+pub mod remove_modal;
+pub mod remove_ticket;
 pub mod shell;
 pub mod spawn_modal;
 pub mod terminal_canvas;

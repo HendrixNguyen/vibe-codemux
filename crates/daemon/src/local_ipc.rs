@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use core_protocol::{
     ClientRequest, ControlMessage, ControlReply, MAX_CONTROL_REQUEST_BYTES, PROTOCOL_VERSION,
-    RequestError, ServerEvent, TaskTicket,
+    RequestError, ServerEvent, TaskTicket, TicketLane,
 };
 #[cfg(unix)]
 use interprocess::local_socket::traits::tokio::Listener as _;
@@ -284,23 +284,116 @@ impl EventPublisher {
         Ok(())
     }
 
-    pub(crate) fn fail_ticket(&self, id: &str) -> io::Result<()> {
+    pub(crate) fn teardown_unverified(&self, id: &str) -> bool {
+        let current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        current
+            .state
+            .as_ref()
+            .is_some_and(|state| state.teardown_unverified(id))
+    }
+
+    pub(crate) fn set_teardown_unverified(&self, id: &str, value: bool) -> io::Result<()> {
         let mut current = self
             .current
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let Some(frame) = current.frames.get(id) else {
+        if let Some(state) = &mut current.state {
+            state.set_teardown_unverified(id, value)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ticket_record(&self, id: &str) -> Option<(TaskTicket, Option<PathBuf>)> {
+        self.current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .ticket_record(id)
+    }
+
+    pub(crate) fn remove_ticket(&self, id: &str) -> io::Result<bool> {
+        let frame = encode(ServerEvent::TicketRemoved {
+            ticket_id: id.to_owned(),
+        })?;
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let persisted = match &mut current.state {
+            Some(state) => state.remove(id)?,
+            None => false,
+        };
+        let replayed = current.frames.remove(id).is_some();
+        current.completed.retain(|old| old != id);
+        current.worktrees.remove(id);
+        if persisted || replayed {
+            let _ = self.frames.send(frame);
+            self.broadcast_worktree_count(current.active_worktree_count())?;
+        }
+        Ok(persisted || replayed)
+    }
+
+    pub(crate) fn unregister_ticket_workspace(&self, id: &str) -> io::Result<()> {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(count) = current.change_worktrees(|worktrees| {
+            worktrees.remove(id);
+        }) {
+            self.broadcast_worktree_count(count)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn other_active_workspaces(&self, id: &str) -> Vec<(String, PathBuf)> {
+        self.current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .worktrees
+            .iter()
+            .filter(|(ticket, _)| ticket.as_str() != id)
+            .map(|(ticket, path)| (ticket.clone(), path.clone()))
+            .collect()
+    }
+
+    pub(crate) fn fail_ticket(&self, id: &str) -> io::Result<()> {
+        self.fail_ticket_if(id, "Ticket session I/O failed", |_| true)
+    }
+
+    pub(crate) fn fail_stopped_removal(&self, id: &str) -> io::Result<()> {
+        self.fail_ticket_if(
+            id,
+            "Ticket session stopped before removal finished",
+            |lane| {
+                matches!(
+                    lane,
+                    TicketLane::Working { .. } | TicketLane::NeedsYou { .. }
+                )
+            },
+        )
+    }
+
+    fn fail_ticket_if(
+        &self,
+        id: &str,
+        error: &str,
+        should_fail: impl FnOnce(&TicketLane) -> bool,
+    ) -> io::Result<()> {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some((mut ticket, _)) = current
+            .ticket_record(id)
+            .filter(|(ticket, _)| should_fail(&ticket.lane))
+        else {
             return Ok(());
         };
-        let ControlMessage {
-            payload: ServerEvent::TicketUpdated { mut ticket },
-            ..
-        } = serde_json::from_slice(frame)?
-        else {
-            return Err(io::Error::other("invalid ticket snapshot"));
-        };
-        ticket.lane = core_protocol::TicketLane::Failed {
-            error: "Ticket session I/O failed".into(),
+        ticket.lane = TicketLane::Failed {
+            error: error.into(),
         };
         let frame = current.update(ticket)?;
         let _ = self.frames.send(frame);
@@ -369,6 +462,29 @@ impl EventPublisher {
 }
 
 impl Snapshots {
+    fn ticket_record(&self, id: &str) -> Option<(TaskTicket, Option<PathBuf>)> {
+        if let Some((ticket, path)) = self.state.as_ref().and_then(|state| state.get(id)) {
+            return Some((
+                ticket.clone(),
+                path.map(PathBuf::from)
+                    .or_else(|| ticket.worktree_path.clone()),
+            ));
+        }
+        let ControlMessage {
+            payload: ServerEvent::TicketUpdated { ticket },
+            ..
+        } = serde_json::from_slice(self.frames.get(id)?).ok()?
+        else {
+            return None;
+        };
+        let path = self
+            .worktrees
+            .get(id)
+            .cloned()
+            .or_else(|| ticket.worktree_path.clone());
+        Some((ticket, path))
+    }
+
     fn active_worktree_count(&self) -> usize {
         self.worktrees.values().collect::<BTreeSet<_>>().len()
     }
@@ -529,6 +645,8 @@ async fn command_reply(
             ClientRequest::CreateTicket { .. }
                 | ClientRequest::SelectProject { .. }
                 | ClientRequest::RefreshHarnessAuth { .. }
+                | ClientRequest::InspectRemoveTicket { .. }
+                | ClientRequest::RemoveTicket { .. }
         );
         let (reply, receive) = oneshot::channel();
         requests

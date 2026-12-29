@@ -220,7 +220,7 @@ fn receipts_bind_original_paths_without_breaking_legacy_discovery() {
     fs::write(receipt("T-34"), b"not json").unwrap();
     let mut future: serde_json::Value =
         serde_json::from_slice(&fs::read(receipt("T-35")).unwrap()).unwrap();
-    future["version"] = 2.into();
+    future["version"] = 3.into();
     fs::write(receipt("T-35"), serde_json::to_vec(&future).unwrap()).unwrap();
     let destination = fixture.path().join("moved");
     let output = Command::new("git")

@@ -1,6 +1,7 @@
 use std::{
     ffi::OsStr,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -243,29 +244,56 @@ impl Drop for HookConfigGuard {
             .path
             .parent()
             .expect("hook path has a parent directory");
-        if directory
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.is_dir())
-            && self
-                .path
-                .symlink_metadata()
-                .is_ok_and(|metadata| metadata.is_file())
-            && let Ok(current) = fs::read(&self.path)
+        let workspace = directory.parent().expect("hook directory has a workspace");
+        #[cfg(windows)]
+        let (Ok(_workspace), Ok(directory_handle)) = (
+            crate::dependency_reuse::windows::lock_directory(workspace),
+            crate::dependency_reuse::windows::lock_directory(directory),
+        ) else {
+            return;
+        };
+        #[cfg(unix)]
+        if crate::worktree_recovery::ordinary_directory(workspace)
+            .and_then(|()| crate::worktree_recovery::ordinary_directory(directory))
+            .is_err()
         {
-            match self.filter.strip_bytes(&current) {
-                Some(bytes) if bytes != current => {
-                    let _ = fs::write(&self.path, bytes);
+            return;
+        }
+
+        if let Ok(metadata) = self.path.symlink_metadata()
+            && metadata.is_file()
+        {
+            #[cfg(windows)]
+            if crate::dependency_reuse::windows::reparse(&metadata) {
+                return;
+            }
+            if let Ok(current) = fs::read(&self.path) {
+                match self.filter.strip_bytes(&current) {
+                    Some(bytes) if bytes != current => {
+                        let _ = restore_hook_file(&self.path, &bytes, metadata.permissions());
+                    }
+                    None => {
+                        let _ = fs::remove_file(&self.path);
+                    }
+                    Some(_) => {}
                 }
-                None => {
-                    let _ = fs::remove_file(&self.path);
-                }
-                Some(_) => {}
             }
         }
+        #[cfg(windows)]
+        drop(directory_handle);
         if self.directory_created {
             let _ = fs::remove_dir(directory);
         }
     }
+}
+
+fn restore_hook_file(path: &Path, bytes: &[u8], permissions: fs::Permissions) -> io::Result<()> {
+    // Replace the worktree entry without rewriting the contents of hard links.
+    let mut temporary = tempfile::NamedTempFile::new_in(path.parent().expect("hook parent"))?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().set_permissions(permissions)?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn antigravity_hooks(ticket: &str) -> Value {
@@ -418,6 +446,24 @@ mod tests {
             assert_eq!(command.get_env("FLEET_IPC_ENDPOINT"), Some(endpoint));
             command.get_argv()[1..].to_vec()
         }
+    }
+
+    #[test]
+    fn hook_teardown_preserves_other_hard_links() {
+        let workspace = tempfile::tempdir().unwrap();
+        let hook_path = workspace.path().join(".codex/hooks.json");
+        fs::create_dir(hook_path.parent().unwrap()).unwrap();
+        let original = br#"{"user":true}"#;
+        fs::write(&hook_path, original).unwrap();
+        let guard = install_for_harness("codex", workspace.path(), "T-1")
+            .unwrap()
+            .unwrap();
+        let linked = workspace.path().join("linked.json");
+        fs::hard_link(&hook_path, &linked).unwrap();
+        let installed = fs::read(&linked).unwrap();
+        drop(guard);
+        assert_eq!(fs::read(&hook_path).unwrap(), original);
+        assert_eq!(fs::read(linked).unwrap(), installed);
     }
 
     #[test]
