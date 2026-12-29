@@ -36,6 +36,7 @@ pub(crate) struct AuthProbeUpdate {
 }
 
 pub(crate) type AuthUpdates = BTreeMap<String, AuthProbeUpdate>;
+type SharedHelperEnv = Arc<OnceCell<Option<Arc<TrustedHelperEnvironment>>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LoginSpec {
@@ -411,8 +412,7 @@ impl AuthProbe {
         target: Option<&str>,
     ) -> AuthUpdates {
         let deadline = Instant::now() + self.timeout();
-        let helpers: Arc<OnceCell<Option<Arc<TrustedHelperEnvironment>>>> =
-            Arc::new(OnceCell::new());
+        let helpers = SharedHelperEnv::default();
         let mut updates = AuthUpdates::new();
         let mut probes = JoinSet::new();
         for (id, harness) in harnesses
@@ -448,7 +448,7 @@ impl AuthProbe {
                         trusted: true,
                     }) => {
                         runner
-                            .probe_until(&id, path, workspace, deadline, Some(shared_helpers))
+                            .probe_until(&id, path, workspace, deadline, shared_helpers)
                             .await
                     }
                     Some(_) => AuthReadiness::Unknown,
@@ -493,26 +493,25 @@ impl AuthProbe {
         executable: PathBuf,
         workspace: PathBuf,
         deadline: Instant,
-        shared_helpers: Option<Arc<OnceCell<Option<Arc<TrustedHelperEnvironment>>>>>,
+        shared_helpers: SharedHelperEnv,
     ) -> AuthReadiness {
         let Some(spec) = probe_spec(harness_id) else {
             return AuthReadiness::Unknown;
         };
-        let load_helpers = || async {
-            blocking_before(deadline, move || {
-                workspace
-                    .canonicalize()
-                    .ok()
-                    .and_then(|root| TrustedHelperEnvironment::new(&root).ok())
-                    .map(Arc::new)
+        let helpers = shared_helpers
+            .get_or_init(|| async {
+                blocking_before(deadline, move || {
+                    workspace
+                        .canonicalize()
+                        .ok()
+                        .and_then(|root| TrustedHelperEnvironment::new(&root).ok())
+                        .map(Arc::new)
+                })
+                .await
+                .flatten()
             })
             .await
-            .flatten()
-        };
-        let helpers = match shared_helpers {
-            Some(cell) => cell.get_or_init(load_helpers).await.clone(),
-            None => load_helpers().await,
-        };
+            .clone();
         let Some(helpers) = helpers else {
             return AuthReadiness::Unknown;
         };

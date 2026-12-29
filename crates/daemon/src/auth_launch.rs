@@ -16,27 +16,7 @@ pub(crate) struct TrustedHelperEnvironment {
 
 impl TrustedHelperEnvironment {
     pub(crate) fn new(checkout: &Path) -> io::Result<Self> {
-        let path = env::var_os("PATH");
-        let mut seen = HashSet::new();
-        let mut outside_cache = HashMap::new();
-        let trusted_dirs = path
-            .as_deref()
-            .into_iter()
-            .flat_map(env::split_paths)
-            .filter(|dir| {
-                dir.is_absolute()
-                    && seen.insert(dir.clone())
-                    && dir.is_dir()
-                    && path_outside_checkout_cached(dir, checkout, &mut outside_cache)
-            });
-        let path = env::join_paths(trusted_dirs).map_err(io::Error::other)?;
-        // An empty PATH can re-enable current-directory lookup.
-        if path.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "auth helper search requires an absolute PATH directory outside the checkout",
-            ));
-        }
+        let path = filter_trusted_path(env::var_os("PATH").as_deref(), checkout)?;
         Ok(Self {
             path,
             #[cfg(windows)]
@@ -76,32 +56,52 @@ pub(crate) fn quoted_batch_shim(executable: &Path) -> Option<OsString> {
     Some(quoted)
 }
 
-fn path_outside_checkout_cached(
+fn filter_trusted_path(raw_path: Option<&OsStr>, checkout: &Path) -> io::Result<OsString> {
+    let mut seen = HashSet::new();
+    let mut outside_cache = HashMap::new();
+    let trusted_dirs = raw_path
+        .into_iter()
+        .flat_map(env::split_paths)
+        .filter(|dir| {
+            dir.is_absolute()
+                && seen.insert(dir.clone())
+                && dir.is_dir()
+                && path_outside_checkout_with(dir, checkout, Some(&mut outside_cache))
+        });
+    let path = env::join_paths(trusted_dirs).map_err(io::Error::other)?;
+    // An empty PATH can re-enable current-directory lookup.
+    if path.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "auth helper search requires an absolute PATH directory outside the checkout",
+        ));
+    }
+    Ok(path)
+}
+
+// Check the target and every ancestor. A PATH directory in
+// the checkout is untrusted even if a symlink leads back out of it.
+fn path_outside_checkout_with(
     path: &Path,
     canonical_checkout: &Path,
-    cache: &mut HashMap<PathBuf, bool>,
+    mut cache: Option<&mut HashMap<PathBuf, bool>>,
 ) -> bool {
     path.ancestors().all(|dir| {
-        if let Some(&outside) = cache.get(dir) {
+        if let Some(&outside) = cache.as_deref().and_then(|map| map.get(dir)) {
             return outside;
         }
         let outside = dir
             .canonicalize()
             .is_ok_and(|target| !target.starts_with(canonical_checkout));
-        cache.insert(dir.to_path_buf(), outside);
+        if let Some(map) = cache.as_deref_mut() {
+            map.insert(dir.to_path_buf(), outside);
+        }
         outside
     })
 }
 
 pub(crate) fn path_outside_checkout(path: &Path, canonical_checkout: &Path) -> bool {
-    // Check the target and every ancestor. A PATH directory in
-    // the checkout is untrusted even if a symlink leads back out of it.
-    path.canonicalize()
-        .is_ok_and(|target| !target.starts_with(canonical_checkout))
-        && path.ancestors().skip(1).all(|dir| {
-            dir.canonicalize()
-                .is_ok_and(|dir| !dir.starts_with(canonical_checkout))
-        })
+    path_outside_checkout_with(path, canonical_checkout, None)
 }
 
 #[cfg(windows)]
@@ -131,4 +131,62 @@ fn system_command_interpreter(checkout: &Path) -> io::Result<PathBuf> {
         ));
     }
     Ok(shell)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_trusted_path_deduplicates_and_excludes_checkout_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("repo");
+        let nested = checkout.join("bin");
+        let sibling_a = root.path().join("tools-a");
+        let sibling_b = root.path().join("tools-b");
+        for dir in [&nested, &sibling_a, &sibling_b] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let canonical_checkout = checkout.canonicalize().unwrap();
+
+        let mut entries = vec![
+            checkout.clone(),
+            nested.clone(),
+            PathBuf::from("."),
+            PathBuf::from("../relative"),
+            sibling_b.clone(),
+            sibling_a.clone(),
+            sibling_b.clone(),
+        ];
+        #[cfg(unix)]
+        {
+            let link_in_to_out = checkout.join("link-out");
+            let link_out_to_in = root.path().join("link-in");
+            std::os::unix::fs::symlink(&sibling_a, &link_in_to_out).unwrap();
+            std::os::unix::fs::symlink(&nested, &link_out_to_in).unwrap();
+            assert!(!path_outside_checkout(&link_in_to_out, &canonical_checkout));
+            assert!(!path_outside_checkout(&link_out_to_in, &canonical_checkout));
+            entries.insert(0, link_in_to_out);
+            entries.insert(1, link_out_to_in);
+        }
+
+        let raw = env::join_paths(entries).unwrap();
+        let filtered = filter_trusted_path(Some(&raw), &canonical_checkout).unwrap();
+        let kept: Vec<_> = env::split_paths(&filtered).collect();
+        assert_eq!(kept, vec![sibling_b, sibling_a]);
+
+        let only_untrusted = env::join_paths([checkout, nested, PathBuf::from(".")]).unwrap();
+        assert_eq!(
+            filter_trusted_path(Some(&only_untrusted), &canonical_checkout)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            filter_trusted_path(None, &canonical_checkout)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 }

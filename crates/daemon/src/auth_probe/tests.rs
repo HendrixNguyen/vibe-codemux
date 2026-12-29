@@ -25,7 +25,7 @@ async fn probe_resolved_executable(id: &str, binary: &Path, cwd: &Path) -> AuthR
             binary.to_owned(),
             cwd.to_owned(),
             Instant::now() + TEST_PROBE_TIMEOUT,
-            None,
+            SharedHelperEnv::default(),
         )
         .await
 }
