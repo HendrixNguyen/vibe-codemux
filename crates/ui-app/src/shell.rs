@@ -2,8 +2,10 @@ use std::{ffi::OsString, rc::Rc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use core_protocol::KeybindingsLoadResult;
-use dioxus::prelude::*;
+use dioxus::{core::queue_effect, prelude::*};
 
+use crate::auth_lifecycle::{AuthActions, AuthState, use_auth_lifecycle, use_auth_state};
+use crate::auth_modal::{AuthTerminalModal, HarnessSetupModal};
 use crate::chrome::{InputMode, RepositoryLabel, StatusFooterBar, TopCommandHeader};
 use crate::create_ticket::SubmitState;
 use crate::daemon_launch::{DaemonLaunchConfig, launch_policy, use_daemon_launch};
@@ -24,6 +26,14 @@ use crate::ticket_navigation::{
 };
 use crate::ticket_row::{RowFocus, render_ticket_row};
 use crate::viewport_stream::use_viewport_stream;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BaseModal {
+    #[default]
+    None,
+    SpawnTicket,
+    HarnessSetup,
+}
 
 pub const WINDOW_TITLE: &str = "VibeCode-Mux";
 pub const INITIAL_WINDOW_SIZE: (f64, f64) = (1440.0, 900.0);
@@ -96,9 +106,12 @@ pub fn App() -> Element {
     let text_input_focused = use_signal(|| false);
     use_context_provider(|| TextInputFocus(text_input_focused));
     let mut submission = use_signal(SubmitState::default);
+    let mut base_modal = use_signal(BaseModal::default);
+    let mut auth = use_auth_state();
     let mut remove_modal_ticket = use_signal(|| None::<String>);
     let mut remove_phase = use_signal(|| RemoveModalPhase::Inspecting);
     let mut workspace_element = use_signal(|| None::<Rc<MountedData>>);
+    let base_modal_element = use_signal(|| None::<Rc<MountedData>>);
     let mut inspected_ticket = use_signal(|| None::<String>);
     let focus_workspace = use_callback(move |()| {
         if let Some(element) = workspace_element.peek().clone() {
@@ -109,10 +122,14 @@ pub fn App() -> Element {
     });
     let close_modal = use_callback(move |()| {
         submission.set(SubmitState::Idle);
+        base_modal.set(BaseModal::None);
+        auth.start_error.set(None);
         remove_modal_ticket.set(None);
         remove_phase.set(RemoveModalPhase::Inspecting);
-        input_mode.set(InputMode::Normal);
-        focus_workspace.call(());
+        if auth.overlay.peek().is_none() {
+            input_mode.set(InputMode::Normal);
+            focus_workspace.call(());
+        }
     });
     let close_inspection = use_callback(move |()| {
         inspected_ticket.set(None);
@@ -145,20 +162,6 @@ pub fn App() -> Element {
     let repository = project.map(RepositoryLabel::from_project);
     let revision = fleet.selected_project_revision();
     let generation = (fleet.connection_generation)();
-    let fixture = try_use_context::<SpawnContext>();
-    let fixture_identity = use_hook(|| Rc::new(std::cell::Cell::new(None)));
-    if fixture.is_some()
-        && fixture_identity.get().is_none()
-        && let Some(revision) = revision
-    {
-        fixture_identity.set(Some((generation, revision)));
-    }
-    let spawn_context = fixture
-        .filter(|_| {
-            revision.is_some_and(|revision| fixture_identity.get() == Some((generation, revision)))
-        })
-        .or_else(|| project.map(SpawnContext::from_project))
-        .unwrap_or_default();
     let recents = snapshot
         .as_ref()
         .map(|snapshot| snapshot.recent_projects.clone())
@@ -219,6 +222,39 @@ pub fn App() -> Element {
             passthrough.reconcile.call(());
         }
     });
+    let open_base_modal = use_callback(move |modal: BaseModal| {
+        if *input_mode.peek() == InputMode::Normal && can_create_now(fleet, switching) {
+            base_modal.set(modal);
+            auth.start_error.set(None);
+            input_mode.set(InputMode::ModalOpen);
+            passthrough.reconcile.call(());
+        }
+    });
+    let auth_opened = use_callback(move |()| {
+        passthrough.exit_intentionally.call(());
+        input_mode.set(InputMode::ModalOpen);
+        passthrough.reconcile.call(());
+    });
+    let auth_closed = use_callback(move |()| {
+        if *base_modal.peek() == BaseModal::None && remove_modal_ticket.peek().is_none() {
+            input_mode.set(InputMode::Normal);
+            focus_workspace.call(());
+        } else if let Some(element) = base_modal_element.peek().clone() {
+            queue_effect(move || {
+                spawn(async move {
+                    let _ = element.set_focus(true).await;
+                });
+            });
+        }
+    });
+    let auth_actions = use_auth_lifecycle(
+        auth,
+        fleet,
+        endpoint.clone(),
+        use_callback(move |()| can_create_now(fleet, switching)),
+        auth_opened,
+        auth_closed,
+    );
     let start_daemon = use_callback(move |()| {
         if policy.local
             && *input_mode.peek() == InputMode::Normal
@@ -234,19 +270,24 @@ pub fn App() -> Element {
     });
     let drawer_open = inspected.is_some();
     let can_create = connected && creation_ready(revision, &switching.read());
+    let auth_open = auth.overlay.read().is_some();
 
     rsx! {
         div {
             class: "{SHELL_CLASS}",
             tabindex: "0",
             onkeydown: move |event: KeyboardEvent| {
+                if auth.overlay.peek().is_some() {
+                    return;
+                }
                 if passthrough.keydown.call(event.clone()) {
                     return;
                 }
                 let mode = *input_mode.peek();
                 let in_text_input = *text_input_focused.peek();
                 if !event.is_composing() && !event.is_auto_repeating() {
-                    let submitting = matches!(*submission.peek(), SubmitState::Submitting) || *remove_phase.peek() == RemoveModalPhase::Removing;
+                    let submitting = matches!(*submission.peek(), SubmitState::Submitting)
+                        || *remove_phase.peek() == RemoveModalPhase::Removing;
                     match evaluate_modal_key(
                         mode,
                         &event.key(),
@@ -258,8 +299,7 @@ pub fn App() -> Element {
                         ModalKeyAction::Ignore => {}
                         ModalKeyAction::OpenModal => {
                             event.prevent_default();
-                            input_mode.set(InputMode::ModalOpen);
-                            passthrough.reconcile.call(());
+                            open_base_modal.call(BaseModal::SpawnTicket);
                             return;
                         }
                         ModalKeyAction::CloseModal => {
@@ -310,17 +350,14 @@ pub fn App() -> Element {
             TopCommandHeader {
                 repository,
                 connected,
-                can_create,
+                can_create: can_create && input_mode() == InputMode::Normal,
                 can_switch,
+                can_open_harness_setup: can_create && input_mode() == InputMode::Normal,
+                on_open_harness_setup: Some(EventHandler::new(move |()| open_base_modal.call(BaseModal::HarnessSetup))),
                 recent_projects: recents,
                 on_open_project: Some(open_project),
                 on_select_recent: Some(select_recent),
-                on_new_ticket: Some(EventHandler::new(move |_| {
-                    if *input_mode.peek() == InputMode::Normal && can_create_now(fleet, switching) {
-                        input_mode.set(InputMode::ModalOpen);
-                        passthrough.reconcile.call(());
-                    }
-                })),
+                on_new_ticket: Some(EventHandler::new(move |_| open_base_modal.call(BaseModal::SpawnTicket))),
                 active_worktrees: (fleet.active_worktree_count)(),
                 daemon_local: policy.local,
                 daemon_launch: (launch.state)(),
@@ -355,6 +392,7 @@ pub fn App() -> Element {
             }
             main {
                 id: "workspace-shell",
+                "inert": auth_open.then_some(""),
                 aria_label: "Fleet workspace",
                 class: if drawer_open { WORKSPACE_SPLIT_CLASS } else { WORKSPACE_CLOSED_CLASS },
                 tabindex: "-1",
@@ -450,36 +488,127 @@ pub fn App() -> Element {
                 can_navigate: can_navigate(),
                 can_create,
             }
+            ModalOverlays {
+                endpoint,
+                fleet,
+                base_modal: ReadSignal::from(base_modal),
+                base_modal_element,
+                remove_modal_ticket: ReadSignal::from(remove_modal_ticket),
+                remove_phase,
+                submission,
+                auth,
+                auth_actions,
+                on_close: close_modal,
+                on_removed: move |(id, keep_alert): (String, bool)| {
+                    if inspected_ticket.peek().as_ref() == Some(&id) {
+                        close_drawer.call(());
+                    }
+                    if !keep_alert {
+                        close_modal.call(());
+                    }
+                },
+                on_created: move |id| {
+                    selected_ticket.set(Some(id));
+                    close_modal.call(());
+                },
+            }
+        }
+    }
+}
+
+#[component]
+fn ModalOverlays(
+    endpoint: OsString,
+    fleet: FleetUiState,
+    base_modal: ReadSignal<BaseModal>,
+    mut base_modal_element: Signal<Option<Rc<MountedData>>>,
+    remove_modal_ticket: ReadSignal<Option<String>>,
+    remove_phase: Signal<RemoveModalPhase>,
+    submission: Signal<SubmitState>,
+    auth: AuthState,
+    auth_actions: AuthActions,
+    on_close: EventHandler<()>,
+    on_removed: EventHandler<(String, bool)>,
+    on_created: EventHandler<String>,
+) -> Element {
+    let snapshot = fleet.project_snapshot.read();
+    let project = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.project.as_ref());
+    let revision = fleet.selected_project_revision();
+    let generation = (fleet.connection_generation)();
+    let fixture = try_use_context::<SpawnContext>();
+    let fixture_identity = use_hook(|| Rc::new(std::cell::Cell::new(None)));
+    if fixture.is_some()
+        && fixture_identity.get().is_none()
+        && let Some(revision) = revision
+    {
+        fixture_identity.set(Some((generation, revision)));
+    }
+    let spawn_context = fixture
+        .filter(|_| {
+            revision.is_some_and(|revision| fixture_identity.get() == Some((generation, revision)))
+        })
+        .or_else(|| project.map(SpawnContext::from_project))
+        .unwrap_or_default();
+
+    let overlay = (auth.overlay)();
+    let auth_open = overlay.is_some();
+    let starting_harness = (auth.starting)();
+    let auth_busy = auth_open || starting_harness.is_some();
+
+    rsx! {
+        div {
+            "inert": auth_open.then_some(""),
+            tabindex: "-1",
+            onmounted: move |event: MountedEvent| base_modal_element.set(Some(event.data())),
             if let Some(id) = remove_modal_ticket() {
                 RemoveTicketModal {
                     key: "{id}",
-                    endpoint,
+                    endpoint: endpoint.clone(),
                     ticket_id: id,
-                    connected,
+                    connected: (fleet.daemon_connected)(),
                     phase: remove_phase,
-                    on_close: close_modal,
-                    on_removed: move |(id, keep_alert): (String, bool)| {
-                        if inspected_ticket.peek().as_ref() == Some(&id) {
-                            close_drawer.call(());
-                        }
-                        if !keep_alert {
-                            close_modal.call(());
-                        }
-                    },
+                    on_close,
+                    on_removed,
                 }
-            } else if input_mode() == InputMode::ModalOpen {
+            } else if base_modal() == BaseModal::SpawnTicket {
                 SpawnTicketModal {
-                    endpoint,
+                    endpoint: endpoint.clone(),
                     fleet,
                     context: spawn_context,
                     project_revision: revision.unwrap_or_default(),
                     submission,
-                    on_close: close_modal,
-                    on_created: move |id| {
-                        selected_ticket.set(Some(id));
-                        close_modal.call(());
-                    },
+                    on_sign_in: Some(auth_actions.start),
+                    auth_session_busy: auth_busy,
+                    auth_start_error: (auth.start_error)(),
+                    on_close,
+                    on_created,
                 }
+            } else if base_modal() == BaseModal::HarnessSetup {
+                HarnessSetupModal {
+                    endpoint: endpoint.clone(),
+                    fleet,
+                    harnesses: project.map(|project| project.harnesses.clone()).unwrap_or_default(),
+                    project_revision: revision.unwrap_or_default(),
+                    auth_session_busy: auth_busy,
+                    starting_harness,
+                    start_error: (auth.start_error)(),
+                    on_sign_in: auth_actions.start,
+                    on_close,
+                }
+            }
+        }
+        if let Some(overlay) = overlay {
+            AuthTerminalModal {
+                key: "{overlay.generation}-{overlay.session.session_id}",
+                endpoint,
+                fleet,
+                stopping: auth.stopping(&overlay),
+                session: overlay.session,
+                stop_error: auth.stop_error(),
+                on_stop_and_close: auth_actions.stop,
+                on_close_exited: auth_actions.dismiss,
             }
         }
     }

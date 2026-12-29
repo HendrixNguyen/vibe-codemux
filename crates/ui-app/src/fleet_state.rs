@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
-use core_protocol::{ProjectInfo, TaskTicket};
+use core_protocol::{AuthSessionInfo, ProjectInfo, TaskTicket};
 use dioxus::prelude::*;
 
 use crate::daemon_launch::DaemonLaunchController;
@@ -29,6 +29,7 @@ pub struct FleetUiState {
     /// Starts false, turns true on connect, and returns to false on disconnect
     /// or when the subscriber exits.
     pub daemon_connected: ReadSignal<bool>,
+    pub auth_session: ReadSignal<Option<AuthSessionInfo>>,
     pub project_snapshot: ReadSignal<Option<ProjectSnapshot>>,
     /// Advances on disconnect even if the UI renders after a subsequent reconnect.
     pub(crate) connection_generation: ReadSignal<u64>,
@@ -95,6 +96,7 @@ pub(crate) fn use_fleet_ui_state_inner(
     let mut daemon_connected = use_signal(|| false);
     let mut connection_generation = use_signal(|| 0_u64);
     let mut active_worktree_count = use_signal(|| 0);
+    let mut auth_session = use_signal(|| None::<AuthSessionInfo>);
     let mut project_snapshot = use_signal(|| None::<ProjectSnapshot>);
     let mut tickets = use_signal(BTreeMap::new);
 
@@ -144,6 +146,7 @@ pub(crate) fn use_fleet_ui_state_inner(
                         }
                         set_worktree_count(0);
                         project_snapshot.set(None);
+                        auth_session.set(None);
                         daemon_connected.set(true);
                         if let Some(launch) = launch {
                             launch.connected.call(());
@@ -151,6 +154,7 @@ pub(crate) fn use_fleet_ui_state_inner(
                     }
                     disconnected @ (Some(Update::Disconnected) | None) => {
                         project_snapshot.set(None);
+                        auth_session.set(None);
                         *connection_generation.write() += 1;
                         daemon_connected.set(false);
                         if let Some(launch) = launch {
@@ -169,6 +173,11 @@ pub(crate) fn use_fleet_ui_state_inner(
                             .is_none_or(|current| current.revision < project.revision);
                         if newer {
                             project_snapshot.set(Some(*project));
+                        }
+                    }
+                    Some(Update::AuthSessionUpdated(session)) => {
+                        if *auth_session.peek() != session {
+                            auth_session.set(session);
                         }
                     }
                     Some(Update::TicketRemoved(id)) => {
@@ -190,6 +199,7 @@ pub(crate) fn use_fleet_ui_state_inner(
 
     FleetUiState {
         daemon_connected: daemon_connected.into(),
+        auth_session: auth_session.into(),
         project_snapshot: project_snapshot.into(),
         connection_generation: connection_generation.into(),
         active_worktree_count: active_worktree_count.into(),

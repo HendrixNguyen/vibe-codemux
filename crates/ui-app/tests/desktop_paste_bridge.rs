@@ -13,7 +13,10 @@ use dioxus::{
     },
     prelude::*,
 };
-use ui_app::terminal_canvas::{DomPasteRequest, DomPasteStatus, Vt100TerminalCanvas};
+use ui_app::{
+    pty_input::PtyTargetKind,
+    terminal_canvas::{DomPasteRequest, DomPasteStatus, Vt100TerminalCanvas},
+};
 
 const CHILD: &str = "FLEET_TEST_DOM_PASTE_CHILD";
 
@@ -67,9 +70,7 @@ fn native_dom_paste_bridge_lifecycle_and_failures() {
 #[component]
 fn BridgeFixture() -> Element {
     let desktop = dioxus::desktop::use_window();
-    use_effect(move || {
-        desktop.webview.evaluate_script(SCENARIOS).unwrap();
-    });
+    let mut mounted = use_signal(|| false);
     let snapshot = use_signal(|| None);
     let mut step = use_signal(|| 0_u64);
     let mut failures = use_signal(|| 0_u32);
@@ -77,14 +78,28 @@ fn BridgeFixture() -> Element {
     let target = if step() < 4 { "first" } else { "second" };
 
     rsx! {
-        div { id: "fixture-results", "data-errors": "{failures}", "data-received": "{received}" }
+        div {
+            id: "fixture-results", "data-errors": "{failures}", "data-received": "{received}",
+            onmounted: move |_| {
+                mounted.set(true);
+                desktop.webview.evaluate_script(SCENARIOS).unwrap();
+            },
+        }
         button { id: "next", onclick: move |_| *step.write() += 1, "Advance fixture" }
         button { id: "pass", onclick: |_| -> () { std::process::exit(0) }, "Pass fixture" }
-        button { id: "fail", onclick: |_| -> () { std::process::exit(1) }, "Fail fixture" }
-        if step() != 3 {
+        input {
+            id: "fixture-error",
+            oninput: move |event| -> () {
+                eprintln!("WebView paste scenarios failed: {}", event.value());
+                std::process::exit(1)
+            },
+        }
+        if mounted() && step() != 3 {
             Vt100TerminalCanvas {
                 key: "{target}",
                 ticket_id: target,
+                canvas_id: (target == "second").then_some("auth-terminal-canvas"),
+                target_kind: if target == "second" { PtyTargetKind::AuthSession } else { PtyTargetKind::Ticket },
                 endpoint: std::ffi::OsString::new(),
                 snapshot,
                 passthrough_active: step() != 1,
@@ -122,7 +137,8 @@ const SCENARIOS: &str = r#"
         };
         const check = (ok) => { if (!ok) throw new Error('Unexpected bridge result'); };
         const click = (name) => document.getElementById(name).click();
-        const canvas = () => document.getElementById('vt100-terminal-canvas');
+        const canvas = () => document.getElementById('vt100-terminal-canvas')
+            ?? document.getElementById('auth-terminal-canvas');
         const bridge = () => {
             const path = canvas()?.dataset.fleetPastePath;
             return path && path === window.__fleetPasteAbort?.path ? path : null;
@@ -195,8 +211,8 @@ const SCENARIOS: &str = r#"
             check(onExit.attempts === 1 && onUnmount.attempts === 1 && count('errors') === 3);
 
             window.fetch = originalFetch;
-            const success = await request(remounted, 'fixture');
-            check(success.status === 200);
+            check(canvas().id === 'auth-terminal-canvas');
+            paste();
             await waitFor(() => count('received') === 1);
 
             const addListener = document.addEventListener.bind(document);
@@ -208,6 +224,10 @@ const SCENARIOS: &str = r#"
             await waitFor(() => count('errors') === 4);
             check(count('received') === 1);
             click('pass');
-        })().catch(() => click('fail'));
+        })().catch(error => {
+            const report = document.getElementById('fixture-error');
+            report.value = String(error) + '\n' + error.stack;
+            report.dispatchEvent(new Event('input', { bubbles: true }));
+        });
     })();
 "#;

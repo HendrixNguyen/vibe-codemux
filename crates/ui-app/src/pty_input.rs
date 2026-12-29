@@ -313,7 +313,13 @@ fn interpret_input_reply(result: Result<ControlReply, CommandError>) -> Result<(
     match result {
         Ok(ControlReply::Ok { ticket_id: None }) => Ok(()),
         Ok(ControlReply::Error { code }) => Err(PtyInputError::Rejected(code)),
-        Ok(_) | Err(CommandError::ReplyLost) => Err(PtyInputError::ReplyLost),
+        Ok(
+            ControlReply::Ok { .. }
+            | ControlReply::RemoveInspection { .. }
+            | ControlReply::RemoveResult { .. }
+            | ControlReply::AuthSessionStarted { .. },
+        )
+        | Err(CommandError::ReplyLost) => Err(PtyInputError::ReplyLost),
         Err(CommandError::InvalidRequest) => Err(PtyInputError::InvalidInput),
         Err(CommandError::ConnectFailed) => Err(PtyInputError::ConnectFailed),
     }
@@ -327,7 +333,14 @@ enum Work {
     Flush(Completion),
 }
 
-/// Owns the FIFO input worker for an immutable endpoint and ticket.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PtyTargetKind {
+    #[default]
+    Ticket,
+    AuthSession,
+}
+
+/// Owns the FIFO input worker for an immutable endpoint and stream.
 pub struct PtyInputDispatcher {
     queue: Option<mpsc::Sender<Work>>,
     cancel: Option<oneshot::Sender<()>>,
@@ -346,10 +359,27 @@ impl PtyInputDispatcher {
         ticket_id: String,
         config: PtyInputConfig,
     ) -> Result<Self, PtyInputError> {
+        Self::for_target(endpoint, ticket_id, config, PtyTargetKind::Ticket)
+    }
+
+    pub fn for_auth_session(
+        endpoint: OsString,
+        session_id: String,
+        config: PtyInputConfig,
+    ) -> Result<Self, PtyInputError> {
+        Self::for_target(endpoint, session_id, config, PtyTargetKind::AuthSession)
+    }
+
+    fn for_target(
+        endpoint: OsString,
+        stream_id: String,
+        config: PtyInputConfig,
+        target_kind: PtyTargetKind,
+    ) -> Result<Self, PtyInputError> {
         if !(1..=Semaphore::MAX_PERMITS).contains(&config.queue_capacity)
             || config.timeout.is_zero()
             || endpoint.is_empty()
-            || ticket_id.is_empty()
+            || stream_id.is_empty()
         {
             return Err(PtyInputError::InvalidInput);
         }
@@ -370,7 +400,8 @@ impl PtyInputDispatcher {
                 };
                 let result = runtime.block_on(run_worker(
                     endpoint,
-                    ticket_id,
+                    stream_id,
+                    target_kind,
                     config.timeout,
                     rx,
                     cancelled,
@@ -496,7 +527,8 @@ fn is_cancelled(cancel: &mut oneshot::Receiver<()>) -> bool {
 
 async fn run_worker(
     endpoint: OsString,
-    ticket_id: String,
+    stream_id: String,
+    target_kind: PtyTargetKind,
     timeout: Duration,
     mut rx: mpsc::Receiver<Work>,
     mut cancel: oneshot::Receiver<()>,
@@ -552,9 +584,15 @@ async fn run_worker(
             }
         }
 
-        let request = ClientRequest::PtyInputBytes {
-            ticket_id: ticket_id.clone(),
-            raw_bytes: batch,
+        let request = match target_kind {
+            PtyTargetKind::Ticket => ClientRequest::PtyInputBytes {
+                ticket_id: stream_id.clone(),
+                raw_bytes: batch,
+            },
+            PtyTargetKind::AuthSession => ClientRequest::AuthPtyInputBytes {
+                session_id: stream_id.clone(),
+                raw_bytes: batch,
+            },
         };
         let result = tokio::select! {
             biased;

@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    env, fs, io,
+    env, io,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     time::Duration,
@@ -17,16 +17,44 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+#[cfg(windows)]
+use crate::auth_launch::{AUTH_SHIM_ARGS, AUTH_SHIM_ENV, quoted_batch_shim};
+use crate::auth_launch::{TrustedHelperEnvironment, path_outside_checkout};
+
 pub const AUTH_PROBE_TIMEOUT: Duration = Duration::from_millis(4000);
 const MAX_PROBE_OUTPUT_BYTES: usize = 16 * 1024;
 const REAP_TIMEOUT: Duration = Duration::from_millis(100);
 // Share the cap across project selection and refresh, including expired OS calls.
 static PROBE_WORKERS: Semaphore = Semaphore::const_new(16);
 
-pub(crate) type AuthUpdates = BTreeMap<String, (bool, AuthReadiness)>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuthProbeUpdate {
+    pub(crate) available: bool,
+    pub(crate) auth_readiness: AuthReadiness,
+    pub(crate) supports_in_app_login: bool,
+}
+
+pub(crate) type AuthUpdates = BTreeMap<String, AuthProbeUpdate>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LoginSpec {
+    pub(crate) binary: &'static str,
+    pub(crate) args: &'static [&'static str],
+}
+
+pub(crate) fn login_spec(harness_id: &str) -> Option<LoginSpec> {
+    let (binary, args): (_, &[_]) = match harness_id {
+        "codex" => ("codex", &["login"]),
+        "claude-code" => ("claude", &["auth", "login"]),
+        "gemini-cli" => ("agy", &["login", "--no-browser"]),
+        "opencode" => ("opencode", &["auth", "login"]),
+        "kilo-code" => ("kilo", &["auth", "login"]),
+        _ => return None,
+    };
+    Some(LoginSpec { binary, args })
+}
 
 struct ProbeSpec {
-    binary: &'static str,
     args: &'static [&'static str],
     kind: ProbeKind,
 }
@@ -35,17 +63,18 @@ enum ProbeKind {
     CodexLoginStatus,
     ClaudeAuthStatus,
     AuthList,
+    AgyLoginStatus,
 }
 
 fn probe_spec(harness_id: &str) -> Option<ProbeSpec> {
-    let (binary, args, kind): (_, &[_], _) = match harness_id {
-        "codex" => ("codex", &["login", "status"], ProbeKind::CodexLoginStatus),
-        "claude-code" => ("claude", &["auth", "status"], ProbeKind::ClaudeAuthStatus),
-        "opencode" => ("opencode", &["auth", "list"], ProbeKind::AuthList),
-        "kilo-code" => ("kilo", &["auth", "list"], ProbeKind::AuthList),
+    let (args, kind): (&[_], _) = match harness_id {
+        "codex" => (&["login", "status"], ProbeKind::CodexLoginStatus),
+        "claude-code" => (&["auth", "status"], ProbeKind::ClaudeAuthStatus),
+        "gemini-cli" => (&["login", "--status"], ProbeKind::AgyLoginStatus),
+        "opencode" | "kilo-code" => (&["auth", "list"], ProbeKind::AuthList),
         _ => return None,
     };
-    Some(ProbeSpec { binary, args, kind })
+    Some(ProbeSpec { args, kind })
 }
 
 fn strip_ansi(input: &str) -> Option<String> {
@@ -130,10 +159,18 @@ pub(crate) fn classify_probe_output(
     if matches!(spec.kind, ProbeKind::AuthList) {
         return classify_auth_list(exit_code, &raw_stdout, &raw_stderr);
     }
+    if matches!(spec.kind, ProbeKind::AgyLoginStatus) && exit_code.is_none() {
+        return Unknown;
+    }
     if SIGNED_OUT_PHRASES.iter().any(|&phrase| {
-        normalized
-            .match_indices(phrase)
-            .any(|(start, matched)| phrase_boundary(&normalized[start + matched.len()..]))
+        normalized.match_indices(phrase).any(|(start, matched)| {
+            let starts_at_boundary = !matches!(spec.kind, ProbeKind::AgyLoginStatus)
+                || normalized[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
+            starts_at_boundary && phrase_boundary(&normalized[start + matched.len()..])
+        })
     }) {
         return NotSignedIn;
     }
@@ -311,9 +348,50 @@ pub(crate) struct AuthProbe {
     pub(crate) timeout: Option<Duration>,
 }
 
-struct ResolvedExecutable {
-    path: PathBuf,
-    eligible: bool,
+#[derive(Clone, Debug)]
+pub(crate) struct TrustedExecutable {
+    pub(crate) path: PathBuf,
+    pub(crate) trusted: bool,
+}
+
+/// Resolve a configured binary and validate the allowlisted name, absolute PATH
+/// entry, checkout boundary (including symlinks), and supported Windows extension.
+pub(crate) fn resolve_trusted_executable(
+    expected_binary: Option<&str>,
+    configured_binary: &str,
+    checkout: &Path,
+    #[cfg(test)] allow_fixture_paths: bool,
+) -> Option<TrustedExecutable> {
+    let path = env::var_os("PATH");
+    let pathext = env::var_os("PATHEXT");
+    let executable = resolve_executable_with(
+        configured_binary,
+        checkout,
+        path.as_deref(),
+        pathext.as_deref(),
+    )?;
+    let trusted = expected_binary.is_some_and(|expected| {
+        #[cfg(test)]
+        if allow_fixture_paths {
+            return true;
+        }
+        configured_binary == expected
+            && path
+                .as_deref()
+                .into_iter()
+                .flat_map(env::split_paths)
+                .any(|dir| {
+                    dir.is_absolute()
+                        && std::path::absolute(dir).ok().as_deref() == executable.parent()
+                })
+            && checkout
+                .canonicalize()
+                .is_ok_and(|root| outside_checkout(&executable, &root))
+    });
+    Some(TrustedExecutable {
+        path: executable,
+        trusted,
+    })
 }
 
 impl AuthProbe {
@@ -342,7 +420,14 @@ impl AuthProbe {
             let binary = harness.binary.clone();
             let workspace = workspace.to_owned();
             let runner = self.clone();
-            updates.insert(id.clone(), (harness.available, AuthReadiness::Unknown));
+            updates.insert(
+                id.clone(),
+                AuthProbeUpdate {
+                    available: harness.available,
+                    auth_readiness: AuthReadiness::Unknown,
+                    supports_in_app_login: false,
+                },
+            );
             probes.spawn(async move {
                 let resolver = runner.clone();
                 let lookup_id = id.clone();
@@ -351,18 +436,25 @@ impl AuthProbe {
                     resolver.resolve(&lookup_id, &binary, &checkout)
                 })
                 .await?;
-                let update = match resolved {
-                    Some(ResolvedExecutable {
+                let available = resolved.is_some();
+                let trusted = resolved.as_ref().is_some_and(|r| r.trusted);
+                let auth_readiness = match resolved {
+                    Some(TrustedExecutable {
                         path,
-                        eligible: true,
-                    }) => {
-                        let readiness = runner.probe_until(&id, path, workspace, deadline).await;
-                        (true, readiness)
-                    }
-                    Some(_) => (true, AuthReadiness::Unknown),
-                    None => (false, AuthReadiness::NotInstalled),
+                        trusted: true,
+                    }) => runner.probe_until(&id, path, workspace, deadline).await,
+                    Some(_) => AuthReadiness::Unknown,
+                    None => AuthReadiness::NotInstalled,
                 };
-                Some((id, update))
+                let supports_in_app_login = trusted && login_spec(&id).is_some();
+                Some((
+                    id,
+                    AuthProbeUpdate {
+                        available,
+                        auth_readiness,
+                        supports_in_app_login,
+                    },
+                ))
             });
         }
         while let Some(result) = probes.join_next().await {
@@ -373,32 +465,18 @@ impl AuthProbe {
         updates
     }
 
-    fn resolve(&self, id: &str, binary: &str, checkout: &Path) -> Option<ResolvedExecutable> {
+    fn resolve(&self, id: &str, binary: &str, checkout: &Path) -> Option<TrustedExecutable> {
         #[cfg(test)]
         if let Some(hook) = &self.before_resolve {
             hook(id);
         }
-        let path = env::var_os("PATH");
-        let pathext = env::var_os("PATHEXT");
-        let executable =
-            resolve_executable_with(binary, checkout, path.as_deref(), pathext.as_deref())?;
-        let eligible = probe_spec(id).is_some_and(|spec| {
+        resolve_trusted_executable(
+            login_spec(id).map(|spec| spec.binary),
+            binary,
+            checkout,
             #[cfg(test)]
-            if self.allow_fixture_paths {
-                return true;
-            }
-            binary == spec.binary
-                && path
-                    .as_deref()
-                    .into_iter()
-                    .flat_map(env::split_paths)
-                    .any(|dir| dir.is_absolute() && Some(dir.as_path()) == executable.parent())
-                && fs::canonicalize(checkout).is_ok_and(|root| outside_checkout(&executable, &root))
-        });
-        Some(ResolvedExecutable {
-            path: executable,
-            eligible,
-        })
+            self.allow_fixture_paths,
+        )
     }
 
     async fn probe_until(
@@ -495,14 +573,7 @@ fn outside_checkout(executable: &Path, canonical_checkout: &Path) -> bool {
     {
         return false;
     }
-    // Check the PATH entry itself and the target reached through symlinks.
-    executable
-        .parent()
-        .and_then(|dir| dir.canonicalize().ok())
-        .is_some_and(|dir| !dir.starts_with(canonical_checkout))
-        && executable
-            .canonicalize()
-            .is_ok_and(|path| !path.starts_with(canonical_checkout))
+    path_outside_checkout(executable, canonical_checkout)
 }
 
 async fn blocking_before<T: Send + 'static>(
@@ -599,10 +670,19 @@ fn launch_probe(
     workspace: PathBuf,
     args: &[&str],
 ) -> io::Result<LaunchedProbe> {
-    let mut command = Command::new(executable);
+    let helpers = TrustedHelperEnvironment::new(&workspace.canonicalize()?)?;
+    // Keep implicit working-directory lookups beside the trusted vendor CLI.
+    let cwd = executable.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut command = Command::new(&executable);
+    #[cfg(windows)]
+    if let Some(shim) = quoted_batch_shim(&executable) {
+        command = Command::new(&helpers.shell);
+        command.args(AUTH_SHIM_ARGS).env(AUTH_SHIM_ENV, shim);
+    }
     command
         .args(args)
-        .current_dir(workspace)
+        .current_dir(cwd)
+        .envs(helpers.vars())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -637,10 +717,11 @@ pub(crate) fn apply_auth_updates(
     harnesses: &mut BTreeMap<String, ProjectHarness>,
     updates: AuthUpdates,
 ) {
-    for (id, (available, readiness)) in updates {
+    for (id, update) in updates {
         if let Some(harness) = harnesses.get_mut(&id) {
-            harness.available = available;
-            harness.auth_readiness = readiness;
+            harness.available = update.available;
+            harness.auth_readiness = update.auth_readiness;
+            harness.supports_in_app_login = update.supports_in_app_login;
         }
     }
 }
@@ -691,6 +772,9 @@ mod process_tree {
 }
 
 #[cfg(windows)]
+pub(crate) use process_tree::{create_kill_on_close_job, resume_initial_thread};
+
+#[cfg(windows)]
 mod process_tree {
     use std::os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -720,7 +804,7 @@ mod process_tree {
     pub(super) struct ProbeTree(Option<OwnedHandle>);
 
     pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, ProbeTree)> {
-        let job = kill_on_close_job()?;
+        let job = create_kill_on_close_job()?;
         // Suspend the first thread so a shim cannot spawn a descendant before assignment.
         let mut child = command
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
@@ -731,7 +815,7 @@ mod process_tree {
             {
                 Err(io::Error::last_os_error())
             } else {
-                resume_initial_thread(child.id())
+                initial_thread(child.id()).and_then(|thread| resume_initial_thread(&thread))
             };
         if let Err(error) = result {
             drop(job);
@@ -742,7 +826,7 @@ mod process_tree {
         Ok((child, ProbeTree(Some(job))))
     }
 
-    fn kill_on_close_job() -> io::Result<OwnedHandle> {
+    pub(crate) fn create_kill_on_close_job() -> io::Result<OwnedHandle> {
         // SAFETY: null arguments create an unnamed, non-inheritable job.
         let job = owned_handle(unsafe { CreateJobObjectW(ptr::null(), ptr::null()) })?;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -762,7 +846,7 @@ mod process_tree {
         Ok(job)
     }
 
-    fn resume_initial_thread(pid: u32) -> io::Result<()> {
+    fn initial_thread(pid: u32) -> io::Result<OwnedHandle> {
         // SAFETY: this flag requests a thread snapshot and ignores the PID argument.
         let snapshot = owned_handle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) })?;
         let size = size_of::<THREADENTRY32>() as u32;
@@ -775,15 +859,9 @@ mod process_tree {
         while found != 0 {
             if entry.th32OwnerProcessID == pid {
                 // SAFETY: open the suspended child's initial thread with resume access only.
-                let thread = owned_handle(unsafe {
+                return owned_handle(unsafe {
                     OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID)
-                })?;
-                // SAFETY: thread is an owned handle with THREAD_SUSPEND_RESUME access.
-                return if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                };
+                });
             }
             entry.dwSize = size;
             // SAFETY: snapshot remains live and entry has been reset to its required size.
@@ -791,8 +869,16 @@ mod process_tree {
         }
         Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "probe thread not found",
+            "suspended process thread not found",
         ))
+    }
+
+    pub(crate) fn resume_initial_thread(thread: &OwnedHandle) -> io::Result<()> {
+        // SAFETY: the live thread handle has THREAD_SUSPEND_RESUME access.
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn owned_handle(handle: HANDLE) -> io::Result<OwnedHandle> {

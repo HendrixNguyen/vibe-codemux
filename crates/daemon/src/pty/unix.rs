@@ -7,17 +7,20 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc as thread_channel;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::{PtyExitEvent, PtyExitOutcome, PtySize, validate_size};
+use super::{PtyExitEvent, PtyExitOutcome, PtySize, PtySpawnOptions, validate_size};
 use portable_pty::native_pty_system;
 use rustix::fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl, open};
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
-use rustix::process::{ioctl_tiocsctty, setsid};
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, ioctl_tiocsctty, kill_process_group, setsid, waitid,
+};
 use rustix::termios::{Winsize, tcsetwinsize};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Mutex, mpsc};
 
+const AUTH_STOP_GRACE: Duration = Duration::from_millis(250);
 const REAP_INTERVAL: Duration = Duration::from_millis(25);
 
 /// A nonblocking bidirectional Unix PTY. Dropping the session closes the
@@ -37,15 +40,20 @@ impl PtySession {
     /// is a startup error. An explicit nonempty `TERM` is preserved; otherwise
     /// the PTY advertises `xterm-256color`, not the host console's capabilities.
     /// Retain and drain the exit receiver for the lifecycle of the dispatcher.
-    pub fn spawn(
+    pub fn spawn_with_options(
         ticket_id: impl Into<String>,
         mut command: Command,
         size: PtySize,
         exits: mpsc::UnboundedSender<PtyExitEvent>,
+        options: PtySpawnOptions,
     ) -> io::Result<Self> {
         validate_size(size)?;
         let ticket_id = ticket_id.into();
-        command.env("FLEET_TICKET_ID", &ticket_id);
+        if options.set_fleet_ticket_env {
+            command.env("FLEET_TICKET_ID", &ticket_id);
+        } else {
+            command.env_remove("FLEET_TICKET_ID");
+        }
         if !command
             .get_envs()
             .any(|(key, value)| key == "TERM" && value.is_some_and(|term| !term.is_empty()))
@@ -101,6 +109,11 @@ impl PtySession {
         let (keep_child, cancel) = thread_channel::channel();
         let (launch, child) = thread_channel::sync_channel::<Child>(1);
         let event_ticket_id = ticket_id.clone();
+        // Keep the auth PTY open until the reaper can signal the group.
+        let group_master = options
+            .kill_process_tree
+            .then(|| master.get_ref().try_clone())
+            .transpose()?;
         // Start the reaper before spawning. A failed thread or program launch
         // cannot leave us with a running child and no one to wait for it.
         thread::Builder::new()
@@ -109,7 +122,13 @@ impl PtySession {
                 let Ok(mut child) = child.recv() else {
                     return;
                 };
-                let outcome = match reap(&mut child, cancel) {
+                let result = if options.kill_process_tree {
+                    reap_process_group(&mut child, cancel)
+                } else {
+                    reap(&mut child, cancel)
+                };
+                drop(group_master);
+                let outcome = match result {
                     Ok(status) => match status.code() {
                         Some(code) => PtyExitOutcome::Exited { code },
                         None => match status.signal() {
@@ -136,6 +155,9 @@ impl PtySession {
         drop(command);
         drop(pair);
         if let Err(thread_channel::SendError(mut child)) = launch.send(child) {
+            if options.kill_process_tree {
+                let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::Error::other("PTY child reaper exited before startup"));
@@ -229,4 +251,39 @@ fn reap(child: &mut Child, cancel: thread_channel::Receiver<()>) -> io::Result<E
         }
         return child.wait();
     }
+}
+
+fn reap_process_group(
+    child: &mut Child,
+    cancel: thread_channel::Receiver<()>,
+) -> io::Result<ExitStatus> {
+    let group = Pid::from_child(child);
+    let exited = || -> io::Result<bool> {
+        loop {
+            match waitid(
+                WaitId::Pid(group),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            ) {
+                Err(Errno::INTR) => continue,
+                result => return Ok(result?.is_some()),
+            }
+        }
+    };
+    while !exited()? {
+        if !matches!(
+            cancel.recv_timeout(REAP_INTERVAL),
+            Err(thread_channel::RecvTimeoutError::Timeout)
+        ) {
+            let _ = kill_process_group(group, Signal::TERM);
+            let deadline = Instant::now() + AUTH_STOP_GRACE;
+            while !exited()? && Instant::now() < deadline {
+                thread::sleep(REAP_INTERVAL);
+            }
+            break;
+        }
+    }
+    // Keep the group leader unreaped until after signalling so the group ID
+    // cannot have been recycled, including when the leader exits on TERM.
+    let _ = kill_process_group(group, Signal::KILL);
+    child.wait()
 }

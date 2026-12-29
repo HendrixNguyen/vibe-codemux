@@ -128,6 +128,12 @@ impl SpawnContext {
         }
     }
 
+    pub fn can_in_app_sign_in(&self, harness_id: &str) -> bool {
+        self.profiles
+            .get(harness_id)
+            .is_some_and(|profile| profile.available && profile.supports_in_app_login)
+    }
+
     pub fn is_headless_auth_blocked(&self, harness_id: &str, mode: CreateTicketMode) -> bool {
         self.profiles
             .get(harness_id)
@@ -766,6 +772,9 @@ pub fn SpawnTicketModal(
     on_close: EventHandler<()>,
     on_created: EventHandler<String>,
     #[props(default)] auth_action_slot: Option<Element>,
+    #[props(default)] on_sign_in: Option<EventHandler<String>>,
+    #[props(default)] auth_session_busy: bool,
+    #[props(default)] auth_start_error: Option<String>,
 ) -> Element {
     let feedback = SubmissionFeedback {
         state: submission,
@@ -801,6 +810,29 @@ pub fn SpawnTicketModal(
         && (fleet.daemon_connected)()
         && project_revision != 0
         && context.profiles.contains_key(&values.harness_id);
+    let sign_in = on_sign_in.filter(|_| context.can_in_app_sign_in(&values.harness_id));
+    let sign_in_disabled = fields_disabled
+        || !(fleet.daemon_connected)()
+        || project_revision == 0
+        || auth_session_busy;
+    let harness_id = values.harness_id.clone();
+    let guard_action = auth_action_slot.or_else(|| {
+        sign_in.map(|handler| rsx! {
+            SignInButton {
+                id: "spawn-guard-sign-in", class: MODAL_SUBMIT_CLASS, harness_id: harness_id.clone(),
+                disabled: sign_in_disabled, handler,
+            }
+        })
+    });
+    let form_action = matches!(
+        context.harness_auth_readiness(&values.harness_id),
+        AuthReadiness::NotSignedIn | AuthReadiness::Unknown
+    ).then_some(sign_in).flatten().map(|handler| rsx! {
+        SignInButton {
+            id: "spawn-sign-in", class: MODAL_REFRESH_BUTTON_CLASS, harness_id: harness_id.clone(),
+            disabled: sign_in_disabled, handler,
+        }
+    });
     let config_warning = context.config_warning.clone();
     let on_refresh_auth = auth_refresh.use_request(
         target,
@@ -836,13 +868,16 @@ pub fn SpawnTicketModal(
                     SpawnFormFields {
                         draft: form, values, context, on_harness_change: change_harness, on_mode_change: change_mode,
                         disabled: fields_disabled || project_revision == 0,
-                        can_refresh_auth, refreshing_auth, on_refresh_auth,
+                        can_refresh_auth, refreshing_auth, on_refresh_auth, sign_in: form_action,
                     }
                     SpawnStatusBanner {
                         fleet, submission, validation_error, config_warning, harness_warning, cleanup_warning: feedback.cleanup_warning,
-                        auth_warning, auth_action_slot, fields_disabled,
+                        auth_warning, auth_action_slot: guard_action, fields_disabled,
                         on_switch_interactive: move |()| change_mode.call(CreateTicketMode::Interactive),
                         refresh_error: (auth_refresh.error)(),
+                    }
+                    if let Some(error) = auth_start_error {
+                        p { role: "alert", class: FAILED_TEXT, "{error}" }
                     }
                     SpawnModalActions {
                         fleet, submission, submit, on_close, harness_available, project_revision,
@@ -850,6 +885,23 @@ pub fn SpawnTicketModal(
                     }
                 }
             }
+        }
+    }
+}
+
+#[component]
+fn SignInButton(
+    id: &'static str,
+    class: &'static str,
+    harness_id: String,
+    disabled: bool,
+    handler: EventHandler<String>,
+) -> Element {
+    rsx! {
+        button {
+            id, class, r#type: "button", disabled,
+            onclick: move |_| { if !disabled { handler.call(harness_id.clone()); } },
+            "Sign in"
         }
     }
 }
@@ -865,6 +917,7 @@ fn SpawnFormFields(
     can_refresh_auth: bool,
     refreshing_auth: bool,
     on_refresh_auth: EventHandler<()>,
+    sign_in: Option<Element>,
 ) -> Element {
     let mode = if values.mode == CreateTicketMode::Headless {
         "headless"
@@ -887,13 +940,16 @@ fn SpawnFormFields(
                         label { r#for: "spawn-harness", class: "text-zinc-300", "Harness" }
                         AuthReadinessBadge { readiness: context.harness_auth_readiness(&values.harness_id) }
                     }
-                    button {
-                        id: "spawn-refresh-auth",
-                        r#type: "button",
-                        class: "{MODAL_REFRESH_BUTTON_CLASS}",
-                        disabled: !can_refresh_auth || refreshing_auth,
-                        onclick: move |_| on_refresh_auth.call(()),
-                        "{refresh_label}"
+                    div { class: "flex items-center gap-2",
+                        button {
+                            id: "spawn-refresh-auth",
+                            r#type: "button",
+                            class: "{MODAL_REFRESH_BUTTON_CLASS}",
+                            disabled: !can_refresh_auth || refreshing_auth,
+                            onclick: move |_| on_refresh_auth.call(()),
+                            "{refresh_label}"
+                        }
+                        {sign_in}
                     }
                 }
                 select {

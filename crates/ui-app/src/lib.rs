@@ -1,3 +1,5 @@
+mod auth_lifecycle;
+pub mod auth_modal;
 pub mod badges;
 pub mod chrome;
 pub mod clipboard;
@@ -18,6 +20,7 @@ pub mod remove_ticket;
 pub mod shell;
 pub mod spawn_modal;
 pub mod terminal_canvas;
+mod terminal_input;
 pub mod terminal_links;
 pub mod ticket_board;
 pub mod ticket_navigation;

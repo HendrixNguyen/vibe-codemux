@@ -173,6 +173,8 @@ pub fn TopCommandHeader(
     daemon_launch: DaemonLaunchState,
     #[props(default)] daemon_launcher_busy: bool,
     on_start_daemon: Option<EventHandler<()>>,
+    #[props(default)] can_open_harness_setup: bool,
+    #[props(default)] on_open_harness_setup: Option<EventHandler<()>>,
 ) -> Element {
     let button_label = "+ New Ticket";
     let new_ticket_handler = on_new_ticket.filter(|_| connected && can_create);
@@ -196,6 +198,14 @@ pub fn TopCommandHeader(
                     enabled: connected && can_switch,
                     on_open_project,
                     on_select_recent,
+                }
+            }
+            if let Some(open) = on_open_harness_setup {
+                button {
+                    id: "open-harness-setup", r#type: "button", class: START_DAEMON_BUTTON_CLASS,
+                    disabled: !connected || !can_open_harness_setup,
+                    onclick: move |_| { if connected && can_open_harness_setup { open.call(()); } },
+                    "Harness Setup"
                 }
             }
             DaemonConnectionPill { connected, active_worktrees }

@@ -1,0 +1,113 @@
+//! Trusted helper resolution shared by readiness probes and login terminals.
+
+#[cfg(windows)]
+use std::path::PathBuf;
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    io,
+    path::Path,
+};
+
+pub(crate) struct TrustedHelperEnvironment {
+    path: OsString,
+    #[cfg(windows)]
+    pub(crate) shell: PathBuf,
+}
+
+impl TrustedHelperEnvironment {
+    pub(crate) fn new(checkout: &Path) -> io::Result<Self> {
+        let path = env::var_os("PATH");
+        let trusted_dirs = path
+            .as_deref()
+            .into_iter()
+            .flat_map(env::split_paths)
+            .filter(|dir| {
+                dir.is_absolute() && dir.is_dir() && path_outside_checkout(dir, checkout)
+            });
+        let path = env::join_paths(trusted_dirs).map_err(io::Error::other)?;
+        // An empty PATH can re-enable current-directory lookup.
+        if path.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "auth helper search requires an absolute PATH directory outside the checkout",
+            ));
+        }
+        Ok(Self {
+            path,
+            #[cfg(windows)]
+            shell: system_command_interpreter(checkout)?,
+        })
+    }
+
+    pub(crate) fn vars(&self) -> impl IntoIterator<Item = (&'static str, &OsStr)> {
+        let path = self.path.as_os_str();
+        #[cfg(unix)]
+        let vars = [("PATH", path)];
+        #[cfg(windows)]
+        let vars = [
+            ("PATH", path),
+            ("COMSPEC", self.shell.as_os_str()),
+            ("NoDefaultCurrentDirectoryInExePath", OsStr::new("1")),
+        ];
+        vars
+    }
+}
+
+#[cfg(windows)]
+pub(crate) const AUTH_SHIM_ENV: &str = "FLEET_AUTH_SHIM";
+#[cfg(windows)]
+pub(crate) const AUTH_SHIM_ARGS: [&str; 4] = ["/d", "/v:off", "/c", "%FLEET_AUTH_SHIM%"];
+
+#[cfg(windows)]
+pub(crate) fn quoted_batch_shim(executable: &Path) -> Option<OsString> {
+    let ext = executable.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("cmd") && !ext.eq_ignore_ascii_case("bat") {
+        return None;
+    }
+    // Expand the quoted path once with AutoRun and delayed expansion disabled.
+    let mut quoted = OsString::from("\"");
+    quoted.push(executable);
+    quoted.push("\"");
+    Some(quoted)
+}
+
+pub(crate) fn path_outside_checkout(path: &Path, canonical_checkout: &Path) -> bool {
+    // Check the target and every ancestor. A PATH directory in
+    // the checkout is untrusted even if a symlink leads back out of it.
+    path.canonicalize()
+        .is_ok_and(|target| !target.starts_with(canonical_checkout))
+        && path.ancestors().skip(1).all(|dir| {
+            dir.canonicalize()
+                .is_ok_and(|dir| !dir.starts_with(canonical_checkout))
+        })
+}
+
+#[cfg(windows)]
+fn system_command_interpreter(checkout: &Path) -> io::Result<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    // Query the actual System32 directory instead of trusting process environment.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buffer = vec![0; 32_768];
+    // SAFETY: the buffer is writable for the supplied length in UTF-16 units.
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(io::Error::last_os_error());
+    }
+    let system = PathBuf::from(OsString::from_wide(&buffer[..len]));
+    let shell = system.join("cmd.exe");
+    if !shell.is_file()
+        || shell.canonicalize()?.parent() != Some(system.canonicalize()?.as_path())
+        || !path_outside_checkout(&shell, checkout)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "auth command interpreter must be in the system directory outside the checkout",
+        ));
+    }
+    Ok(shell)
+}

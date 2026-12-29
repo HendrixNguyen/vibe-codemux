@@ -6,21 +6,27 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as thread_channel};
 use std::thread;
 use std::time::Duration;
 
-use portable_pty::{Child, MasterPty, native_pty_system};
+use portable_pty::{Child, MasterPty, PtyPair, SlavePty, native_pty_system};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
-use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+};
 
-use super::{PtyCommand, PtyExitEvent, PtyExitOutcome, PtySize, validate_size};
+use super::{PtyCommand, PtyExitEvent, PtyExitOutcome, PtySize, PtySpawnOptions, validate_size};
+
+#[path = "windows/contained.rs"]
+mod contained;
 
 const CHUNK: usize = 4096;
 const OUTPUT_QUEUE: usize = 16;
@@ -30,6 +36,8 @@ const HOME_CURSOR: &[u8] = b"\x1b[1;1R";
 const CURSOR_STARTUP_DEADLINE: Duration = Duration::from_secs(2);
 
 type Reply = oneshot::Sender<io::Result<()>>;
+type PtyReader = Box<dyn Read + Send>;
+type PtyWriter = Box<dyn Write + Send>;
 
 enum WriteRequest {
     Data(Vec<u8>, Reply),
@@ -68,32 +76,108 @@ pub struct PtySession {
     resize_order: Mutex<()>,
 }
 
+enum Process {
+    Ticket(Box<dyn Child + Send + Sync>),
+    Contained(OwnedHandle),
+}
+
+impl Process {
+    fn handle(&self) -> io::Result<HANDLE> {
+        match self {
+            Self::Ticket(child) => child
+                .as_raw_handle()
+                .ok_or_else(|| io::Error::other("ConPTY child has no process handle")),
+            Self::Contained(child) => Ok(child.as_raw_handle()),
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<i32> {
+        match self {
+            Self::Ticket(child) => child.wait().map(|status| status.exit_code() as i32),
+            Self::Contained(child) => {
+                let handle = child.as_raw_handle();
+                let mut code = 0;
+                // SAFETY: the process handle and exit code pointer are live.
+                if unsafe { WaitForSingleObject(handle, u32::MAX) } != WAIT_OBJECT_0
+                    || unsafe { GetExitCodeProcess(handle, &mut code) } == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(code as i32)
+            }
+        }
+    }
+}
+
+enum Console {
+    Ticket(Box<dyn MasterPty + Send>, Option<Box<dyn SlavePty + Send>>),
+    Contained(contained::Console),
+}
+
+impl Console {
+    fn open(size: PtySize, contained: bool) -> io::Result<(Self, PtyReader, PtyWriter)> {
+        if contained {
+            let (console, reader, writer) = contained::Console::open(size)?;
+            return Ok((Self::Contained(console), Box::new(reader), Box::new(writer)));
+        }
+        let PtyPair { master, slave } = native_pty_system()
+            .openpty(size)
+            .map_err(io::Error::other)?;
+        let reader = master.try_clone_reader().map_err(io::Error::other)?;
+        let writer = master.take_writer().map_err(io::Error::other)?;
+        Ok((Self::Ticket(master, Some(slave)), reader, writer))
+    }
+
+    fn spawn(&mut self, command: PtyCommand) -> io::Result<(Process, Option<OwnedHandle>)> {
+        match self {
+            Self::Ticket(_, slave) => {
+                let slave = slave.take().expect("unused ConPTY slave");
+                let child = slave.spawn_command(command).map_err(io::Error::other)?;
+                Ok((Process::Ticket(child), None))
+            }
+            Self::Contained(console) => {
+                let (child, job) = console.spawn(&command)?;
+                Ok((Process::Contained(child), Some(job)))
+            }
+        }
+    }
+
+    fn resize(&self, size: PtySize) -> io::Result<()> {
+        match self {
+            Self::Ticket(master, _) => master.resize(size).map_err(io::Error::other),
+            Self::Contained(console) => console.resize(size),
+        }
+    }
+}
+
 struct Running {
-    child: Box<dyn Child + Send + Sync>,
-    master: Box<dyn MasterPty + Send>,
+    child: Process,
+    master: Console,
+    job: Option<OwnedHandle>,
 }
 
 impl PtySession {
     /// Starts a native executable with its configured argv in a ConPTY.
     /// Startup is synchronous; stream methods never block a Tokio worker.
-    pub fn spawn(
+    pub fn spawn_with_options(
         ticket_id: impl Into<String>,
         mut command: PtyCommand,
         size: PtySize,
         exits: mpsc::UnboundedSender<PtyExitEvent>,
+        options: PtySpawnOptions,
     ) -> io::Result<Self> {
         validate_size(size)?;
         let ticket_id = ticket_id.into();
-        command.env("FLEET_TICKET_ID", &ticket_id);
+        if options.set_fleet_ticket_env {
+            command.env("FLEET_TICKET_ID", &ticket_id);
+        } else {
+            command.env_remove("FLEET_TICKET_ID");
+        }
         if command.get_env("TERM").is_none_or(|term| term.is_empty()) {
             command.env("TERM", "xterm-256color");
         }
         let _cwd_guard = lock_working_directory(&mut command)?;
-        let pair = native_pty_system()
-            .openpty(size)
-            .map_err(io::Error::other)?;
-        let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
-        let writer = pair.master.take_writer().map_err(io::Error::other)?;
+        let (mut master, reader, writer) = Console::open(size, options.kill_process_tree)?;
         let (output, incoming) = mpsc::channel(OUTPUT_QUEUE);
         let (writes, requests) = mpsc::channel(1);
         let (controls, control) = thread_channel::channel();
@@ -121,7 +205,8 @@ impl PtySession {
                     return;
                 };
                 let (result, cancelled) = supervise(&mut running, &control);
-                let Running { child, master } = running;
+                let Running { child, master, job } = running;
+                let result = job.map_or(Ok(()), contained::stop_job).and(result);
                 finish_supervisor(
                     event_ticket_id,
                     result,
@@ -134,16 +219,12 @@ impl PtySession {
                 );
             })?;
 
-        let child = pair
-            .slave
-            .spawn_command(command)
-            .map_err(io::Error::other)?;
-        drop(pair.slave);
-        if let Err(thread_channel::SendError(mut running)) = launch.send(Running {
-            child,
-            master: pair.master,
-        }) {
-            let _ = terminate(&mut *running.child);
+        let (child, job) = master.spawn(command)?;
+        if let Err(thread_channel::SendError(mut running)) =
+            launch.send(Running { child, master, job })
+        {
+            drop(running.job.take());
+            let _ = terminate(&mut running.child);
             return Err(io::Error::other("ConPTY supervisor exited before startup"));
         }
         Ok(Self {
@@ -246,7 +327,7 @@ fn dos_working_directory(canonical: &Path) -> Option<PathBuf> {
 }
 
 fn drain_output(
-    mut reader: Box<dyn Read + Send>,
+    mut reader: PtyReader,
     sender: mpsc::Sender<io::Result<Vec<u8>>>,
     startup: thread_channel::SyncSender<bool>,
 ) {
@@ -306,7 +387,7 @@ fn take_startup_query(
 }
 
 fn pump_input(
-    mut writer: Box<dyn Write + Send>,
+    mut writer: PtyWriter,
     mut requests: mpsc::Receiver<WriteRequest>,
     cursor_query: thread_channel::Receiver<bool>,
     closed: Arc<AtomicBool>,
@@ -343,18 +424,29 @@ fn supervise(
     control: &thread_channel::Receiver<ResizeRequest>,
 ) -> (io::Result<i32>, bool) {
     loop {
-        match completed(&mut *running.child) {
+        match completed(&mut running.child) {
             Ok(Some(code)) => return (Ok(code), false),
             Err(error) => return (Err(error), false),
             Ok(None) => {}
         }
         match control.recv_timeout(EXIT_POLL) {
             Ok(ResizeRequest(size, reply)) if !reply.is_closed() => {
-                let _ = reply.send(running.master.resize(size).map_err(io::Error::other));
+                let _ = reply.send(running.master.resize(size));
             }
             Ok(_) | Err(thread_channel::RecvTimeoutError::Timeout) => (),
             Err(thread_channel::RecvTimeoutError::Disconnected) => {
-                return (terminate(&mut *running.child), true);
+                let result = if let Some(job) = running.job.take() {
+                    match contained::stop_job(job) {
+                        Ok(()) => running.child.wait(),
+                        Err(error) => {
+                            let _ = terminate(&mut running.child);
+                            Err(error)
+                        }
+                    }
+                } else {
+                    terminate(&mut running.child)
+                };
+                return (result, true);
             }
         }
     }
@@ -397,33 +489,26 @@ fn finish_supervisor<C, M>(
     drop(master);
 }
 
-fn process_handle(child: &dyn Child) -> io::Result<HANDLE> {
-    child
-        .as_raw_handle()
-        .ok_or_else(|| io::Error::other("ConPTY child has no process handle"))
-}
-
-fn completed(child: &mut dyn Child) -> io::Result<Option<i32>> {
-    // SAFETY: the Child owns this process handle throughout the call.
-    match unsafe { WaitForSingleObject(process_handle(child)?, 0) } {
-        // Wait for the signalled handle, not GetExitCodeProcess's 259 sentinel:
-        // 259 is also a legitimate application exit code.
-        WAIT_OBJECT_0 => child.wait().map(|status| Some(status.exit_code() as i32)),
+fn completed(child: &mut Process) -> io::Result<Option<i32>> {
+    // SAFETY: the child owns this process handle throughout the call.
+    match unsafe { WaitForSingleObject(child.handle()?, 0) } {
+        // 259 is a legitimate application exit code, so poll the process handle.
+        WAIT_OBJECT_0 => child.wait().map(Some),
         WAIT_TIMEOUT => Ok(None),
         _ => Err(io::Error::last_os_error()),
     }
 }
 
-fn terminate(child: &mut dyn Child) -> io::Result<i32> {
+fn terminate(child: &mut Process) -> io::Result<i32> {
     if let Some(code) = completed(child)? {
         return Ok(code);
     }
     // SAFETY: the supervisor holds the owned child and targets only that handle.
-    if unsafe { TerminateProcess(process_handle(child)?, 1) } == 0 {
+    if unsafe { TerminateProcess(child.handle()?, 1) } == 0 {
         let error = io::Error::last_os_error();
         return completed(child)?.ok_or(error);
     }
-    child.wait().map(|status| status.exit_code() as i32)
+    child.wait()
 }
 
 #[cfg(test)]

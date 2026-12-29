@@ -223,7 +223,12 @@ async fn exchange(
             ControlReply::Error { code } => {
                 Err(io::Error::other(format!("daemon rejected hook: {code:?}")))
             }
-            _ => Err(invalid("unexpected hook reply")),
+            ControlReply::RemoveInspection { .. }
+            | ControlReply::RemoveResult { .. }
+            | ControlReply::AuthSessionStarted { .. } => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected daemon reply",
+            )),
         };
     }
 }

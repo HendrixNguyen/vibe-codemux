@@ -88,7 +88,13 @@ fn interpret_selection_reply(
         Ok(ControlReply::Error { code }) => Err(SelectProjectError::Rejected(code)),
         Err(CommandError::InvalidRequest) => Err(SelectProjectError::InvalidPath),
         Err(CommandError::ConnectFailed) => Err(SelectProjectError::ConnectFailed),
-        Ok(_) | Err(CommandError::ReplyLost) => Err(SelectProjectError::ReplyLost),
+        Ok(
+            ControlReply::Ok { .. }
+            | ControlReply::RemoveInspection { .. }
+            | ControlReply::RemoveResult { .. }
+            | ControlReply::AuthSessionStarted { .. },
+        )
+        | Err(CommandError::ReplyLost) => Err(SelectProjectError::ReplyLost),
     }
 }
 

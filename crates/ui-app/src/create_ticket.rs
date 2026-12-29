@@ -117,7 +117,10 @@ fn interpret_ticket_reply(
         } if !ticket_id.is_empty() => Ok(CreateTicketOutcome::Created { ticket_id }),
 
         ControlReply::Error { code } => Err(CreateTicketError::Rejected(code)),
-        _ => Err(reply_lost()),
+        ControlReply::Ok { .. }
+        | ControlReply::RemoveInspection { .. }
+        | ControlReply::RemoveResult { .. }
+        | ControlReply::AuthSessionStarted { .. } => Err(reply_lost()),
     }
 }
 
@@ -162,7 +165,13 @@ fn interpret_refresh_reply(result: Result<ControlReply, CommandError>) -> Result
         Ok(ControlReply::Ok { ticket_id: None }) => Ok(()),
         Ok(ControlReply::Error { code }) => Err(code),
         Err(CommandError::InvalidRequest) => Err(RequestError::InvalidRequest),
-        Ok(_) | Err(_) => Err(RequestError::SessionIo),
+        Ok(
+            ControlReply::Ok { .. }
+            | ControlReply::RemoveInspection { .. }
+            | ControlReply::RemoveResult { .. }
+            | ControlReply::AuthSessionStarted { .. },
+        )
+        | Err(_) => Err(RequestError::SessionIo),
     }
 }
 

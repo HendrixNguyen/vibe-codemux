@@ -4,7 +4,9 @@ pub mod admission;
 pub mod artifact_writer;
 #[cfg(any(unix, windows))]
 mod atomic_json;
+mod auth_launch;
 pub mod auth_probe;
+pub mod auth_terminal;
 #[cfg(any(unix, windows))]
 pub mod dependency_reuse;
 pub mod diff_watcher;

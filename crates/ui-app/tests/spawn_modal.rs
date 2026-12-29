@@ -306,8 +306,13 @@ fn component_root<'a>(dom: &'a VirtualDom, node: &VNode, name: &str) -> Option<&
         .iter()
         .enumerate()
         .find_map(|(index, dynamic)| match dynamic {
-            DynamicNode::Component(component) if component.name.ends_with(name) => {
-                Some(component.mounted_scope(index, node, dom)?.root_node())
+            DynamicNode::Component(component) => {
+                let root = component.mounted_scope(index, node, dom)?.root_node();
+                if component.name.ends_with(name) {
+                    Some(root)
+                } else {
+                    component_root(dom, root, name)
+                }
             }
             DynamicNode::Fragment(nodes) => nodes
                 .iter()

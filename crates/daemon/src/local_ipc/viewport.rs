@@ -54,7 +54,7 @@ pub struct ViewportInput(Arc<Ticket>);
 
 struct Ticket {
     state: Mutex<TicketState>,
-    revision: watch::Sender<()>,
+    revision: watch::Sender<bool>,
     retired: watch::Sender<bool>,
 }
 
@@ -109,7 +109,7 @@ impl ViewportRegistry {
                         encoded: [None, None],
                         retired: false,
                     }),
-                    revision: watch::channel(()).0,
+                    revision: watch::channel(false).0,
                     retired: watch::channel(false).0,
                 }));
                 entry.insert(input.clone());
@@ -123,18 +123,47 @@ impl ViewportRegistry {
     /// existing streams are cancelled, but bytes already written cannot be recalled.
     pub fn retire(&self, ticket_id: &str, input: &ViewportInput) -> io::Result<bool> {
         let mut tickets = lock(&self.tickets)?;
-        if !tickets
-            .get(ticket_id)
-            .is_some_and(|current| Arc::ptr_eq(&current.0, &input.0))
-        {
+        if !matches_registration(&tickets, ticket_id, input) {
             return Ok(false);
         }
-        let mut state = lock(&input.0.state)?;
-        state.retired = true;
+        lock(&input.0.state)?.retired = true;
         input.0.retired.send_replace(true);
         tickets.remove(ticket_id);
         Ok(true)
     }
+
+    /// Seal the final snapshot, then give already subscribed writers one deadline
+    /// to send it and close. New subscriptions cannot attach during the drain.
+    pub(crate) async fn finish(&self, id: &str, input: &ViewportInput) -> io::Result<bool> {
+        {
+            let tickets = lock(&self.tickets)?;
+            if !matches_registration(&tickets, id, input) {
+                return Ok(false);
+            }
+            let mut state = lock(&input.0.state)?;
+            state.retired = true;
+            input.0.revision.send_replace(true);
+        }
+        let _ = timeout(WRITE_DEADLINE, input.0.revision.closed()).await;
+        self.retire(id, input)
+    }
+
+    fn subscribe(&self, id: &str) -> io::Result<Option<(ViewportInput, watch::Receiver<bool>)>> {
+        Ok(lock(&self.tickets)?
+            .get(id)
+            .filter(|input| !*input.0.revision.borrow())
+            .map(|input| (input.clone(), input.0.revision.subscribe())))
+    }
+}
+
+fn matches_registration(
+    tickets: &HashMap<String, ViewportInput>,
+    id: &str,
+    input: &ViewportInput,
+) -> bool {
+    tickets
+        .get(id)
+        .is_some_and(|current| Arc::ptr_eq(&current.0, &input.0))
 }
 
 impl ViewportInput {
@@ -169,18 +198,24 @@ impl ViewportInput {
 
     fn mark_changed(&self, state: &mut TicketState) {
         state.encoded = [None, None];
-        self.0.revision.send_modify(|()| {});
+        self.0.revision.send_modify(|_| {});
     }
 
-    fn latest_frame(&self, revision: &mut watch::Receiver<()>, links: bool) -> io::Result<Bytes> {
+    fn latest_frame(
+        &self,
+        revision: &mut watch::Receiver<bool>,
+        links: bool,
+    ) -> io::Result<(Bytes, bool)> {
         // Read the state and mark its notification seen under the same lock
         // used by the producer, so an update arriving during a write stays pending.
         let mut state = lock(&self.0.state)?;
-        ensure_active(&state)?;
-        drop(revision.borrow_and_update());
+        let final_frame = *revision.borrow_and_update();
+        if !final_frame {
+            ensure_active(&state)?;
+        }
         let variant = usize::from(links);
         if let Some(frame) = &state.encoded[variant] {
-            return Ok(frame.clone());
+            return Ok((frame.clone(), final_frame));
         }
         let mut encoded = BytesMut::new();
         let mut codec = ViewportCodec::default();
@@ -188,7 +223,7 @@ impl ViewportInput {
         codec.encode(snapshot, &mut encoded)?;
         let frame = encoded.freeze();
         state.encoded[variant] = Some(frame.clone());
-        Ok(frame)
+        Ok((frame, final_frame))
     }
 }
 
@@ -247,6 +282,7 @@ async fn serve_client(mut client: Client, registry: ViewportRegistry) {
     let Ok(Ok((id, links))) = timeout(HANDSHAKE_DEADLINE, read_ticket(&mut reader)).await else {
         return;
     };
+    let subscription = registry.subscribe(&id);
     if links
         && !matches!(
             timeout(WRITE_DEADLINE, writer.write_u8(VIEWPORT_LINKS_CAPABILITY)).await,
@@ -255,20 +291,21 @@ async fn serve_client(mut client: Client, registry: ViewportRegistry) {
     {
         return;
     }
-    let Ok(Some(ticket)) = lock(&registry.tickets).map(|tickets| tickets.get(&id).cloned()) else {
+    let Ok(Some((ticket, revision))) = subscription else {
         return;
     };
     // Give EOF or additional inbound bytes priority over frame rendering.
     tokio::select! {
         biased;
         _ = reader.read_u8() => {}
-        _ = send_frames(&mut writer, ticket, links) => {}
+        _ = send_frames(&mut writer, ticket, revision, links) => {}
     }
 }
 
 async fn send_frames(
     writer: &mut (impl AsyncWrite + Unpin),
     ticket: ViewportInput,
+    revision: watch::Receiver<bool>,
     links: bool,
 ) -> io::Result<()> {
     let mut retired = ticket.0.retired.subscribe();
@@ -278,7 +315,7 @@ async fn send_frames(
     tokio::select! {
         biased;
         _ = retired.changed() => Ok(()),
-        result = send_active_frames(writer, ticket.clone(), links) => {
+        result = send_active_frames(writer, &ticket, revision, links) => {
             if *retired.borrow() { Ok(()) } else { result }
         }
     }
@@ -286,18 +323,21 @@ async fn send_frames(
 
 async fn send_active_frames(
     writer: &mut (impl AsyncWrite + Unpin),
-    ticket: ViewportInput,
+    ticket: &ViewportInput,
+    mut revision: watch::Receiver<bool>,
     links: bool,
 ) -> io::Result<()> {
-    let mut revision = ticket.0.revision.subscribe();
     let mut pacing = FramePacing::default();
     loop {
         while let Some(deadline) = pacing.wait_until(Instant::now()) {
             sleep_until(deadline.into()).await;
         }
 
-        let frame = ticket.latest_frame(&mut revision, links)?;
+        let (frame, final_frame) = ticket.latest_frame(&mut revision, links)?;
         timeout(WRITE_DEADLINE, writer.write_all(&frame)).await??;
+        if final_frame {
+            return Ok(());
+        }
         // Anchor each deadline to the completed write, including backpressure.
         pacing.sent_at(Instant::now());
         revision.changed().await.map_err(io::Error::other)?;
@@ -316,7 +356,7 @@ mod retirement_tests {
         let mut revision = input.0.revision.subscribe();
         input.feed(b"A").unwrap();
         for links in [false, true] {
-            let frame = input.latest_frame(&mut revision, links).unwrap();
+            let (frame, _) = input.latest_frame(&mut revision, links).unwrap();
             let legacy = [
                 0, 0, 0, 19, // AFM-4 prefix
                 0, 1, 0, 0, 0, 1, // cursor and row count
@@ -327,7 +367,7 @@ mod retirement_tests {
 
         input.feed(b"\r\x1b[4m\x1b[?25lA").unwrap();
         for links in [false, true] {
-            let frame = input.latest_frame(&mut revision, links).unwrap();
+            let (frame, _) = input.latest_frame(&mut revision, links).unwrap();
             // The previous decoder accepts only the hidden-cursor header bit
             // and the original style bits in underline-capable frames.
             let legacy_extended = [
@@ -346,8 +386,8 @@ mod retirement_tests {
         let weak = Arc::downgrade(&old.0);
         let (mut reader, mut writer) = tokio::io::duplex(4096);
         let task = tokio::spawn({
-            let old = old.clone();
-            async move { send_frames(&mut writer, old, false).await }
+            let (old, revision) = registry.subscribe("ticket").unwrap().unwrap();
+            async move { send_frames(&mut writer, old, revision, false).await }
         });
         let mut initial = [0; 16];
         reader.read_exact(&mut initial).await.unwrap();
@@ -358,7 +398,7 @@ mod retirement_tests {
         assert!(old.resize(3, 3).is_err());
         new.feed(b"new").unwrap();
         let mut revision = new.0.revision.subscribe();
-        let frame = new.latest_frame(&mut revision, false).unwrap();
+        let (frame, _) = new.latest_frame(&mut revision, false).unwrap();
         assert!(!frame.windows(3).any(|w| w == b"old"));
         assert!(!frame.windows(5).any(|w| w == b"stale"));
         timeout(Duration::from_secs(1), task)
@@ -372,13 +412,36 @@ mod retirement_tests {
     }
 
     #[tokio::test]
+    async fn finishing_an_auth_viewport_bounds_the_drain() {
+        let registry = ViewportRegistry::default();
+        let id = "auth:1";
+        let input = registry.register(id, 24, 80).unwrap();
+        let (subscribed, revision) = registry.subscribe(id).unwrap().unwrap();
+        let (_reader, mut writer) = tokio::io::duplex(1);
+        let client =
+            tokio::spawn(async move { send_frames(&mut writer, subscribed, revision, true).await });
+        let finish = registry.finish(id, &input);
+        tokio::pin!(finish);
+        tokio::select! {
+            biased;
+            result = &mut finish => panic!("non-reading client unexpectedly drained: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(registry.subscribe(id).unwrap().is_none());
+        assert!(input.feed(b"late").is_err());
+        assert!(timeout(WRITE_DEADLINE * 2, finish).await.unwrap().unwrap());
+        let _ = timeout(WRITE_DEADLINE, client).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn non_reading_writer_times_out() {
         let registry = ViewportRegistry::default();
-        let input = registry.register("ticket", 24, 80).unwrap();
+        registry.register("ticket", 24, 80).unwrap();
+        let (input, revision) = registry.subscribe("ticket").unwrap().unwrap();
         let (_reader, mut writer) = tokio::io::duplex(1);
         let result = timeout(
             WRITE_DEADLINE + Duration::from_secs(2),
-            send_frames(&mut writer, input, false),
+            send_frames(&mut writer, input, revision, false),
         )
         .await
         .unwrap();

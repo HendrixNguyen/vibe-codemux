@@ -62,6 +62,7 @@ fn harness(binary: &Path) -> ProjectHarness {
         available: true,
         supports_headless: true,
         auth_readiness: Unknown,
+        supports_in_app_login: false,
     }
 }
 
@@ -72,7 +73,7 @@ fn probe_specs_are_allowlisted_and_never_export_secrets() {
         ("claude-code", Some(["auth", "status"])),
         ("opencode", Some(["auth", "list"])),
         ("kilo-code", Some(["auth", "list"])),
-        ("gemini-cli", None),
+        ("gemini-cli", Some(["login", "--status"])),
         ("aider", None),
     ] {
         assert_eq!(
@@ -151,7 +152,7 @@ fn classifiers_cover_all_builtin_harnesses_and_fallbacks() {
             "could not load providers",
             Unknown,
         ),
-        ("gemini-cli", Some(0), "Logged in", "", Unknown),
+        ("gemini-cli", Some(0), "Logged in", "", Ready),
         ("custom", Some(0), "Logged in", "", Unknown),
     ] {
         assert_eq!(
@@ -400,20 +401,32 @@ exit /b 0
         ("opencode".into(), harness(&absent_auth)),
         ("claude-code".into(), harness(&fails)),
         ("kilo-code".into(), harness(&root.join("missing.exe"))),
-        ("gemini-cli".into(), harness(&never_run)),
+        ("gemini-cli".into(), harness(&fails)),
         ("custom".into(), harness(&never_run)),
     ]);
     let updates = fixture_probe().project(&harnesses, root, None).await;
     assert_eq!(
         updates,
-        BTreeMap::from([
-            ("codex".into(), (true, Ready)),
-            ("opencode".into(), (true, NotSignedIn)),
-            ("claude-code".into(), (true, Unknown)),
-            ("kilo-code".into(), (false, NotInstalled)),
-            ("gemini-cli".into(), (true, Unknown)),
-            ("custom".into(), (true, Unknown)),
-        ])
+        [
+            ("codex", true, Ready, true),
+            ("opencode", true, NotSignedIn, true),
+            ("claude-code", true, Unknown, true),
+            ("kilo-code", false, NotInstalled, false),
+            ("gemini-cli", true, Unknown, true),
+            ("custom", true, Unknown, false),
+        ]
+        .into_iter()
+        .map(|(id, available, auth_readiness, supports_in_app_login)| {
+            (
+                id.into(),
+                AuthProbeUpdate {
+                    available,
+                    auth_readiness,
+                    supports_in_app_login,
+                },
+            )
+        })
+        .collect()
     );
     assert!(!root.join("unexpected").exists());
 
@@ -519,7 +532,11 @@ async fn slow_probes_share_one_deadline() {
     let updates = fixture_probe().project(&harnesses, root, None).await;
     let elapsed = start.elapsed();
     assert_eq!(updates.len(), harnesses.len());
-    assert!(updates.values().all(|update| *update == (true, Unknown)));
+    assert!(
+        updates
+            .values()
+            .all(|update| update.available && update.auth_readiness == Unknown)
+    );
     for id in updates.keys() {
         assert!(root.join(format!("{id}-started")).exists(), "{id}");
     }
@@ -541,7 +558,14 @@ async fn automatic_probe_rejects_configured_replacement_even_with_the_vendor_nam
     }
     .project(&harnesses, root, None)
     .await;
-    assert_eq!(updates["codex"], (true, Unknown));
+    assert_eq!(
+        updates["codex"],
+        AuthProbeUpdate {
+            available: true,
+            auth_readiness: Unknown,
+            supports_in_app_login: false
+        }
+    );
     assert!(!root.join("unexpected").exists());
 }
 
@@ -628,9 +652,30 @@ async fn stalled_resolution_preserves_other_harness_results() {
     let updates = runner.project(&harnesses, root, None).await;
     release.send(()).unwrap();
     assert!(entered.load(std::sync::atomic::Ordering::Acquire));
-    assert_eq!(updates["codex"], (true, Unknown));
-    assert_eq!(updates["kilo-code"], (false, NotInstalled));
-    assert_eq!(updates["opencode"], (true, NotSignedIn));
+    assert_eq!(
+        updates["codex"],
+        AuthProbeUpdate {
+            available: true,
+            auth_readiness: Unknown,
+            supports_in_app_login: false
+        }
+    );
+    assert_eq!(
+        updates["kilo-code"],
+        AuthProbeUpdate {
+            available: false,
+            auth_readiness: NotInstalled,
+            supports_in_app_login: false
+        }
+    );
+    assert_eq!(
+        updates["opencode"],
+        AuthProbeUpdate {
+            available: true,
+            auth_readiness: NotSignedIn,
+            supports_in_app_login: true
+        }
+    );
     assert!(start.elapsed() < TEST_PROBE_TIMEOUT * 3);
     assert!(!root.join("unexpected").exists());
 }
@@ -668,5 +713,35 @@ async fn probe_output_secrets_never_leak_into_protocol_payloads() {
         for secret in secrets.split_whitespace() {
             assert!(!json.contains(secret));
         }
+    }
+}
+
+#[test]
+fn tc_114_02_login_commands_and_gemini_status_are_allowlisted() {
+    for (harness, binary, args) in [
+        ("codex", "codex", &["login"][..]),
+        ("claude-code", "claude", &["auth", "login"]),
+        ("gemini-cli", "agy", &["login", "--no-browser"]),
+        ("opencode", "opencode", &["auth", "login"]),
+        ("kilo-code", "kilo", &["auth", "login"]),
+    ] {
+        assert_eq!(login_spec(harness), Some(LoginSpec { binary, args }));
+    }
+    assert_eq!(login_spec("aider"), None);
+    for (exit, text, expected) in [
+        (Some(0), "", Ready),
+        (Some(0), "Not logged in", NotSignedIn),
+        (Some(1), "Not signed in", NotSignedIn),
+        (Some(1), "unknown option --status", Unknown),
+        (Some(1), "Usage: agy login", Unknown),
+        (Some(1), "Unexpected error", Unknown),
+        (Some(1), "\x1b[", Unknown),
+        (Some(1), "knot logged in", Unknown),
+        (None, "Not signed in", Unknown),
+    ] {
+        assert_eq!(
+            classify_probe_output("gemini-cli", exit, "", text),
+            expected
+        );
     }
 }

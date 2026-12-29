@@ -161,7 +161,12 @@ fn interpret_triage_reply(
         Ok(ControlReply::Error { code }) => Err(TriageActionError::Rejected(code)),
         Err(CommandError::InvalidRequest) => Err(TriageActionError::InvalidRequest),
         Err(CommandError::ConnectFailed) => Err(TriageActionError::ConnectFailed),
-        Ok(_) | Err(CommandError::ReplyLost) => Err(TriageActionError::ReplyLost),
+        Ok(
+            ControlReply::RemoveInspection { .. }
+            | ControlReply::RemoveResult { .. }
+            | ControlReply::AuthSessionStarted { .. },
+        )
+        | Err(CommandError::ReplyLost) => Err(TriageActionError::ReplyLost),
     }
 }
 

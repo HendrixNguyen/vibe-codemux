@@ -295,6 +295,7 @@ fn selection_request_replies_and_project_snapshots_round_trip_in_v1() {
                         available: true,
                         supports_headless: true,
                         auth_readiness: AuthReadiness::Unknown,
+                        supports_in_app_login: false,
                     },
                 )]
                 .into(),
@@ -487,5 +488,93 @@ fn tc_111_01_ticket_removal_wire_tags_and_default_force() {
                 "inspection": summary, "warnings": [], "guidance": null
             }
         }),
+    );
+}
+
+#[test]
+fn tc_114_01_ephemeral_auth_is_additive_v1() {
+    use core_protocol::{AuthSessionInfo, AuthSessionState};
+
+    let id = || "auth:1".to_owned();
+    for (request, wire) in [
+        (
+            ClientRequest::StartAuthSession {
+                harness_id: "codex".into(),
+            },
+            json!({"protocol_version":1,"request":"start_auth_session","harness_id":"codex"}),
+        ),
+        (
+            ClientRequest::StopAuthSession { session_id: id() },
+            json!({"protocol_version":1,"request":"stop_auth_session","session_id":"auth:1"}),
+        ),
+        (
+            ClientRequest::AuthPtyInputBytes {
+                session_id: id(),
+                raw_bytes: vec![27],
+            },
+            json!({"protocol_version":1,"request":"auth_pty_input_bytes","session_id":"auth:1","raw_bytes":[27]}),
+        ),
+        (
+            ClientRequest::AuthPtyResize {
+                session_id: id(),
+                rows: 24,
+                cols: 80,
+            },
+            json!({"protocol_version":1,"request":"auth_pty_resize","session_id":"auth:1","rows":24,"cols":80}),
+        ),
+    ] {
+        assert_message(request, wire);
+    }
+
+    for (state, wire) in [
+        (AuthSessionState::Running, json!({"status":"running"})),
+        (
+            AuthSessionState::Exited { exit_code: Some(0) },
+            json!({"status":"exited","exit_code":0}),
+        ),
+        (
+            AuthSessionState::Exited { exit_code: None },
+            json!({"status":"exited"}),
+        ),
+    ] {
+        let session = AuthSessionInfo {
+            session_id: id(),
+            harness_id: "codex".into(),
+            state,
+        };
+        let session_wire = json!({"session_id":"auth:1","harness_id":"codex","state":wire});
+        if session.state == AuthSessionState::Running {
+            let reply = ControlReply::AuthSessionStarted {
+                session: session.clone(),
+            };
+            let reply_wire = json!({"response":"auth_session_started","session":session_wire});
+            assert_eq!(serde_json::to_value(&reply).unwrap(), reply_wire);
+            assert_eq!(
+                serde_json::from_value::<ControlReply>(reply_wire).unwrap(),
+                reply
+            );
+        }
+        assert_message(
+            ServerEvent::AuthSessionUpdated {
+                session: Some(session),
+            },
+            json!({"protocol_version":1,"event":"auth_session_updated","session":session_wire}),
+        );
+    }
+    assert_message(
+        ServerEvent::AuthSessionUpdated { session: None },
+        json!({"protocol_version":1,"event":"auth_session_updated","session":null}),
+    );
+
+    let mut legacy = json!({"binary":"codex","available":true,"supports_headless":true});
+    let mut harness = serde_json::from_value::<ProjectHarness>(legacy.clone()).unwrap();
+    assert!(!harness.supports_in_app_login);
+    assert_eq!(serde_json::to_value(&harness).unwrap(), legacy);
+    harness.supports_in_app_login = true;
+    legacy["supports_in_app_login"] = json!(true);
+    assert_eq!(serde_json::to_value(&harness).unwrap(), legacy);
+    assert_eq!(
+        serde_json::from_value::<ProjectHarness>(legacy).unwrap(),
+        harness
     );
 }

@@ -13,6 +13,12 @@ Each record is one compact UTF-8 [AFM-3 JSON envelope](../../crates/core-protoco
 
 The server allows 32 active clients and retains a shared queue of 32 events. A client that falls behind the queue or cannot complete a frame write within one second is disconnected. These limits keep publisher progress independent of client I/O.
 
+## Ephemeral auth terminal (AFM-114)
+
+Protocol v1 includes four auth commands. `StartAuthSession` takes a harness ID and replies with `AuthSessionStarted`, including the session ID, harness ID, and running state. `StopAuthSession` takes that session ID and waits for teardown before replying. An `Exited` event can arrive before the stop reply, which returns `SessionIo` if the daemon could not confirm cleanup. `AuthPtyInputBytes` and `AuthPtyResize` send terminal bytes and grid dimensions to the same session. Auth commands use the existing `RequestError` codes.
+
+`AuthSessionUpdated` broadcasts running and exited states. A late subscriber receives a running session after the worktree count and project snapshot, before any ticket snapshots. Exited sessions are broadcast to live subscribers only. The separate viewport endpoint accepts the returned `auth:<seq>` ID with the existing link capability. At exit it stops accepting subscriptions for that ID and gives existing subscribers a bounded opportunity to receive the final snapshot before retirement. See [AFM-114 ephemeral auth terminal](afm-114-ephemeral-auth-terminal.md) for the launch and cleanup contract.
+
 ## Run the fixture
 
 ```sh
