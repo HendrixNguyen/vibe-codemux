@@ -15,19 +15,21 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::INVALID_HANDLE_VALUE,
+    Foundation::{ERROR_MORE_DATA, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
         Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
         JobObjects::{
             AssignProcessToJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-            JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicAccountingInformation,
+            JobObjectBasicProcessIdList, QueryInformationJobObject, TerminateJobObject,
         },
         Threading::{
             CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-            STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, PROCESS_SYNCHRONIZE,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+            WaitForSingleObject,
         },
     },
 };
@@ -161,17 +163,105 @@ impl Drop for Console {
 }
 
 pub(super) fn stop_job(job: OwnedHandle, deadline: Duration) -> io::Result<()> {
+    let end = Instant::now() + deadline;
+    // Snapshot live process handles before TerminateJobObject so we also wait
+    // for every process kernel object to signal WAIT_OBJECT_0 after
+    // ActiveProcesses drops to 0.
+    let handles = snapshot_job_processes(&job)?;
     // SAFETY: the supervisor owns the live job and keeps it open until
     // all processes in the job have exited or the deadline expires.
     if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    let remaining = end.saturating_duration_since(Instant::now());
     drain_active_processes(
-        deadline,
+        remaining,
         JOB_DRAIN_POLL,
         || active_job_processes(&job),
         thread::sleep,
-    )
+    )?;
+    wait_for_process_handles(&handles, end)
+}
+
+fn snapshot_job_processes(job: &OwnedHandle) -> io::Result<Vec<OwnedHandle>> {
+    let list_offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+    let pid_start = list_offset / size_of::<usize>();
+    let mut capacity = 64usize;
+    for _ in 0..8 {
+        let mut buffer = vec![0usize; pid_start + capacity];
+        let byte_len = (buffer.len() * size_of::<usize>()) as u32;
+        let mut returned = 0u32;
+        // SAFETY: buffer is usize-aligned and sized for JOBOBJECT_BASIC_PROCESS_ID_LIST
+        // plus `capacity` trailing process IDs.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr().cast(),
+                byte_len,
+                &raw mut returned,
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
+                // SAFETY: header is initialized when ERROR_MORE_DATA is returned.
+                let assigned = unsafe {
+                    buffer
+                        .as_ptr()
+                        .cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+                        .read()
+                        .NumberOfAssignedProcesses
+                } as usize;
+                capacity = capacity.saturating_mul(2).max(assigned.saturating_add(16));
+                continue;
+            }
+            return Err(error);
+        }
+        // SAFETY: QueryInformationJobObject succeeded and filled the header and ID list.
+        let header = unsafe {
+            buffer
+                .as_ptr()
+                .cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+                .read()
+        };
+        let in_list = (header.NumberOfProcessIdsInList as usize).min(capacity);
+        let mut handles = Vec::with_capacity(in_list);
+        for &pid in &buffer[pid_start..pid_start + in_list] {
+            let Ok(pid) = u32::try_from(pid) else {
+                continue;
+            };
+            // SAFETY: OpenProcess returns null if the process already exited, or an owned handle.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            if !handle.is_null() {
+                // SAFETY: non-null handle is uniquely owned here.
+                handles.push(unsafe { OwnedHandle::from_raw_handle(handle) });
+            }
+        }
+        return Ok(handles);
+    }
+    Err(io::Error::other(
+        "Windows job process list kept growing while stopping",
+    ))
+}
+
+fn wait_for_process_handles(handles: &[OwnedHandle], end: Instant) -> io::Result<()> {
+    for handle in handles {
+        let remaining = end.saturating_duration_since(Instant::now());
+        let timeout_ms = remaining.as_millis().min(u32::MAX as u128) as u32;
+        // SAFETY: each handle is a live PROCESS_SYNCHRONIZE handle owned by the caller.
+        match unsafe { WaitForSingleObject(handle.as_raw_handle(), timeout_ms) } {
+            WAIT_OBJECT_0 => {}
+            WAIT_TIMEOUT => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Windows job process handle remained unsignaled after termination",
+                ));
+            }
+            _ => return Err(io::Error::last_os_error()),
+        }
+    }
+    Ok(())
 }
 
 fn active_job_processes(job: &OwnedHandle) -> io::Result<u32> {
