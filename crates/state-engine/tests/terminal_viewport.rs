@@ -579,3 +579,56 @@ fn osc8_cursor_visibility_and_combined_alternate_screen_modes() {
     assert!(!view.snapshot().cursor_visible);
     assert_eq!(link_positions(&view), links);
 }
+
+#[test]
+fn one_dark_pro_ansi_palette_meets_dark_bg_contrast() {
+    fn luminance([r, g, b]: [u8; 3]) -> f64 {
+        let lin = |c: u8| {
+            let v = f64::from(c) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+    fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    let bg = [5, 5, 7];
+    let expected: [[u8; 3]; 16] = [
+        [63, 68, 81],
+        [224, 85, 97],
+        [140, 194, 101],
+        [209, 143, 82],
+        [74, 165, 240],
+        [193, 98, 222],
+        [66, 179, 194],
+        [215, 218, 224],
+        [127, 132, 142],
+        [255, 97, 110],
+        [165, 224, 117],
+        [240, 164, 93],
+        [77, 196, 255],
+        [222, 115, 255],
+        [76, 209, 224],
+        [240, 242, 245],
+    ];
+    for (idx, rgb) in expected.into_iter().enumerate() {
+        let code = if idx < 8 { 30 + idx } else { 90 + (idx - 8) };
+        let mut view = TerminalViewport::new(1, 4).unwrap();
+        view.feed(format!("\x1b[{code}mX").as_bytes());
+        let actual = view.snapshot().rows[0][0].foreground;
+        assert_eq!(actual, rgb, "ANSI index {idx} (SGR {code})");
+        if idx >= 1 {
+            let ratio = contrast(actual, bg);
+            assert!(
+                ratio >= 4.5,
+                "ANSI index {idx} contrast {ratio:.2}:1 below 4.5:1"
+            );
+        }
+    }
+}
