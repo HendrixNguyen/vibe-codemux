@@ -69,7 +69,10 @@ fn inspection(reply: ControlReply, id: &str) -> Result<RemoveTicketInspection, R
             Ok(inspection)
         }
         ControlReply::Error { code } => Err(RemoveTicketError::Rejected(code)),
-        _ => Err(RemoveTicketError::ReplyLost),
+        ControlReply::Ok { .. }
+        | ControlReply::RemoveInspection { .. }
+        | ControlReply::RemoveResult { .. }
+        | ControlReply::AuthSessionStarted { .. } => Err(RemoveTicketError::ReplyLost),
     }
 }
 
@@ -77,7 +80,10 @@ fn outcome(reply: ControlReply, id: &str) -> Result<RemoveTicketOutcome, RemoveT
     match reply {
         ControlReply::RemoveResult { outcome } if outcome.ticket_id == id => Ok(outcome),
         ControlReply::Error { code } => Err(RemoveTicketError::Rejected(code)),
-        _ => Err(RemoveTicketError::ReplyLost),
+        ControlReply::Ok { .. }
+        | ControlReply::RemoveInspection { .. }
+        | ControlReply::RemoveResult { .. }
+        | ControlReply::AuthSessionStarted { .. } => Err(RemoveTicketError::ReplyLost),
     }
 }
 

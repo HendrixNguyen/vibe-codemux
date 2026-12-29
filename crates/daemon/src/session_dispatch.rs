@@ -2,17 +2,21 @@
 use std::{collections::HashMap, error::Error, ffi::OsString, future::Future, io, path::PathBuf};
 
 use core_protocol::{
-    ClientRequest, ControlReply, CreateTicketMode, RemoveStatus, RemoveTicketOutcome, RequestError,
+    AuthSessionInfo, AuthSessionState, ClientRequest, ControlReply, CreateTicketMode, RemoveStatus,
+    RemoveTicketOutcome, RequestError,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    task::JoinSet,
+    task::{JoinError, JoinHandle, JoinSet},
 };
 
 use crate::{
     admission::HarnessUnavailableError,
     auth_probe::AuthUpdates,
+    auth_terminal::{
+        AuthCommand, AuthTerminalOutcome, AuthTerminalSession, resolve_login_launch, valid_auth_id,
+    },
     local_ipc::{EventPublisher, RoutedRequest, viewport::ViewportRegistry},
     project_state::{PreparedSelection, ProjectState},
     ticket_session::{
@@ -58,25 +62,13 @@ async fn run_inner(
     shutdown: impl Future<Output = ()>,
     #[cfg(test)] hooks: DispatchHooks,
 ) -> io::Result<()> {
-    let mut dispatch = Dispatcher {
+    let mut dispatch = Dispatcher::new(
         config,
         registry,
         events,
-        selection: None,
-        auth_refresh: None,
-        stop: watch::channel(false).0,
-        workers: JoinSet::new(),
-        admissions: JoinSet::new(),
-        inspections: JoinSet::new(),
-        removals: JoinSet::new(),
-        removal_preflight: false,
-        pending_removals: HashMap::new(),
-        unverified_teardowns: std::collections::HashSet::new(),
-        receipts: HashMap::new(),
-        routes: HashMap::new(),
         #[cfg(test)]
         hooks,
-    };
+    );
     if let Some(session) = initial {
         dispatch.add_worker(session);
     }
@@ -96,6 +88,7 @@ async fn run_inner(
             finished = dispatch.inspections.join_next(), if !dispatch.inspections.is_empty() => {
                 finished.expect("inspection completed").map(|inspection| {
                     dispatch.finish_inspection(inspection);
+                    dispatch.maybe_start_pending_auth_reprobe();
                 }).map_err(io::Error::other)
             }
             finished = dispatch.removals.join_next(), if !dispatch.removals.is_empty() => {
@@ -103,12 +96,19 @@ async fn run_inner(
                     dispatch.finish_removal(reply, outcome, stopped_worker);
                 }).map_err(io::Error::other)
             }
-            outcome = wait_for_project_request(&mut dispatch.selection) => {
+            outcome = wait_for_task(dispatch.selection.as_mut().map(|pending| &mut pending.task)) => {
                 dispatch.complete_selection(outcome);
                 Ok(())
             }
-            outcome = wait_for_project_request(&mut dispatch.auth_refresh) => {
+            outcome = wait_for_task(dispatch.auth_refresh.as_mut().map(|pending| &mut pending.task)) => {
                 dispatch.complete_auth_refresh(outcome);
+                Ok(())
+            }
+            outcome = wait_for_task(dispatch.auth_start.as_mut()) => {
+                dispatch.complete_auth_start(outcome)
+            }
+            outcome = wait_for_task(dispatch.auth_session.as_mut().map(|active| &mut active.task)) => {
+                dispatch.complete_auth_session(outcome);
                 Ok(())
             }
             request = requests.recv() => {
@@ -155,12 +155,34 @@ enum CompletedInspection {
     ),
 }
 
+struct ActiveAuthSession {
+    info: AuthSessionInfo,
+    commands: mpsc::Sender<AuthCommand>,
+    stop: watch::Sender<bool>,
+    stopping_replies: Vec<ReplySender>,
+    task: JoinHandle<AuthTerminalOutcome>,
+}
+
+enum AuthStartOutcome {
+    Launched {
+        seq: u64,
+        info: AuthSessionInfo,
+        reply: ReplySender,
+        result: Result<Box<AuthTerminalSession>, RequestError>,
+    },
+    Cancelled(io::Result<()>),
+}
+
 struct Dispatcher {
     config: DispatchConfig,
     registry: ViewportRegistry,
     events: EventPublisher,
     selection: Option<PendingSelection>,
     auth_refresh: Option<PendingAuthRefresh>,
+    auth_start: Option<JoinHandle<AuthStartOutcome>>,
+    auth_session: Option<ActiveAuthSession>,
+    next_auth_seq: u64,
+    pending_auth_reprobe: Option<String>,
     stop: watch::Sender<bool>,
     workers: JoinSet<WorkerResult>,
     admissions: JoinSet<CompletedAdmission>,
@@ -177,6 +199,37 @@ struct Dispatcher {
 }
 
 impl Dispatcher {
+    fn new(
+        config: DispatchConfig,
+        registry: ViewportRegistry,
+        events: EventPublisher,
+        #[cfg(test)] hooks: DispatchHooks,
+    ) -> Self {
+        Self {
+            config,
+            registry,
+            events,
+            selection: None,
+            auth_refresh: None,
+            auth_start: None,
+            auth_session: None,
+            next_auth_seq: 0,
+            pending_auth_reprobe: None,
+            stop: watch::channel(false).0,
+            workers: JoinSet::new(),
+            admissions: JoinSet::new(),
+            inspections: JoinSet::new(),
+            removals: JoinSet::new(),
+            removal_preflight: false,
+            pending_removals: HashMap::new(),
+            unverified_teardowns: std::collections::HashSet::new(),
+            receipts: HashMap::new(),
+            routes: HashMap::new(),
+            #[cfg(test)]
+            hooks,
+        }
+    }
+
     fn handle(&mut self, command: RoutedRequest) {
         if command.reply.is_closed() {
             return;
@@ -202,6 +255,25 @@ impl Dispatcher {
             }
             ClientRequest::RefreshHarnessAuth { harness_id } => {
                 self.refresh_harness_auth(harness_id, reply);
+            }
+            ClientRequest::StartAuthSession { harness_id } => {
+                self.start_auth_session(harness_id, reply);
+            }
+            ClientRequest::StopAuthSession { session_id } => {
+                self.stop_auth_session(&session_id, reply);
+            }
+            ClientRequest::AuthPtyInputBytes {
+                session_id,
+                raw_bytes,
+            } => {
+                self.route_auth_command(&session_id, AuthCommand::Input { raw_bytes, reply });
+            }
+            ClientRequest::AuthPtyResize {
+                session_id,
+                rows,
+                cols,
+            } => {
+                self.route_auth_command(&session_id, AuthCommand::Resize { rows, cols, reply });
             }
             ClientRequest::InspectRemoveTicket { ticket_id } => {
                 self.inspect_removal(ticket_id, reply);
@@ -447,13 +519,11 @@ impl Dispatcher {
             }
         };
         let _ = reply.send(response);
+        self.maybe_start_pending_auth_reprobe();
     }
 
     fn select_project(&mut self, path: String, reply: ReplySender) {
-        if self.project_request_pending()
-            || !self.admissions.is_empty()
-            || self.removal_in_progress()
-        {
+        if self.auth_slot_reserved() || self.project_change_blocked() {
             let _ = reply.send(error_reply(RequestError::Busy));
             return;
         }
@@ -466,18 +536,25 @@ impl Dispatcher {
         ));
     }
 
+    fn project_change_blocked(&self) -> bool {
+        self.project_request_pending() || !self.admissions.is_empty() || self.removal_in_progress()
+    }
+
     fn refresh_harness_auth(&mut self, harness_id: Option<String>, reply: ReplySender) {
-        if self.project_request_pending()
-            || !self.admissions.is_empty()
-            || self.removal_in_progress()
-        {
+        if self.project_change_blocked() {
             let _ = reply.send(error_reply(RequestError::Busy));
-            return;
+        } else {
+            self.start_auth_refresh(harness_id, Some(reply));
         }
+    }
+
+    fn start_auth_refresh(&mut self, harness_id: Option<String>, reply: Option<ReplySender>) {
         let plan = match self.config.projects.plan_auth_refresh(harness_id) {
             Ok(plan) => plan,
             Err(code) => {
-                let _ = reply.send(error_reply(code));
+                if let Some(reply) = reply {
+                    let _ = reply.send(error_reply(code));
+                }
                 return;
             }
         };
@@ -488,6 +565,188 @@ impl Dispatcher {
                 .await
         });
         self.auth_refresh = Some(PendingProjectRequest { reply, task });
+    }
+
+    fn maybe_start_pending_auth_reprobe(&mut self) {
+        if !self.project_change_blocked()
+            && let Some(harness_id) = self.pending_auth_reprobe.take()
+        {
+            self.start_auth_refresh(Some(harness_id), None);
+        }
+    }
+
+    fn auth_slot_reserved(&self) -> bool {
+        self.auth_start.is_some() || self.auth_session.is_some()
+    }
+
+    fn start_auth_session(&mut self, harness_id: String, reply: ReplySender) {
+        if self.auth_slot_reserved() || self.project_change_blocked() {
+            let _ = reply.send(error_reply(RequestError::Busy));
+            return;
+        }
+        let Some(project) = self.config.projects.active() else {
+            let _ = reply.send(error_reply(RequestError::UnsupportedRequest));
+            return;
+        };
+        let Some(seq) = self.next_auth_seq.checked_add(1) else {
+            let _ = reply.send(error_reply(RequestError::SessionIo));
+            return;
+        };
+        let harnesses = project.info.harnesses.clone();
+        let checkout = project.trusted.checkout().to_path_buf();
+        let registry = self.registry.clone();
+        #[cfg(test)]
+        let allow_fixture_paths = self.config.projects.auth_probe.allow_fixture_paths;
+        #[cfg(test)]
+        let after_spawn = self.hooks.after_auth_spawn.clone();
+        self.auth_start = Some(tokio::task::spawn_blocking(move || {
+            let session_id = format!("auth:{seq}");
+            let result = resolve_login_launch(
+                &harness_id,
+                &harnesses,
+                &checkout,
+                #[cfg(test)]
+                allow_fixture_paths,
+            )
+            .and_then(|plan| {
+                AuthTerminalSession::spawn(session_id.clone(), plan, registry, &checkout)
+                    .map(Box::new)
+                    .map_err(|_| RequestError::SessionIo)
+            });
+            #[cfg(test)]
+            if result.is_ok()
+                && let Some(after_spawn) = after_spawn
+            {
+                after_spawn();
+            }
+            let info = AuthSessionInfo {
+                session_id,
+                harness_id,
+                state: AuthSessionState::Running,
+            };
+            AuthStartOutcome::Launched {
+                seq,
+                info,
+                reply,
+                result,
+            }
+        }));
+    }
+
+    fn complete_auth_start(
+        &mut self,
+        outcome: Result<AuthStartOutcome, JoinError>,
+    ) -> io::Result<()> {
+        self.auth_start = None;
+        let (seq, info, reply, result) = match outcome.map_err(io::Error::other)? {
+            AuthStartOutcome::Launched {
+                seq,
+                info,
+                reply,
+                result,
+            } => (seq, info, reply, result),
+            AuthStartOutcome::Cancelled(result) => return result,
+        };
+        let session = match result {
+            Ok(session) => session,
+            Err(code) => {
+                let _ = reply.send(error_reply(code));
+                return Ok(());
+            }
+        };
+        if reply
+            .send(ControlReply::AuthSessionStarted {
+                session: info.clone(),
+            })
+            .is_err()
+        {
+            // Hold the slot until the uncommitted viewport ID can safely be reused.
+            self.auth_start = Some(tokio::spawn(async move {
+                AuthStartOutcome::Cancelled(session.cancel().await)
+            }));
+            return Ok(());
+        }
+        self.next_auth_seq = seq;
+        let (commands, rx) = mpsc::channel(8);
+        let (stop, stop_rx) = watch::channel(false);
+        let _ = self.events.publish_auth_session(Some(info.clone()));
+        self.auth_session = Some(ActiveAuthSession {
+            info,
+            commands,
+            stop,
+            stopping_replies: Vec::new(),
+            task: tokio::spawn(session.run(rx, stop_rx)),
+        });
+        Ok(())
+    }
+
+    fn stop_auth_session(&mut self, session_id: &str, reply: ReplySender) {
+        let code = if !valid_auth_id(session_id) {
+            RequestError::InvalidRequest
+        } else if let Some(active) = self
+            .auth_session
+            .as_mut()
+            .filter(|active| active.info.session_id == session_id)
+        {
+            active.stop.send_replace(true);
+            active.stopping_replies.push(reply);
+            return;
+        } else {
+            RequestError::NotFound
+        };
+        let _ = reply.send(error_reply(code));
+    }
+
+    fn route_auth_command(&self, session_id: &str, command: AuthCommand) {
+        if !valid_auth_id(session_id) || !command.is_valid() {
+            command.reject(RequestError::InvalidRequest);
+            return;
+        }
+        let Some(active) = self
+            .auth_session
+            .as_ref()
+            .filter(|active| active.info.session_id == session_id && !*active.stop.borrow())
+        else {
+            command.reject(RequestError::NotFound);
+            return;
+        };
+        match active.commands.try_send(command) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(command)) => command.reject(RequestError::Busy),
+            Err(mpsc::error::TrySendError::Closed(command)) => {
+                command.reject(RequestError::NotFound)
+            }
+        }
+    }
+
+    fn complete_auth_session(
+        &mut self,
+        outcome: Result<AuthTerminalOutcome, tokio::task::JoinError>,
+    ) {
+        let active = self.auth_session.take().expect("auth session completed");
+        let (session_id, harness_id, exit_code, cleaned_up) = match outcome {
+            Ok(outcome) => (
+                outcome.session_id,
+                outcome.harness_id,
+                outcome.exit_code,
+                outcome.cleaned_up,
+            ),
+            Err(_) => (active.info.session_id, active.info.harness_id, None, false),
+        };
+        let _ = self.events.publish_auth_session(Some(AuthSessionInfo {
+            session_id,
+            harness_id: harness_id.clone(),
+            state: AuthSessionState::Exited { exit_code },
+        }));
+        self.pending_auth_reprobe = Some(harness_id);
+        self.maybe_start_pending_auth_reprobe();
+        for reply in active.stopping_replies {
+            let _ = reply.send(if cleaned_up {
+                ControlReply::Ok { ticket_id: None }
+            } else {
+                error_reply(RequestError::SessionIo)
+            });
+        }
     }
 
     fn receipt(&self, key: &str) -> Result<Option<&Receipt>, RequestError> {
@@ -624,9 +883,10 @@ impl Dispatcher {
         finish_selection(
             &mut self.config.projects,
             &self.events,
-            preparing.reply,
+            preparing.reply.expect("selection has a reply"),
             outcome,
         );
+        self.maybe_start_pending_auth_reprobe();
     }
 
     fn complete_auth_refresh(&mut self, outcome: Result<AuthUpdates, tokio::task::JoinError>) {
@@ -639,7 +899,10 @@ impl Dispatcher {
                 ControlReply::Ok { ticket_id: None }
             })
             .unwrap_or_else(error_reply);
-        let _ = pending.reply.send(response);
+        if let Some(reply) = pending.reply {
+            let _ = reply.send(response);
+        }
+        self.maybe_start_pending_auth_reprobe();
     }
 
     fn finish_admission(&mut self, (reply, key, outcome): CompletedAdmission) {
@@ -662,6 +925,7 @@ impl Dispatcher {
                 .1 = Some(response.clone());
         }
         let _ = reply.send(response);
+        self.maybe_start_pending_auth_reprobe();
     }
 
     fn finish_worker(
@@ -741,6 +1005,30 @@ impl Dispatcher {
     }
 
     async fn shutdown(mut self) -> io::Result<()> {
+        self.pending_auth_reprobe = None;
+        let mut result = Ok(());
+        if let Some(starting) = self.auth_start.take() {
+            result = match starting.await.map_err(io::Error::other) {
+                Ok(AuthStartOutcome::Launched { reply, result, .. }) => {
+                    let cleanup = match result {
+                        Ok(session) => session.cancel().await,
+                        Err(_) => Ok(()),
+                    };
+                    let _ = reply.send(error_reply(RequestError::SessionIo));
+                    cleanup
+                }
+                Ok(AuthStartOutcome::Cancelled(cleanup)) => cleanup,
+                Err(error) => Err(error),
+            };
+        }
+        if let Some(active) = self.auth_session.take() {
+            active.stop.send_replace(true);
+            let _ = active.task.await;
+            let _ = self.events.publish_auth_session(None);
+            for reply in active.stopping_replies {
+                let _ = reply.send(error_reply(RequestError::SessionIo));
+            }
+        }
         // Join blocking work before releasing the daemon instance lock.
         if let Some(preparing) = self.selection.as_mut() {
             let outcome = (&mut preparing.task).await;
@@ -751,7 +1039,6 @@ impl Dispatcher {
             self.complete_auth_refresh(outcome);
         }
         self.stop.send_replace(true);
-        let mut result = Ok(());
         while let Some(joined) = self.admissions.join_next().await {
             result = result.and(cancel_admission(joined).await);
         }
@@ -816,11 +1103,9 @@ fn error_reply(code: RequestError) -> ControlReply {
     ControlReply::Error { code }
 }
 
-async fn wait_for_project_request<T>(
-    pending: &mut Option<PendingProjectRequest<T>>,
-) -> Result<T, tokio::task::JoinError> {
-    match pending {
-        Some(preparing) => (&mut preparing.task).await,
+async fn wait_for_task<T>(task: Option<&mut JoinHandle<T>>) -> Result<T, JoinError> {
+    match task {
+        Some(task) => task.await,
         None => std::future::pending().await,
     }
 }
@@ -831,7 +1116,7 @@ type PendingSelection = PendingProjectRequest<SelectionResult>;
 type PendingAuthRefresh = PendingProjectRequest<AuthUpdates>;
 
 struct PendingProjectRequest<T> {
-    reply: ReplySender,
+    reply: Option<ReplySender>,
     task: tokio::task::JoinHandle<T>,
 }
 
@@ -841,6 +1126,7 @@ struct DispatchHooks {
     admission: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     selection: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     before_removal: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    after_auth_spawn: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 fn begin_selection(
@@ -857,7 +1143,10 @@ fn begin_selection(
         }
         projects.prepare_selection(path)
     });
-    PendingProjectRequest { reply, task }
+    PendingProjectRequest {
+        reply: Some(reply),
+        task,
+    }
 }
 
 fn finish_selection(

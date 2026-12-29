@@ -248,6 +248,7 @@ impl From<&HarnessProfile> for ProjectHarness {
             available: false,
             supports_headless: !profile.headless_args.is_empty(),
             auth_readiness: AuthReadiness::Unknown,
+            supports_in_app_login: false,
         }
     }
 }

@@ -1,18 +1,19 @@
 use std::{cell::RefCell, ffi::OsString, rc::Rc};
 
-use core_protocol::{RequestError, TerminalKeybindings, Vt100Snapshot};
-use dioxus::{core::Task, prelude::*};
+use core_protocol::{TerminalKeybindings, Vt100Snapshot};
+use dioxus::prelude::*;
 
 use crate::{
     chrome::InputMode,
-    clipboard::{ClipboardError, ClipboardService, SelectionReader},
+    clipboard::{ClipboardService, SelectionReader},
     fleet_state::FleetUiState,
     inspection_drawer::{DrawerDiffPane, DrawerView, reconcile_project_change, stream_notice},
-    pty_input::{
-        MAX_PTY_INPUT_BYTES, PtyInputConfig, PtyInputDispatcher, PtyInputError, encode_key,
-        matches_key_chord, normalize_and_chunk_paste,
-    },
+    pty_input::{PtyTargetKind, encode_key, matches_key_chord},
     terminal_canvas::{DomPasteRequest, DomPasteStatus, Vt100TerminalCanvas},
+    terminal_input::{
+        PtyInputController, clipboard_paste, copy_terminal_selection, deliver_dom_paste,
+        use_input_controller,
+    },
     viewport_stream::ViewportStreamStatus,
 };
 
@@ -177,111 +178,7 @@ fn reconcile_active_target(
     InputMode::Normal
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum DispatchErrorPolicy {
-    KeepPassthrough(String),
-    ExitPassthrough(String),
-}
-
-pub fn classify_dispatch_error(error: PtyInputError) -> DispatchErrorPolicy {
-    let message = error.to_string();
-    match error {
-        PtyInputError::QueueFull
-        | PtyInputError::Rejected(RequestError::Busy | RequestError::InvalidRequest) => {
-            DispatchErrorPolicy::KeepPassthrough(message)
-        }
-        _ => DispatchErrorPolicy::ExitPassthrough(message),
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct PtyInputTarget {
-    endpoint: OsString,
-    ticket_id: String,
-    connection_generation: u64,
-}
-
-struct InputWorker {
-    target: PtyInputTarget,
-    dispatcher: PtyInputDispatcher,
-    monitor: Option<Task>,
-    needs_flush: bool,
-    accepted_seq: u64,
-    draining: bool,
-}
-
-impl InputWorker {
-    fn admit_chunks(
-        &mut self,
-        chunks: impl IntoIterator<Item = Vec<u8>>,
-        seq: &mut u64,
-    ) -> Result<(), PtyInputError> {
-        for chunk in chunks {
-            *seq += 1;
-            match self.dispatcher.try_enqueue(chunk) {
-                Ok(()) => {
-                    self.accepted_seq = *seq;
-                    self.needs_flush = true;
-                }
-                Err(PtyInputError::Closed) => {
-                    // The barrier reports the worker's original terminal error.
-                    self.needs_flush = true;
-                    break;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-}
-
-struct PtyInputController {
-    config: PtyInputConfig,
-    active_target: Option<(String, u64)>,
-    worker: Option<InputWorker>,
-    attempt_seq: u64,
-    min_alert_seq: u64,
-    error_seq: Option<u64>,
-}
-
-impl PtyInputController {
-    fn cancel(&mut self) {
-        self.active_target = None;
-        self.drop_worker();
-    }
-
-    fn drop_worker(&mut self) {
-        if let Some(worker) = self.worker.take()
-            && let Some(monitor) = worker.monitor
-        {
-            monitor.cancel();
-        }
-    }
-
-    fn worker_for(&mut self, target: PtyInputTarget) -> Result<&mut InputWorker, PtyInputError> {
-        if self
-            .worker
-            .as_ref()
-            .is_none_or(|worker| worker.target != target)
-        {
-            self.drop_worker();
-            let dispatcher = PtyInputDispatcher::with_config(
-                target.endpoint.clone(),
-                target.ticket_id.clone(),
-                self.config,
-            )?;
-            self.worker = Some(InputWorker {
-                target,
-                dispatcher,
-                monitor: None,
-                needs_flush: false,
-                accepted_seq: 0,
-                draining: false,
-            });
-        }
-        Ok(self.worker.as_mut().expect("worker for the active target"))
-    }
-}
+pub use crate::terminal_input::{DispatchErrorPolicy, classify_dispatch_error};
 
 struct TerminalMount {
     ticket_id: String,
@@ -490,23 +387,13 @@ impl PassthroughRouter {
             .cloned()
     }
 
-    fn send_paste_text(&mut self, expected: Option<(&str, u64)>, text: &str) {
-        if self.active_target(expected).is_some() {
-            self.send_chunks(normalize_and_chunk_paste(text, MAX_PTY_INPUT_BYTES));
-        }
-    }
-
     fn paste_from_clipboard(&mut self, expected: Option<(&str, u64)>) {
         let Some((id, generation)) = self.active_target(expected) else {
             return;
         };
-        let target = Some((id.as_str(), generation));
-        match self.clipboard.read_text() {
-            Ok(Some(text)) => self.send_paste_text(target, &text),
-            Err(error) if self.active_target(target).is_some() => {
-                self.report_clipboard_error(error)
-            }
-            _ => {}
+        let pasted = clipboard_paste(&self.clipboard);
+        if self.active_target(Some((&id, generation))).is_some() {
+            self.deliver_paste(pasted.map_err(|error| error.to_string()));
         }
     }
 
@@ -515,15 +402,16 @@ impl PassthroughRouter {
             return;
         };
         let mut router = self.clone();
+        let clipboard = router.clipboard.clone();
+        let selection = router.selection_reader.clone();
         spawn(async move {
             let target = Some((id.as_str(), generation));
-            if router.active_target(target).is_some()
-                && let Some(text) = router.selection_reader.read_selection().await
-                && !text.is_empty()
-                && router.active_target(target).is_some()
-                && let Err(error) = router.clipboard.write_text(&text)
+            if let Err(error) = copy_terminal_selection(&clipboard, &selection, || {
+                router.active_target(target).is_some()
+            })
+            .await
             {
-                router.report_clipboard_error(error);
+                router.report_input_error(error.to_string());
             }
         });
     }
@@ -539,25 +427,14 @@ impl PassthroughRouter {
         {
             return DomPasteStatus::Obsolete;
         }
-        match request {
-            DomPasteRequest::Payload(bytes) => {
-                let Ok(text) = String::from_utf8(bytes) else {
-                    return DomPasteStatus::Invalid;
-                };
-                if text.is_empty() {
-                    return DomPasteStatus::Invalid;
-                }
-                self.send_chunks(normalize_and_chunk_paste(&text, MAX_PTY_INPUT_BYTES));
-            }
-            DomPasteRequest::DeliveryFailed => {
-                self.report_input_error("Terminal paste could not be delivered.".into());
-            }
-        }
-        DomPasteStatus::Accepted
+        deliver_dom_paste(request, |result| self.deliver_paste(result))
     }
 
-    fn report_clipboard_error(&mut self, error: ClipboardError) {
-        self.report_input_error(error.to_string());
+    fn deliver_paste(&mut self, result: Result<Vec<Vec<u8>>, String>) {
+        match result {
+            Ok(chunks) => self.send_chunks(chunks),
+            Err(error) => self.report_input_error(error),
+        }
     }
 
     fn report_input_error(&mut self, message: String) {
@@ -570,70 +447,10 @@ impl PassthroughRouter {
     }
 
     fn send_chunks(&mut self, chunks: impl IntoIterator<Item = Vec<u8>>) {
-        let mut chunks = chunks.into_iter().peekable();
-        if chunks.peek().is_none() {
-            return;
-        }
-        let (seq, result) = {
-            let mut input = self.input.borrow_mut();
-            let Some((ticket_id, connection_generation)) = input.active_target.clone() else {
-                return;
-            };
-            let target = PtyInputTarget {
-                endpoint: self.endpoint.clone(),
-                ticket_id,
-                connection_generation,
-            };
-            let mut seq = input.attempt_seq;
-            let result = match input.worker_for(target) {
-                Ok(worker) => {
-                    let result = worker.admit_chunks(chunks, &mut seq);
-                    if worker.needs_flush && worker.monitor.is_none() {
-                        worker.monitor = Some(spawn(self.clone().monitor_delivery()));
-                    }
-                    result
-                }
-                Err(error) => {
-                    seq += 1;
-                    Err(error)
-                }
-            };
-            input.attempt_seq = seq;
-            (seq, result)
-        };
-        if let Err(error) = result {
-            self.report_delivery(seq, Err(classify_dispatch_error(error)));
-        }
-    }
-
-    async fn monitor_delivery(mut self) {
-        loop {
-            let (flush_seq, flush) = {
-                let mut input = self.input.borrow_mut();
-                let worker = input.worker.as_mut().expect("monitor owns a live target");
-                worker.needs_flush = false;
-                (worker.accepted_seq, worker.dispatcher.flush_future())
-            };
-            let result = flush.await.map_err(classify_dispatch_error);
-            let terminal_error = matches!(result, Err(DispatchErrorPolicy::ExitPassthrough(_)));
-            let again = {
-                let mut input = self.input.borrow_mut();
-                let worker = input.worker.as_mut().expect("monitor owns a live target");
-                let again = worker.needs_flush && !terminal_error;
-                if !again {
-                    // Detach the running task before any cleanup so it never cancels itself.
-                    worker.monitor = None;
-                    if worker.draining {
-                        input.drop_worker();
-                    }
-                }
-                again
-            };
-            self.report_delivery(flush_seq, result);
-            if !again {
-                return;
-            }
-        }
+        let mut router = self.clone();
+        PtyInputController::send(&self.input, &self.endpoint, chunks, move |seq, result| {
+            router.report_delivery(seq, result.map_err(classify_dispatch_error));
+        });
     }
 
     fn route_key(&mut self, event: KeyboardEvent) -> bool {
@@ -711,7 +528,7 @@ pub(crate) fn use_passthrough_router(
     let paste_epoch = use_signal(|| 0);
     let mut terminal_element = use_signal(|| None);
     let router = PassthroughRouter {
-        input: use_input_controller(),
+        input: use_input_controller(PtyTargetKind::Ticket),
         input_mode,
         paste_epoch,
         text_input_focused,
@@ -777,25 +594,6 @@ pub(crate) fn use_passthrough_router(
             },
         ),
     }
-}
-
-fn use_input_controller() -> Rc<RefCell<PtyInputController>> {
-    let config = try_use_context::<PtyInputConfig>().unwrap_or_default();
-    let input = use_hook(|| {
-        Rc::new(RefCell::new(PtyInputController {
-            config,
-            active_target: None,
-            worker: None,
-            attempt_seq: 0,
-            min_alert_seq: 0,
-            error_seq: None,
-        }))
-    });
-    use_drop({
-        let input = Rc::clone(&input);
-        move || input.borrow_mut().cancel()
-    });
-    input
 }
 
 fn use_target_reconciliation(router: &PassthroughRouter) -> Callback<()> {

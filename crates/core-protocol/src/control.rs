@@ -115,6 +115,22 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirmation_token: Option<String>,
     },
+    /// Open an ephemeral PTY for an allowlisted harness login command.
+    StartAuthSession {
+        harness_id: String,
+    },
+    StopAuthSession {
+        session_id: String,
+    },
+    AuthPtyInputBytes {
+        session_id: String,
+        raw_bytes: Vec<u8>,
+    },
+    AuthPtyResize {
+        session_id: String,
+        rows: u16,
+        cols: u16,
+    },
 }
 
 /// Advisory signals from a running harness. Hooks never carry operator approval.
@@ -169,6 +185,28 @@ pub enum ServerEvent {
     TicketRemoved {
         ticket_id: String,
     },
+    AuthSessionUpdated {
+        session: Option<AuthSessionInfo>,
+    },
+}
+
+/// Lifecycle state of the daemon's single-slot ephemeral auth terminal.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AuthSessionState {
+    Running,
+    Exited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+}
+
+/// Metadata describing an active or recently exited ephemeral auth terminal.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuthSessionInfo {
+    pub session_id: String,
+    pub harness_id: String,
+    pub state: AuthSessionState,
 }
 
 /// Non-interactive authentication readiness state for a configured harness CLI.
@@ -196,6 +234,8 @@ pub struct ProjectHarness {
     pub supports_headless: bool,
     #[serde(default, skip_serializing_if = "AuthReadiness::is_unknown")]
     pub auth_readiness: AuthReadiness,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_in_app_login: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +273,9 @@ pub enum ControlReply {
     },
     RemoveResult {
         outcome: RemoveTicketOutcome,
+    },
+    AuthSessionStarted {
+        session: AuthSessionInfo,
     },
 }
 

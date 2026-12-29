@@ -141,6 +141,7 @@ pub fn project_info(name: &str, base: &str) -> ProjectInfo {
                 available: true,
                 supports_headless: true,
                 auth_readiness: AuthReadiness::Unknown,
+                supports_in_app_login: false,
             },
         )]
         .into(),

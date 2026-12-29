@@ -12,11 +12,11 @@ mod ticket;
 mod viewport;
 
 pub use control::{
-    AuthReadiness, ClientRequest, ControlMessage, ControlReply, CreateTicketMode,
-    DEFAULT_CONTROL_ENDPOINT, HookEvent, MAX_CONTROL_EVENT_BYTES, MAX_CONTROL_REQUEST_BYTES,
-    MAX_HOOK_REASON_BYTES, PROTOCOL_VERSION, ProjectHarness, ProjectInfo, PtyExitOutcome,
-    RemoveRefusalReason, RemoveStatus, RemoveTicketInspection, RemoveTicketOutcome, RequestError,
-    ServerEvent, TriageAction, WorktreeOwnershipStatus,
+    AuthReadiness, AuthSessionInfo, AuthSessionState, ClientRequest, ControlMessage, ControlReply,
+    CreateTicketMode, DEFAULT_CONTROL_ENDPOINT, HookEvent, MAX_CONTROL_EVENT_BYTES,
+    MAX_CONTROL_REQUEST_BYTES, MAX_HOOK_REASON_BYTES, PROTOCOL_VERSION, ProjectHarness,
+    ProjectInfo, PtyExitOutcome, RemoveRefusalReason, RemoveStatus, RemoveTicketInspection,
+    RemoveTicketOutcome, RequestError, ServerEvent, TriageAction, WorktreeOwnershipStatus,
 };
 pub use harness_config::{
     HarnessConfigError, default_profiles, detect_harness_availability,

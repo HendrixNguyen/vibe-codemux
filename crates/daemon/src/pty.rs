@@ -27,7 +27,33 @@ pub struct PtyExitEvent {
 
 pub use core_protocol::PtyExitOutcome;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PtySpawnOptions {
+    /// Set the ticket identifier in the child environment.
+    pub set_fleet_ticket_env: bool,
+    /// Terminate the Unix process group or Windows job on exit or cancellation.
+    pub kill_process_tree: bool,
+}
+
 impl PtySession {
+    pub fn spawn(
+        ticket_id: impl Into<String>,
+        command: PtyCommand,
+        size: PtySize,
+        exits: tokio::sync::mpsc::UnboundedSender<PtyExitEvent>,
+    ) -> io::Result<Self> {
+        Self::spawn_with_options(
+            ticket_id,
+            command,
+            size,
+            exits,
+            PtySpawnOptions {
+                set_fleet_ticket_env: true,
+                kill_process_tree: false,
+            },
+        )
+    }
+
     /// Applies a resize request after the caller selects the associated session.
     pub async fn apply_resize(&self, request: &ClientRequest) -> io::Result<()> {
         let ClientRequest::PtyResize {
@@ -47,9 +73,14 @@ impl PtySession {
                 "PTY resize ticket does not match this session",
             ));
         }
+        self.resize_to(*rows, *cols).await
+    }
+
+    /// Applies a validated terminal size to the underlying PTY.
+    pub async fn resize_to(&self, rows: u16, cols: u16) -> io::Result<()> {
         let size = PtySize {
-            rows: *rows,
-            cols: *cols,
+            rows,
+            cols,
             pixel_width: 0,
             pixel_height: 0,
         };

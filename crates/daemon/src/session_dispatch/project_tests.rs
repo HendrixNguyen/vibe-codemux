@@ -150,14 +150,15 @@ fn write_harness_fixtures(workspace: &Path, overrides: &[(&str, String)]) {
     std::fs::write(fleet.join("harnesses.toml"), config).unwrap();
 }
 
-fn write_worker_config(workspace: &Path, harness: &str) {
+fn worker_profile(harness: &str) -> String {
     let binary = std::env::current_exe().unwrap();
     let args =
         "['--ignored', '--exact', 'session_dispatch::project_tests::held_project_switch_worker']";
-    write_harness_fixtures(
-        workspace,
-        &[(harness, harness_profile(harness, &binary, args, "[]"))],
-    );
+    harness_profile(harness, &binary, args, "[]")
+}
+
+fn write_worker_config(workspace: &Path, harness: &str) {
+    write_harness_fixtures(workspace, &[(harness, worker_profile(harness))]);
 }
 
 #[tokio::test]
@@ -344,6 +345,7 @@ async fn exercise_selection_barrier(shutdown_before_release: bool) {
 
 struct ProjectIpcFixture {
     endpoint: OsString,
+    registry: ViewportRegistry,
     queue: mpsc::Sender<RoutedRequest>,
     dispatcher_stop: Option<oneshot::Sender<()>>,
     dispatcher: tokio::task::JoinHandle<io::Result<()>>,
@@ -353,6 +355,10 @@ struct ProjectIpcFixture {
 
 impl ProjectIpcFixture {
     fn start(root: &Path, auth_probe: AuthProbe) -> Self {
+        Self::start_with_hooks(root, auth_probe, DispatchHooks::default())
+    }
+
+    fn start_with_hooks(root: &Path, auth_probe: AuthProbe, hooks: DispatchHooks) -> Self {
         let endpoint = private_endpoint(root);
         let server = IpcServer::bind(&endpoint).unwrap();
         let events = server.publisher();
@@ -367,6 +373,7 @@ impl ProjectIpcFixture {
             Some(queue.clone()),
         ));
         let (stop, stopped) = oneshot::channel();
+        let registry = ViewportRegistry::default();
         let dispatcher = tokio::spawn(run_inner(
             None,
             DispatchConfig {
@@ -374,16 +381,17 @@ impl ProjectIpcFixture {
                 worktree_root: root.join("worktrees"),
                 ipc_endpoint: endpoint.clone(),
             },
-            ViewportRegistry::default(),
+            registry.clone(),
             requests,
             events,
             async {
                 let _ = stopped.await;
             },
-            DispatchHooks::default(),
+            hooks,
         ));
         Self {
             endpoint,
+            registry,
             queue,
             dispatcher_stop: Some(stop),
             dispatcher,
@@ -620,6 +628,152 @@ async fn delayed_refresh_resolution_leaves_ipc_responsive() {
 #[tokio::test]
 async fn delayed_refresh_launch_leaves_ipc_responsive() {
     verify_auth_deadline(DelayedProbeStage::RefreshLaunch).await;
+}
+
+#[derive(Clone, Copy)]
+enum PendingStartAction {
+    Commit,
+    Disconnect,
+    Shutdown,
+}
+
+#[tokio::test]
+async fn delayed_auth_start_leaves_ipc_responsive_and_reserves_the_slot() {
+    exercise_pending_auth_start(PendingStartAction::Commit).await;
+}
+
+#[tokio::test]
+async fn disconnect_during_auth_start_cleans_up_and_preserves_the_sequence() {
+    exercise_pending_auth_start(PendingStartAction::Disconnect).await;
+}
+
+#[tokio::test]
+async fn shutdown_cleans_up_a_pending_auth_start() {
+    exercise_pending_auth_start(PendingStartAction::Shutdown).await;
+}
+
+async fn exercise_pending_auth_start(action: PendingStartAction) {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    seed_auth_project(&repo);
+    let cli = crate::auth_probe::tests::write_fake_cli(
+        &repo,
+        "codex fixture",
+        "if [ \"$2\" = status ]; then exit 1; fi\nprintf '%s\\n' \"$PWD\" > \"${0%/*}/auth-cwd\"\nread -r input",
+        "if \"%2\"==\"status\" exit /b 1\ncd > \"%~dp0auth-cwd\"\nset /p \"input=\"",
+    );
+    let marker = cli.with_file_name("auth-cwd");
+    let (entered, waiting) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let barrier = std::sync::Mutex::new(Some((entered, blocked)));
+    let mut fixture = ProjectIpcFixture::start_with_hooks(
+        temp.path(),
+        AuthProbe {
+            allow_fixture_paths: true,
+            ..Default::default()
+        },
+        DispatchHooks {
+            after_auth_spawn: Some(Arc::new(move || {
+                let barrier = barrier.lock().unwrap().take();
+                if let Some((entered, blocked)) = barrier {
+                    let _ = entered.send(());
+                    let _ = blocked.recv_timeout(DEADLINE);
+                }
+            })),
+            ..DispatchHooks::default()
+        },
+    );
+    let endpoint = fixture.endpoint.clone();
+    let select = select_request(&repo);
+    assert_eq!(request(&endpoint, &select).await["response"], "ok");
+    let start = || ClientRequest::StartAuthSession {
+        harness_id: "codex".into(),
+    };
+    let start_wire = json!(ControlMessage::new(start()));
+    // Use the reply receiver directly to make the disconnect observable before releasing startup.
+    let pending = route(&fixture.queue, start());
+    timeout(DEADLINE, waiting).await.unwrap().unwrap();
+    let cwd = timeout(DEADLINE, async {
+        loop {
+            if let Ok(path) = std::fs::read_to_string(&marker) {
+                let path = PathBuf::from(path.trim());
+                if path.is_absolute() && path.is_dir() {
+                    break path;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let lookup = json!(ControlMessage::new(ClientRequest::LookupCreateTicket {
+        client_request_key: "unrelated".into(),
+    }));
+    let response = timeout(Duration::from_secs(1), request(&endpoint, &lookup))
+        .await
+        .unwrap();
+    assert_eq!(response["code"], "not_found");
+    assert_eq!(request(&endpoint, &start_wire).await["code"], "busy");
+    assert_eq!(request(&endpoint, &select).await["code"], "busy");
+    assert_eq!(
+        fixture
+            .registry
+            .register("auth:1", 24, 80)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::AlreadyExists,
+    );
+
+    match action {
+        PendingStartAction::Commit => {
+            release.send(()).unwrap();
+            let ControlReply::AuthSessionStarted { session } = reply(pending).await else {
+                panic!("auth start did not commit");
+            };
+            assert_eq!(session.session_id, "auth:1");
+            assert_eq!(
+                reply(route(
+                    &fixture.queue,
+                    ClientRequest::StopAuthSession {
+                        session_id: session.session_id,
+                    }
+                ))
+                .await,
+                ControlReply::Ok { ticket_id: None }
+            );
+        }
+        PendingStartAction::Disconnect => {
+            drop(pending);
+            release.send(()).unwrap();
+            let started = timeout(DEADLINE, async {
+                loop {
+                    let response = request(&endpoint, &start_wire).await;
+                    if response["code"] != "busy" {
+                        break response;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(started["response"], "auth_session_started");
+            assert_eq!(started["session"]["session_id"], "auth:1");
+            assert!(!cwd.exists());
+        }
+        PendingStartAction::Shutdown => {
+            fixture.start_shutdown().await;
+            assert!(!fixture.dispatcher.is_finished());
+            release.send(()).unwrap();
+            assert_eq!(reply(pending).await, error_reply(RequestError::SessionIo));
+        }
+    }
+    let registry = fixture.registry.clone();
+    fixture.finish().await;
+    assert!(!cwd.exists());
+    let viewport = registry.register("auth:1", 24, 80).unwrap();
+    assert!(registry.retire("auth:1", &viewport).unwrap());
 }
 
 async fn verify_auth_deadline(stage: DelayedProbeStage) {
@@ -1019,4 +1173,189 @@ async fn check_active_removal_failure(fail_reap: bool) {
     assert!(repo.find_branch(&branch, git2::BranchType::Local).is_ok());
     drop(tx);
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tc_114_07_auth_reprobe_waits_for_all_removal_phases() {
+    use crate::{admission::TrustedProject, auth_probe::tests::write_fake_cli};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = root.join("repo");
+    let cli = write_fake_cli(
+        root,
+        "agy fixture",
+        r#"if [ "$2" = --status ]; then exit 0; fi; read -r finish"#,
+        "if \"%~2\"==\"--status\" exit /b 0\nset /p \"finish=\"",
+    );
+    write_harness_fixtures(
+        &repo,
+        &[
+            ("codex", worker_profile("codex")),
+            (
+                "gemini-cli",
+                harness_profile("gemini-cli", &cli, "[]", "[]"),
+            ),
+        ],
+    );
+    let _repo = commit_worker_repo(&repo);
+    let endpoint = private_endpoint(root);
+    let server = IpcServer::bind_with_ticket_state(&endpoint, root).unwrap();
+    let events = server.publisher();
+    let trusted = TrustedProject::new(&repo).unwrap();
+    let mut projects = ProjectState::initialize(root, Some(trusted.clone()), &events).unwrap();
+    projects.auth_probe.allow_fixture_paths = true;
+    let registry = ViewportRegistry::default();
+    let worktree_root = root.join("worktrees");
+    let admission = TicketSession::provision_and_start(
+        &trusted,
+        CreateSessionParams {
+            base: "main",
+            harness: "codex",
+            title: "Auth overlap",
+            prompt: "",
+            mode: CreateTicketMode::Interactive,
+            root: Some(&worktree_root),
+        },
+        (registry.clone(), &events, &endpoint),
+    )
+    .unwrap();
+    let id = admission.ticket;
+    events.register_ticket_workspace(&id, admission.worktree.path);
+    let mut dispatcher = Dispatcher::new(
+        DispatchConfig {
+            projects,
+            worktree_root,
+            ipc_endpoint: endpoint,
+        },
+        registry,
+        events,
+        DispatchHooks::default(),
+    );
+    dispatcher.add_worker(admission.session);
+
+    let send = |dispatcher: &mut Dispatcher, request| {
+        let (reply, response) = oneshot::channel();
+        dispatcher.handle(RoutedRequest { request, reply });
+        response
+    };
+    let start = ClientRequest::StartAuthSession {
+        harness_id: "gemini-cli".into(),
+    };
+    let starting = send(&mut dispatcher, start.clone());
+    let outcome = timeout(DEADLINE, wait_for_task(dispatcher.auth_start.as_mut()))
+        .await
+        .unwrap();
+    dispatcher.complete_auth_start(outcome).unwrap();
+    let ControlReply::AuthSessionStarted { session } = reply(starting).await else {
+        panic!("fixture login did not start");
+    };
+    let inspection = send(
+        &mut dispatcher,
+        ClientRequest::InspectRemoveTicket {
+            ticket_id: id.clone(),
+        },
+    );
+    let completed = dispatcher.inspections.join_next().await.unwrap().unwrap();
+    dispatcher.finish_inspection(completed);
+    let ControlReply::RemoveInspection { inspection } = reply(inspection).await else {
+        panic!("expected removal inspection");
+    };
+    assert!(
+        inspection.active_session && inspection.can_cleanup,
+        "{inspection:?}"
+    );
+
+    let removal = send(
+        &mut dispatcher,
+        ClientRequest::RemoveTicket {
+            ticket_id: id.clone(),
+            cleanup_worktree: true,
+            force: true,
+            confirmation_token: inspection.confirmation_token,
+        },
+    );
+    assert!(dispatcher.removal_preflight);
+    let stopped = send(
+        &mut dispatcher,
+        ClientRequest::StopAuthSession {
+            session_id: session.session_id,
+        },
+    );
+    let outcome = timeout(
+        DEADLINE,
+        wait_for_task(
+            dispatcher
+                .auth_session
+                .as_mut()
+                .map(|active| &mut active.task),
+        ),
+    )
+    .await
+    .unwrap();
+    dispatcher.complete_auth_session(outcome);
+    assert_eq!(reply(stopped).await, ControlReply::Ok { ticket_id: None });
+
+    let assert_blocked = |dispatcher: &mut Dispatcher| {
+        dispatcher.maybe_start_pending_auth_reprobe();
+        assert_eq!(
+            dispatcher.pending_auth_reprobe.as_deref(),
+            Some("gemini-cli")
+        );
+        assert!(dispatcher.auth_refresh.is_none());
+        for request in [
+            start.clone(),
+            ClientRequest::SelectProject {
+                path: repo.to_str().unwrap().into(),
+            },
+        ] {
+            assert_eq!(
+                send(dispatcher, request).try_recv().unwrap(),
+                error_reply(RequestError::Busy),
+            );
+        }
+    };
+    assert_blocked(&mut dispatcher);
+
+    // Drive the same completion handlers as the dispatcher loop, holding each
+    // completion until the auth requests have exercised its reservation.
+    let completed = dispatcher.inspections.join_next().await.unwrap().unwrap();
+    dispatcher.finish_inspection(completed);
+    assert!(dispatcher.pending_removals.contains_key(&id));
+    assert_blocked(&mut dispatcher);
+
+    let finished = timeout(DEADLINE, dispatcher.workers.join_next())
+        .await
+        .unwrap()
+        .unwrap();
+    dispatcher.finish_worker(finished, false).unwrap();
+    assert!(!dispatcher.removals.is_empty());
+    assert_blocked(&mut dispatcher);
+
+    let (response, outcome, stopped_worker) =
+        dispatcher.removals.join_next().await.unwrap().unwrap();
+    dispatcher.finish_removal(response, outcome, stopped_worker);
+    let ControlReply::RemoveResult { outcome } = reply(removal).await else {
+        panic!("expected removal result");
+    };
+    assert!(outcome.state_removed, "{outcome:?}");
+    assert!(dispatcher.pending_auth_reprobe.is_none());
+    let outcome = timeout(
+        DEADLINE,
+        wait_for_task(
+            dispatcher
+                .auth_refresh
+                .as_mut()
+                .map(|refresh| &mut refresh.task),
+        ),
+    )
+    .await
+    .unwrap();
+    dispatcher.complete_auth_refresh(outcome);
+    let project = dispatcher.config.projects.active().unwrap();
+    assert_eq!(
+        project.info.harnesses["gemini-cli"].auth_readiness,
+        core_protocol::AuthReadiness::Ready
+    );
+    dispatcher.shutdown().await.unwrap();
 }

@@ -5,8 +5,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use core_protocol::{
-    ControlMessage, DEFAULT_CONTROL_ENDPOINT, MAX_CONTROL_EVENT_BYTES, PROTOCOL_VERSION,
-    ServerEvent, TaskTicket,
+    AuthSessionInfo, ControlMessage, DEFAULT_CONTROL_ENDPOINT, MAX_CONTROL_EVENT_BYTES,
+    PROTOCOL_VERSION, ServerEvent, TaskTicket,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 #[cfg(windows)]
@@ -64,6 +64,7 @@ pub(crate) enum Update {
     Ticket(Box<TaskTicket>),
     ProjectChanged(Box<ProjectSnapshot>),
     TicketRemoved(String),
+    AuthSessionUpdated(Option<AuthSessionInfo>),
 }
 
 /// Keep the native I/O reactor off the UI thread. Dropping the receiver
@@ -213,7 +214,6 @@ pub(crate) fn is_local_pipe_path(endpoint: &OsStr) -> bool {
         .and_then(|path| path.strip_prefix(r"\\.\pipe\"))
         .is_some_and(|name| !name.is_empty() && !name.contains(['\\', '/', '\0']))
 }
-
 // Private transport and subscriber tests.
 #[cfg(test)]
 mod tests;
@@ -222,6 +222,7 @@ fn event_update(event: ServerEvent) -> Option<Update> {
     Some(match event {
         ServerEvent::TicketUpdated { ticket } => Update::Ticket(Box::new(ticket)),
         ServerEvent::TicketRemoved { ticket_id } => Update::TicketRemoved(ticket_id),
+        ServerEvent::AuthSessionUpdated { session } => Update::AuthSessionUpdated(session),
         ServerEvent::ActiveWorktreeCount { count } => Update::ActiveWorktreeCount(count),
         ServerEvent::ProjectChanged {
             project,

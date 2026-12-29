@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use core_protocol::{
-    ClientRequest, ControlMessage, ControlReply, MAX_CONTROL_REQUEST_BYTES, PROTOCOL_VERSION,
-    RequestError, ServerEvent, TaskTicket, TicketLane,
+    AuthSessionInfo, AuthSessionState, ClientRequest, ControlMessage, ControlReply,
+    MAX_CONTROL_REQUEST_BYTES, PROTOCOL_VERSION, RequestError, ServerEvent, TaskTicket, TicketLane,
 };
 #[cfg(unix)]
 use interprocess::local_socket::traits::tokio::Listener as _;
@@ -67,6 +67,7 @@ pub struct EventPublisher {
 
 struct Snapshots {
     project_frame: EventFrame,
+    auth_session_frame: Option<EventFrame>,
     frames: BTreeMap<String, EventFrame>,
     worktrees: BTreeMap<String, PathBuf>,
     completed: VecDeque<String>,
@@ -86,6 +87,7 @@ impl Default for Snapshots {
         Self {
             project_frame: encode(unselected_project())
                 .expect("unselected project fits in a frame"),
+            auth_session_frame: None,
             frames: BTreeMap::new(),
             worktrees: BTreeMap::new(),
             completed: VecDeque::new(),
@@ -225,9 +227,23 @@ impl EventPublisher {
         .expect("worktree count fits in an IPC frame");
         let initial = std::iter::once(count)
             .chain(std::iter::once(current.project_frame.clone()))
+            .chain(current.auth_session_frame.clone())
             .chain(current.frames.values().cloned())
             .collect();
         (self.frames.subscribe(), initial)
+    }
+
+    pub fn publish_auth_session(&self, session: Option<AuthSessionInfo>) -> io::Result<usize> {
+        let running = session
+            .as_ref()
+            .is_some_and(|info| info.state == AuthSessionState::Running);
+        let frame = encode(ServerEvent::AuthSessionUpdated { session })?;
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        current.auth_session_frame = running.then(|| frame.clone());
+        Ok(self.frames.send(frame).unwrap_or_default())
     }
 
     /// Associate an operator-selected or provisioned workspace with a live session.
@@ -647,6 +663,8 @@ async fn command_reply(
                 | ClientRequest::RefreshHarnessAuth { .. }
                 | ClientRequest::InspectRemoveTicket { .. }
                 | ClientRequest::RemoveTicket { .. }
+                | ClientRequest::StartAuthSession { .. }
+                | ClientRequest::StopAuthSession { .. }
         );
         let (reply, receive) = oneshot::channel();
         requests
@@ -734,6 +752,14 @@ mod tests {
                 true,
             ),
             (serde_json::json!({"request":"refresh_harness_auth"}), true),
+            (
+                serde_json::json!({"request":"start_auth_session","harness_id":"codex"}),
+                true,
+            ),
+            (
+                serde_json::json!({"request":"stop_auth_session","session_id":"auth:1"}),
+                true,
+            ),
             (
                 serde_json::json!({"request":"lookup_create_ticket","client_request_key":"x"}),
                 false,

@@ -22,7 +22,17 @@ pub fn isolated_home(root: &Path) -> PathBuf {
 }
 
 pub fn command(home: &Path, state: &Path, endpoint: &OsStr) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_fleet-daemon"));
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_fleet-daemon"));
+    #[cfg(windows)]
+    let binary = if binary.is_file() {
+        binary
+    } else {
+        // A cross-built fixture can be copied beside its daemon onto a native VM.
+        std::env::current_exe()
+            .unwrap()
+            .with_file_name("fleet-daemon.exe")
+    };
+    let mut command = Command::new(binary);
     command
         .env("HOME", home)
         .env("USERPROFILE", home)

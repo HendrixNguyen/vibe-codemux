@@ -15,6 +15,7 @@ use dioxus::{core::queue_effect, prelude::*};
 use tokio::sync::{Notify, oneshot};
 
 use crate::control_command::{CommandError, send_command};
+use crate::pty_input::PtyTargetKind;
 use crate::terminal_links::{
     LinkOpener, RowLinkSegment, extract_snapshot_links, is_link_open_click,
 };
@@ -240,6 +241,23 @@ impl PtyResizeDispatcher {
         ticket_id: String,
         config: PtyResizeConfig,
     ) -> Result<Self, PtyResizeError> {
+        Self::for_target(endpoint, ticket_id, config, PtyTargetKind::Ticket)
+    }
+
+    pub fn for_auth_session(
+        endpoint: OsString,
+        session_id: String,
+        config: PtyResizeConfig,
+    ) -> Result<Self, PtyResizeError> {
+        Self::for_target(endpoint, session_id, config, PtyTargetKind::AuthSession)
+    }
+
+    fn for_target(
+        endpoint: OsString,
+        ticket_id: String,
+        config: PtyResizeConfig,
+        target_kind: PtyTargetKind,
+    ) -> Result<Self, PtyResizeError> {
         if endpoint.is_empty() || ticket_id.is_empty() || config.timeout.is_zero() {
             return Err(PtyResizeError::InvalidInput);
         }
@@ -261,6 +279,7 @@ impl PtyResizeDispatcher {
                     &worker_queue,
                     &endpoint,
                     &ticket_id,
+                    target_kind,
                     config,
                     &mut cancelled,
                 ));
@@ -375,10 +394,11 @@ async fn run_resize_worker(
     queue: &ResizeQueue,
     endpoint: &OsStr,
     ticket_id: &str,
+    target_kind: PtyTargetKind,
     config: PtyResizeConfig,
     cancel: &mut oneshot::Receiver<()>,
 ) -> ResizeResult {
-    let result = drain_resizes(queue, endpoint, ticket_id, config, cancel).await;
+    let result = drain_resizes(queue, endpoint, ticket_id, target_kind, config, cancel).await;
     if let Err(error) = result
         && !error.is_recoverable()
     {
@@ -391,6 +411,7 @@ async fn drain_resizes(
     queue: &ResizeQueue,
     endpoint: &OsStr,
     ticket_id: &str,
+    target_kind: PtyTargetKind,
     config: PtyResizeConfig,
     cancel: &mut oneshot::Receiver<()>,
 ) -> ResizeResult {
@@ -444,10 +465,17 @@ async fn drain_resizes(
         };
 
         let (rows, cols) = size;
-        let request = ClientRequest::PtyResize {
-            ticket_id: ticket_id.to_owned(),
-            rows,
-            cols,
+        let request = match target_kind {
+            PtyTargetKind::Ticket => ClientRequest::PtyResize {
+                ticket_id: ticket_id.to_owned(),
+                rows,
+                cols,
+            },
+            PtyTargetKind::AuthSession => ClientRequest::AuthPtyResize {
+                session_id: ticket_id.to_owned(),
+                rows,
+                cols,
+            },
         };
         let result = tokio::select! {
             biased;
@@ -459,7 +487,12 @@ async fn drain_resizes(
             Ok(ControlReply::Error { code }) => Err(PtyResizeError::Rejected(code)),
             Err(CommandError::InvalidRequest) => Err(PtyResizeError::InvalidInput),
             Err(CommandError::ConnectFailed) => Err(PtyResizeError::ConnectFailed),
-            Ok(_) | Err(CommandError::ReplyLost) => Err(PtyResizeError::ReplyLost),
+            Ok(
+                ControlReply::RemoveInspection { .. }
+                | ControlReply::RemoveResult { .. }
+                | ControlReply::AuthSessionStarted { .. },
+            )
+            | Err(CommandError::ReplyLost) => Err(PtyResizeError::ReplyLost),
         };
 
         let mut state = queue.state.lock().unwrap();
@@ -483,6 +516,7 @@ async fn drain_resizes(
 struct ResizeController {
     endpoint: OsString,
     ticket_id: String,
+    target_kind: PtyTargetKind,
     last_observed_size: Option<GridSize>,
     dispatcher: Option<PtyResizeDispatcher>,
 }
@@ -492,14 +526,19 @@ impl ResizeController {
         &mut self,
         endpoint: &OsStr,
         ticket_id: &str,
+        target_kind: PtyTargetKind,
         config: PtyResizeConfig,
     ) -> Option<GridSize> {
-        if self.endpoint == endpoint && self.ticket_id == ticket_id {
+        if self.endpoint == endpoint
+            && self.ticket_id == ticket_id
+            && self.target_kind == target_kind
+        {
             return None;
         }
         self.dispatcher = None;
         self.endpoint = endpoint.to_owned();
         self.ticket_id = ticket_id.to_owned();
+        self.target_kind = target_kind;
         let size = self.last_observed_size?;
         self.dispatch(size, config);
         Some(size)
@@ -516,10 +555,11 @@ impl ResizeController {
 
     fn dispatch(&mut self, (rows, cols): GridSize, config: PtyResizeConfig) {
         if self.dispatcher.is_none() && !self.endpoint.is_empty() && !self.ticket_id.is_empty() {
-            self.dispatcher = PtyResizeDispatcher::with_config(
+            self.dispatcher = PtyResizeDispatcher::for_target(
                 self.endpoint.clone(),
                 self.ticket_id.clone(),
                 config,
+                self.target_kind,
             )
             .ok();
         }
@@ -613,7 +653,7 @@ const DOM_PASTE_LISTENER: &str = r#"
         window.__fleetPasteAbort = ac;
         // Delegate so installation can precede the next Dioxus render.
         document.addEventListener('paste', async (event) => {
-            const canvas = event.target.closest?.('#vt100-terminal-canvas');
+            const canvas = event.target.closest?.('[data-terminal-canvas="true"]');
             if (canvas?.dataset.fleetPastePath !== path) return;
             event.preventDefault();
             event.stopPropagation();
@@ -657,11 +697,15 @@ fn release_dom_paste(desktop: &dioxus::desktop::DesktopContext, path: &str) {
 
 type DomPasteHandler = Callback<(u64, DomPasteRequest), DomPasteStatus>;
 
+/// Routes native DOM paste requests to the callback for this mounted canvas.
+#[derive(Clone, Copy)]
+pub struct TerminalDomPasteDispatcher(pub Callback<DomPasteRequest, DomPasteStatus>);
+
 #[cfg(feature = "desktop")]
 fn use_dom_paste_bridge(
     active: bool,
     epoch: u64,
-    handler: Option<DomPasteHandler>,
+    receive: Option<DomPasteHandler>,
 ) -> Option<String> {
     use dioxus::desktop::{AssetRequest, DesktopContext, wry::http};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -669,14 +713,9 @@ fn use_dom_paste_bridge(
     static NEXT_MOUNT: AtomicU64 = AtomicU64::new(0);
     let mount = use_hook(|| NEXT_MOUNT.fetch_add(1, Ordering::Relaxed));
     let desktop = try_use_context::<DesktopContext>().map(|desktop| Rc::downgrade(&desktop));
-    let path = (active && handler.is_some() && desktop.is_some())
+    let path = (active && receive.is_some() && desktop.is_some())
         .then(|| format!("fleet-terminal-paste-{mount}-{epoch}"));
     let registered = use_hook(|| Rc::new(RefCell::new(None::<String>)));
-    let receive = use_callback(move |(epoch, request)| {
-        handler.map_or(DomPasteStatus::Obsolete, |handler| {
-            handler.call((epoch, request))
-        })
-    });
     use_effect(use_reactive((&path, &epoch), {
         let desktop = desktop.clone();
         let registered = Rc::clone(&registered);
@@ -687,7 +726,7 @@ fn use_dom_paste_bridge(
             if let Some(previous) = registered.replace(path.clone()) {
                 release_dom_paste(&desktop, &previous);
             }
-            let Some(path) = path else {
+            let (Some(path), Some(receive)) = (path, receive) else {
                 return;
             };
             desktop.register_asset_handler(path.clone(), {
@@ -742,6 +781,8 @@ pub fn Vt100TerminalCanvas(
     snapshot: ReadSignal<Option<Vt100Snapshot>>,
     ticket_id: String,
     endpoint: OsString,
+    #[props(default)] target_kind: PtyTargetKind,
+    #[props(default)] canvas_id: Option<&'static str>,
     #[props(default)] cell_metrics: CellMetrics,
     #[props(default)] resize_config: PtyResizeConfig,
     #[props(default)] on_resize: Option<EventHandler<(u16, u16)>>,
@@ -754,8 +795,17 @@ pub fn Vt100TerminalCanvas(
     #[props(default)] on_dom_paste: Option<DomPasteHandler>,
     #[props(default)] on_context_paste: Option<EventHandler<()>>,
 ) -> Element {
+    let receive = use_callback(move |request| {
+        on_dom_paste.map_or(DomPasteStatus::Obsolete, |handler| handler.call(request))
+    });
+    let dispatch = use_callback(move |request| receive.call((paste_epoch, request)));
+    let dispatcher = use_context_provider(|| TerminalDomPasteDispatcher(dispatch));
     #[cfg(feature = "desktop")]
-    let bridge_path = use_dom_paste_bridge(passthrough_active, paste_epoch, on_dom_paste);
+    let bridge_path = use_dom_paste_bridge(
+        passthrough_active,
+        paste_epoch,
+        on_dom_paste.map(|_| receive),
+    );
     #[cfg(not(feature = "desktop"))]
     let bridge_path = None::<String>;
     let controller = use_hook(|| Rc::new(RefCell::new(ResizeController::default())));
@@ -765,9 +815,10 @@ pub fn Vt100TerminalCanvas(
             controller.borrow_mut().dispatcher = None;
         }
     });
-    let transferred = controller
-        .borrow_mut()
-        .switch_target(&endpoint, &ticket_id, resize_config);
+    let transferred =
+        controller
+            .borrow_mut()
+            .switch_target(&endpoint, &ticket_id, target_kind, resize_config);
     if let Some(size) = transferred
         && let Some(handler) = on_resize
     {
@@ -778,7 +829,7 @@ pub fn Vt100TerminalCanvas(
     let row_links = snapshot.as_ref().map(extract_snapshot_links);
     rsx! {
         section {
-            id: TERMINAL_CANVAS_ID,
+            id: canvas_id.unwrap_or(TERMINAL_CANVAS_ID),
             class: TERMINAL_CANVAS_CLASS,
             role: "region",
             aria_label: "Terminal output",
@@ -790,9 +841,8 @@ pub fn Vt100TerminalCanvas(
             oncompositionend: move |event| {
                 if let Some(path) = &bridge_path
                     && event.data().data() == *path
-                    && let Some(handler) = on_dom_paste
                 {
-                    handler.call((paste_epoch, DomPasteRequest::DeliveryFailed));
+                    dispatcher.0.call(DomPasteRequest::DeliveryFailed);
                 }
             },
             oncontextmenu: move |event| {

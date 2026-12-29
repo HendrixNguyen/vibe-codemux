@@ -418,6 +418,8 @@ fn header_text(repository: Option<RepositoryLabel>) -> Vec<String> {
             daemon_launch: DaemonLaunchState::Idle,
             daemon_launcher_busy: false,
             on_start_daemon: None,
+            can_open_harness_setup: false,
+            on_open_harness_setup: None,
         },
     ))
     .1
