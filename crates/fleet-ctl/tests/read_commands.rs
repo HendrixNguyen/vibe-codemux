@@ -334,6 +334,7 @@ fn tc_38_10_invalid_args_returns_nonzero_and_json_or_human_error() {
 
 #[test]
 fn tc_38_11_unreachable_daemon_returns_nonzero_and_json_error() {
+    #[cfg(unix)]
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     let missing: OsString = dir.path().join("missing.sock").into_os_string();
