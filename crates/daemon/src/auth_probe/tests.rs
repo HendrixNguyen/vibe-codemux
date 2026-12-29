@@ -5,7 +5,10 @@ use core_protocol::{ControlMessage, ProjectInfo, ServerEvent};
 use super::*;
 use AuthReadiness::{NotInstalled, NotSignedIn, Ready, Unknown};
 
+#[cfg(unix)]
 const TEST_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+#[cfg(windows)]
+const TEST_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn fixture_probe() -> AuthProbe {
     AuthProbe {
@@ -22,6 +25,7 @@ async fn probe_resolved_executable(id: &str, binary: &Path, cwd: &Path) -> AuthR
             binary.to_owned(),
             cwd.to_owned(),
             Instant::now() + TEST_PROBE_TIMEOUT,
+            None,
         )
         .await
 }
@@ -482,7 +486,7 @@ fn blocking_probe_terminates_descendants_holding_output_pipes_open() {
         root,
         "parent",
         "./descendant &\nexit 0",
-        "\"%ComSpec%\" /d /c descendant.cmd",
+        "\"%ComSpec%\" /d /c .\\descendant.cmd",
     );
     let mut harnesses = BTreeMap::from([("codex".into(), harness(&cli))]);
     let start = Instant::now();
@@ -579,7 +583,8 @@ async fn timed_out_launch_releases_its_process_when_the_worker_returns() {
         ": > started\nwhile [ ! -f release ]; do sleep 0.02; done\n: > survived",
         "type nul > started\n:wait\nif not exist release goto wait\ntype nul > survived",
     );
-    let launched = launch_probe(cli, root.to_owned(), &["login", "status"]).unwrap();
+    let helpers = Arc::new(TrustedHelperEnvironment::new(&root.canonicalize().unwrap()).unwrap());
+    let launched = launch_probe(cli, helpers, &["login", "status"]).unwrap();
     let started = root.join("started");
     // Establish a live process independently of how long startup takes on a busy host.
     tokio::time::timeout(Duration::from_secs(2), async {

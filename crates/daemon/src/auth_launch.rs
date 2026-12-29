@@ -1,12 +1,11 @@
 //! Trusted helper resolution shared by readiness probes and login terminals.
 
-#[cfg(windows)]
-use std::path::PathBuf;
 use std::{
+    collections::{HashMap, HashSet},
     env,
     ffi::{OsStr, OsString},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(crate) struct TrustedHelperEnvironment {
@@ -18,12 +17,17 @@ pub(crate) struct TrustedHelperEnvironment {
 impl TrustedHelperEnvironment {
     pub(crate) fn new(checkout: &Path) -> io::Result<Self> {
         let path = env::var_os("PATH");
+        let mut seen = HashSet::new();
+        let mut outside_cache = HashMap::new();
         let trusted_dirs = path
             .as_deref()
             .into_iter()
             .flat_map(env::split_paths)
             .filter(|dir| {
-                dir.is_absolute() && dir.is_dir() && path_outside_checkout(dir, checkout)
+                dir.is_absolute()
+                    && seen.insert(dir.clone())
+                    && dir.is_dir()
+                    && path_outside_checkout_cached(dir, checkout, &mut outside_cache)
             });
         let path = env::join_paths(trusted_dirs).map_err(io::Error::other)?;
         // An empty PATH can re-enable current-directory lookup.
@@ -70,6 +74,23 @@ pub(crate) fn quoted_batch_shim(executable: &Path) -> Option<OsString> {
     quoted.push(executable);
     quoted.push("\"");
     Some(quoted)
+}
+
+fn path_outside_checkout_cached(
+    path: &Path,
+    canonical_checkout: &Path,
+    cache: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    path.ancestors().all(|dir| {
+        if let Some(&outside) = cache.get(dir) {
+            return outside;
+        }
+        let outside = dir
+            .canonicalize()
+            .is_ok_and(|target| !target.starts_with(canonical_checkout));
+        cache.insert(dir.to_path_buf(), outside);
+        outside
+    })
 }
 
 pub(crate) fn path_outside_checkout(path: &Path, canonical_checkout: &Path) -> bool {

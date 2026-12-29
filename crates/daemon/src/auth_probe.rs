@@ -5,6 +5,7 @@ use std::{
     env, io,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,7 +13,7 @@ use core_protocol::{AuthReadiness, ProjectHarness, resolve_executable_with};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{ChildStderr, ChildStdout},
-    sync::{Semaphore, oneshot},
+    sync::{OnceCell, Semaphore, oneshot},
     task::JoinSet,
     time::{Instant, timeout_at},
 };
@@ -410,6 +411,8 @@ impl AuthProbe {
         target: Option<&str>,
     ) -> AuthUpdates {
         let deadline = Instant::now() + self.timeout();
+        let helpers: Arc<OnceCell<Option<Arc<TrustedHelperEnvironment>>>> =
+            Arc::new(OnceCell::new());
         let mut updates = AuthUpdates::new();
         let mut probes = JoinSet::new();
         for (id, harness) in harnesses
@@ -420,6 +423,7 @@ impl AuthProbe {
             let binary = harness.binary.clone();
             let workspace = workspace.to_owned();
             let runner = self.clone();
+            let shared_helpers = Arc::clone(&helpers);
             updates.insert(
                 id.clone(),
                 AuthProbeUpdate {
@@ -442,7 +446,11 @@ impl AuthProbe {
                     Some(TrustedExecutable {
                         path,
                         trusted: true,
-                    }) => runner.probe_until(&id, path, workspace, deadline).await,
+                    }) => {
+                        runner
+                            .probe_until(&id, path, workspace, deadline, Some(shared_helpers))
+                            .await
+                    }
                     Some(_) => AuthReadiness::Unknown,
                     None => AuthReadiness::NotInstalled,
                 };
@@ -485,14 +493,33 @@ impl AuthProbe {
         executable: PathBuf,
         workspace: PathBuf,
         deadline: Instant,
+        shared_helpers: Option<Arc<OnceCell<Option<Arc<TrustedHelperEnvironment>>>>>,
     ) -> AuthReadiness {
         let Some(spec) = probe_spec(harness_id) else {
+            return AuthReadiness::Unknown;
+        };
+        let load_helpers = || async {
+            blocking_before(deadline, move || {
+                workspace
+                    .canonicalize()
+                    .ok()
+                    .and_then(|root| TrustedHelperEnvironment::new(&root).ok())
+                    .map(Arc::new)
+            })
+            .await
+            .flatten()
+        };
+        let helpers = match shared_helpers {
+            Some(cell) => cell.get_or_init(load_helpers).await.clone(),
+            None => load_helpers().await,
+        };
+        let Some(helpers) = helpers else {
             return AuthReadiness::Unknown;
         };
         #[cfg(test)]
         let after_launch = self.after_launch.clone();
         let Some(Ok(mut launched)) = blocking_before(deadline, move || {
-            let launched = launch_probe(executable, workspace, spec.args);
+            let launched = launch_probe(executable, helpers, spec.args);
             #[cfg(test)]
             if let Some(hook) = after_launch {
                 hook();
@@ -667,10 +694,9 @@ impl Drop for LaunchedProbe {
 
 fn launch_probe(
     executable: PathBuf,
-    workspace: PathBuf,
+    helpers: Arc<TrustedHelperEnvironment>,
     args: &[&str],
 ) -> io::Result<LaunchedProbe> {
-    let helpers = TrustedHelperEnvironment::new(&workspace.canonicalize()?)?;
     // Keep implicit working-directory lookups beside the trusted vendor CLI.
     let cwd = executable.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut command = Command::new(&executable);
