@@ -12,7 +12,84 @@ use daemon::pty::{PtyExitOutcome, PtySession, PtySize};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, getpgid, kill_process, test_kill_process};
+
 const DEADLINE: Duration = Duration::from_secs(8);
+
+/// Helper: read PID from file
+fn read_pid(path: &std::path::Path) -> Pid {
+    let text = fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("Failed to read pid file {}: {e}", path.display()));
+    let raw: i32 = text.trim().parse().unwrap();
+    Pid::from_raw(raw).unwrap()
+}
+
+/// Helper: wait for a process to be completely gone (no /proc entry on Linux)
+async fn wait_for_process_gone(pid: Pid) {
+    timeout(DEADLINE, async {
+        loop {
+            if test_kill_process(pid) == Err(Errno::SRCH) {
+                #[cfg(target_os = "linux")]
+                {
+                    let proc_path = format!("/proc/{}", pid.as_raw_nonzero());
+                    if !std::path::Path::new(&proc_path).exists() {
+                        break;
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "process {} did not exit within {DEADLINE:?}",
+            pid.as_raw_nonzero()
+        )
+    });
+}
+
+/// Helper: wait for a marker file to appear within `DEADLINE`.
+async fn wait_for_file(path: &std::path::Path) {
+    timeout(DEADLINE, async {
+        while !path.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "marker file {} did not appear within {DEADLINE:?}",
+            path.display()
+        )
+    });
+}
+
+/// Guard that kills a set of PIDs on drop so RED runs never leak processes.
+struct PidGuard(Vec<Pid>);
+
+impl PidGuard {
+    fn new(pid: Pid) -> Self {
+        Self(vec![pid])
+    }
+    fn extend(&mut self, pid: Pid) {
+        self.0.push(pid);
+    }
+    fn disarm(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            let _ = kill_process(*pid, Signal::KILL);
+        }
+    }
+}
 
 fn shell() -> Command {
     let mut command = Command::new("/bin/sh");
@@ -403,4 +480,231 @@ async fn spawn_error_does_not_emit_an_exit_for_a_nonexistent_child() {
         exits.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tc_43_01_sigterm_cooperative_grandchild_exits_gracefully_in_process_group() {
+    let directory = tempfile::tempdir().unwrap();
+    let clean = directory.path().join("grandchild-clean");
+    let leader_file = directory.path().join("leader");
+    let child_file = directory.path().join("child");
+    let gc_ready = directory.path().join("grandchild-ready");
+    let script = r#"
+clean=$1
+leader_file=$2
+child_file=$3
+gc_ready=$4
+(
+    trap 'printf clean > "$clean"; exit 0' TERM
+    sleep 60 &
+    printf ready > "$gc_ready.tmp" && mv "$gc_ready.tmp" "$gc_ready"
+    wait
+) &
+descendant=$!
+trap 'wait "$descendant"; exit 0' TERM
+printf '%s\n' "$$" > "$leader_file"
+printf '%s\n' "$descendant" > "$child_file"
+printf 'READY\n'
+wait "$descendant"
+"#;
+    let (bus, mut exits) = mpsc::unbounded_channel();
+    let mut command = shell();
+    command.args([
+        "-c",
+        script,
+        "afm43",
+        clean.to_str().unwrap(),
+        leader_file.to_str().unwrap(),
+        child_file.to_str().unwrap(),
+        gc_ready.to_str().unwrap(),
+    ]);
+    let session =
+        PtySession::spawn("AFM-43-coop", command, PtySize::default(), bus.clone()).unwrap();
+    let mut output = Vec::new();
+    read_until(&session, &mut output, b"READY").await;
+    wait_for_file(&gc_ready).await;
+    let leader = read_pid(&leader_file);
+    let grandchild = read_pid(&child_file);
+    let mut guard = PidGuard::new(leader);
+    guard.extend(grandchild);
+
+    // Dedicated process group: leader is the group leader and grandchild shares it.
+    assert_eq!(getpgid(Some(leader)).unwrap(), leader);
+    assert_eq!(getpgid(Some(grandchild)).unwrap(), leader);
+
+    drop(session);
+
+    let event = timeout(DEADLINE, exits.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        event.outcome,
+        PtyExitOutcome::Exited { code: 0 },
+        "{event:?}"
+    );
+
+    assert!(clean.exists(), "grandchild clean file not created");
+    assert_eq!(test_kill_process(leader), Err(Errno::SRCH));
+    wait_for_process_gone(grandchild).await;
+    guard.disarm();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tc_43_02_sigterm_ignoring_grandchild_is_force_killed_after_grace_period() {
+    let directory = tempfile::tempdir().unwrap();
+    let leader_file = directory.path().join("leader");
+    let child_file = directory.path().join("child");
+    let script = r#"
+trap '' TERM HUP
+sleep 60 &
+descendant=$!
+printf '%s\n' "$$" > "$1"
+printf '%s\n' "$descendant" > "$2"
+printf 'READY\n'
+wait
+"#;
+    let (bus, mut exits) = mpsc::unbounded_channel();
+    let mut command = shell();
+    command.args([
+        "-c",
+        script,
+        "afm43",
+        leader_file.to_str().unwrap(),
+        child_file.to_str().unwrap(),
+    ]);
+    let session =
+        PtySession::spawn("AFM-43-ignore", command, PtySize::default(), bus.clone()).unwrap();
+    read_until(&session, &mut Vec::new(), b"READY").await;
+    let leader = read_pid(&leader_file);
+    let grandchild = read_pid(&child_file);
+    let mut guard = PidGuard::new(leader);
+    guard.extend(grandchild);
+
+    // The grandchild genuinely ignores SIGTERM.
+    kill_process(grandchild, Signal::TERM).unwrap();
+    assert_eq!(
+        test_kill_process(grandchild),
+        Ok(()),
+        "grandchild should be alive after TERM"
+    );
+
+    let before = Instant::now();
+    drop(session);
+    let event = timeout(DEADLINE, exits.recv()).await.unwrap().unwrap();
+    assert!(
+        before.elapsed() >= Duration::from_millis(250),
+        "{:?} elapsed before reaper grace",
+        before.elapsed()
+    );
+    assert_eq!(
+        event.outcome,
+        PtyExitOutcome::Signaled {
+            signal: Signal::KILL.as_raw()
+        },
+        "{event:?}"
+    );
+    assert_eq!(test_kill_process(leader), Err(Errno::SRCH));
+    wait_for_process_gone(grandchild).await;
+    guard.disarm();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tc_43_03_natural_leader_exit_reaps_surviving_grandchild_before_exit_event() {
+    let directory = tempfile::tempdir().unwrap();
+    let child_file = directory.path().join("child");
+    let gc_ready = directory.path().join("grandchild-ready");
+    let script = r#"
+(trap '' TERM HUP; printf ready > "$2.tmp" && mv "$2.tmp" "$2"; exec sleep 60) &
+descendant=$!
+printf '%s\n' "$descendant" > "$1"
+printf 'READY\n'
+IFS= read -r _
+exit 0
+"#;
+    let (bus, mut exits) = mpsc::unbounded_channel();
+    let mut command = shell();
+    command.args([
+        "-c",
+        script,
+        "afm43",
+        child_file.to_str().unwrap(),
+        gc_ready.to_str().unwrap(),
+    ]);
+    let session = PtySession::spawn("AFM-43-natural", command, PtySize::default(), bus).unwrap();
+    let mut output = Vec::new();
+    read_until(&session, &mut output, b"READY").await;
+    wait_for_file(&gc_ready).await;
+    let grandchild = read_pid(&child_file);
+    let mut guard = PidGuard::new(grandchild);
+    timeout(DEADLINE, session.write_all(b"go\n"))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Keep `session` alive until the exit event arrives; natural leader exit must still
+    // kill the surviving grandchild before emitting PtyExitEvent.
+    let event = timeout(DEADLINE, exits.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        event.outcome,
+        PtyExitOutcome::Exited { code: 0 },
+        "{event:?}"
+    );
+    expect_eof(&session).await;
+    wait_for_process_gone(grandchild).await;
+    guard.disarm();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tc_43_04_fast_leader_term_exit_still_kills_sigterm_ignoring_grandchild() {
+    let directory = tempfile::tempdir().unwrap();
+    let leader_file = directory.path().join("leader");
+    let child_file = directory.path().join("child");
+    let gc_ready = directory.path().join("grandchild-ready");
+    let script = r#"
+(trap '' TERM HUP; printf ready > "$3.tmp" && mv "$3.tmp" "$3"; exec sleep 60) &
+descendant=$!
+printf '%s\n' "$$" > "$1"
+printf '%s\n' "$descendant" > "$2"
+printf 'READY\n'
+exec sleep 60
+"#;
+    let (bus, mut exits) = mpsc::unbounded_channel();
+    let mut command = shell();
+    command.args([
+        "-c",
+        script,
+        "afm43",
+        leader_file.to_str().unwrap(),
+        child_file.to_str().unwrap(),
+        gc_ready.to_str().unwrap(),
+    ]);
+    let session = PtySession::spawn("AFM-43-fast-term", command, PtySize::default(), bus).unwrap();
+    read_until(&session, &mut Vec::new(), b"READY").await;
+    wait_for_file(&gc_ready).await;
+    let leader = read_pid(&leader_file);
+    let grandchild = read_pid(&child_file);
+    let mut guard = PidGuard::new(leader);
+    guard.extend(grandchild);
+
+    kill_process(grandchild, Signal::TERM).unwrap();
+    assert_eq!(
+        test_kill_process(grandchild),
+        Ok(()),
+        "grandchild should ignore SIGTERM"
+    );
+
+    drop(session);
+    let event = timeout(DEADLINE, exits.recv()).await.unwrap().unwrap();
+    assert!(
+        matches!(
+            event.outcome,
+            PtyExitOutcome::Signaled { .. } | PtyExitOutcome::Exited { .. }
+        ),
+        "{event:?}"
+    );
+    assert_eq!(test_kill_process(leader), Err(Errno::SRCH));
+    wait_for_process_gone(grandchild).await;
+    guard.disarm();
 }

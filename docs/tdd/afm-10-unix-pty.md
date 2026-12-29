@@ -4,7 +4,7 @@
 
 Run it in a Tokio runtime with I/O enabled. The session has an async reader and a serialized async writer. Stdout and stderr share one raw stream. Use one reader. A closed write side returns `BrokenPipe`; cancelling a write can leave a prefix already delivered.
 
-Pass the sender from `tokio::sync::mpsc::unbounded_channel::<PtyExitEvent>()` and have the lifecycle consumer drain its receiver. The queue carries only one small event per direct child (not terminal bytes) so a temporarily busy consumer does not lose old statuses. Normal exits include the code; signal termination includes the numeric signal. A failed spawn returns an error without an exit event. Dropping a session closes the master and asks its supervisor to terminate and reap the direct child. Process-tree management, Windows ConPTY/resize, IPC input routing, and VT100 parsing are separate tickets.
+Pass the sender from `tokio::sync::mpsc::unbounded_channel::<PtyExitEvent>()` and have the lifecycle consumer drain its receiver. The queue carries only one small event per direct child (not terminal bytes) so a temporarily busy consumer does not lose old statuses. Normal exits include the code; signal termination includes the numeric signal. A failed spawn returns an error without an exit event. Dropping a session closes the master and asks its supervisor to terminate and reap the child's process group on Unix (see `afm-43-unix-process-group-teardown.md`). Windows ConPTY process-tree containment, IPC input routing, and VT100 parsing are separate tickets.
 
 ## Run the real demo (Linux or macOS)
 
