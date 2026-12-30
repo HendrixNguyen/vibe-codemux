@@ -137,18 +137,18 @@ fn fleet_css_covers_every_token_class() {
 
     assert!(FLEET_CSS.contains("color-scheme:dark"));
     assert!(FLEET_CSS.contains(".font-sans{font-family:Inter,system-ui,sans-serif}"));
-    // Preserve < md stacked fallback and >= md column split rules.
+    // Preserve < md stacked fallback and >= md column split rules (Tailwind minified output).
     assert!(FLEET_CSS.contains(
-        ".workspace-split-2{grid-template-columns:repeat(1,minmax(0,1fr));grid-template-rows:minmax(0,var(--workspace-left,30fr)) minmax(0,var(--workspace-right,70fr))}"
+        ".workspace-split-2{grid-template-rows:minmax(0,var(--workspace-left,30fr)) minmax(0,var(--workspace-right,70fr))}"
     ));
     assert!(FLEET_CSS.contains(
-        ".workspace-split-3{grid-template-columns:repeat(1,minmax(0,1fr));grid-template-rows:minmax(0,var(--workspace-left,25fr)) minmax(0,var(--workspace-center,50fr)) minmax(0,var(--workspace-right,25fr))}"
+        ".workspace-split-2,.workspace-split-3{grid-template-columns:repeat(1,minmax(0,1fr))}"
     ));
     assert!(FLEET_CSS.contains(
-        "@media (min-width:768px){.workspace-split-2{grid-template-columns:minmax(0,var(--workspace-left,30fr)) 6px minmax(0,var(--workspace-right,70fr));grid-template-rows:repeat(1,minmax(0,1fr))}"
+        ".workspace-split-3{grid-template-rows:minmax(0,var(--workspace-left,25fr)) minmax(0,var(--workspace-center,50fr)) minmax(0,var(--workspace-right,25fr))}"
     ));
     assert!(FLEET_CSS.contains(
-        ".workspace-split-3{grid-template-columns:minmax(0,var(--workspace-left,25fr)) 6px minmax(0,var(--workspace-center,50fr)) 6px minmax(0,var(--workspace-right,25fr));grid-template-rows:repeat(1,minmax(0,1fr))}"
+        "@media (min-width:768px){.workspace-split-2{grid-template-columns:minmax(0,var(--workspace-left,30fr)) 6px minmax(0,var(--workspace-right,70fr))}.workspace-split-2,.workspace-split-3{grid-template-rows:repeat(1,minmax(0,1fr))}.workspace-split-3{grid-template-columns:minmax(0,var(--workspace-left,25fr)) 6px minmax(0,var(--workspace-center,50fr)) 6px minmax(0,var(--workspace-right,25fr))}}"
     ));
 }
 
