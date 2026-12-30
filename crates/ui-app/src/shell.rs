@@ -1,7 +1,7 @@
 use std::{ffi::OsString, rc::Rc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use core_protocol::{KeybindingsLoadResult, TicketLane};
+use core_protocol::{KeybindingsLoadResult, LayoutConfig, TicketLane};
 use dioxus::{core::queue_effect, prelude::*};
 
 use crate::auth_lifecycle::{AuthActions, AuthState, use_auth_lifecycle, use_auth_state};
@@ -13,6 +13,10 @@ use crate::drawer_footer::DrawerActionFooter;
 use crate::fleet_state::{FleetUiState, control_endpoint, use_fleet_ui_state_inner};
 use crate::inspection_drawer::{
     DrawerKeyAction, DrawerView, InspectionContext, InspectionDrawer, evaluate_drawer_key,
+};
+use crate::layout_split::{
+    ActiveDrag, LayoutResizeSync, LayoutStorage, SPLIT_DRAGGING_CLASS, SplitHandle, SplitterKind,
+    WorkspaceColumns, WorkspaceRightPanel, apply_splitter_drag, workspace_grid_style,
 };
 use crate::modal_router::{DRAWER_STREAM_STATUS_CLASS, DrawerTerminalBody, use_passthrough_router};
 use crate::project_picker::ProjectPicker;
@@ -42,7 +46,10 @@ pub const SHELL_CLASS: &str =
     "flex h-screen flex-col overflow-hidden bg-zinc-950 font-sans text-sm text-zinc-100";
 pub const WORKSPACE_CLOSED_CLASS: &str =
     "relative grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-1 overflow-hidden outline-none";
-pub const WORKSPACE_SPLIT_CLASS: &str = "relative grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(0,45fr)_minmax(0,55fr)] overflow-hidden outline-none md:grid-cols-[minmax(0,45fr)_minmax(0,55fr)] md:grid-rows-1";
+pub const WORKSPACE_SPLIT_CLASS: &str =
+    "relative grid min-h-0 min-w-0 flex-1 overflow-hidden outline-none workspace-split-2";
+pub const WORKSPACE_THREE_PANE_CLASS: &str =
+    "relative grid min-h-0 min-w-0 flex-1 overflow-hidden outline-none workspace-split-3";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlEndpoint(pub OsString);
@@ -91,6 +98,34 @@ pub fn App() -> Element {
         Rc::new(try_consume_context::<KeybindingsLoadResult>().unwrap_or_else(native_keybindings))
     });
     use_context_provider(|| Rc::new(keybindings.config.terminal.clone()));
+    let layout_storage =
+        use_hook(|| try_consume_context::<LayoutStorage>().unwrap_or_else(LayoutStorage::native));
+    let initial_layout = use_hook(|| Rc::new(layout_storage.load()));
+    let mut layout_config = use_signal(|| initial_layout.config);
+    let mut resize_sync = LayoutResizeSync(use_signal(|| 0_u64));
+    use_context_provider(|| resize_sync);
+    let mut workspace_width_px = use_signal(|| None::<f64>);
+    let mut workspace_drag = use_signal(|| None::<ActiveDrag>);
+    let commit_layout = use_callback({
+        let layout_storage = layout_storage.clone();
+        move |next: LayoutConfig| {
+            let clamped = next.clamped();
+            layout_config.set(clamped);
+            let _ = layout_storage.save(clamped);
+            resize_sync.trigger();
+        }
+    });
+    let on_workspace_drag_start =
+        use_callback(move |(splitter, event): (SplitterKind, PointerEvent)| {
+            workspace_drag.set(Some(ActiveDrag {
+                splitter,
+                pointer_id: event.data().pointer_id(),
+                start_client_pos: event.data().client_coordinates().x,
+                start_config: *layout_config.peek(),
+                container_extent_px: *workspace_width_px.peek(),
+            }));
+        });
+    let right_panel_renderer = use_hook(|| try_consume_context::<WorkspaceRightPanel>());
     let endpoint = use_hook(|| {
         try_consume_context::<ControlEndpoint>()
             .map(|endpoint| endpoint.0)
@@ -311,7 +346,28 @@ pub fn App() -> Element {
         let ticket = fleet.tickets.read().get(&id).cloned();
         (id, ticket)
     });
+    let right_panel = right_panel_renderer.as_ref().and_then(|slot| {
+        let id = inspected.as_ref().map(|(id, _)| id.as_str());
+        (slot.0)(id)
+    });
     let drawer_open = inspected.is_some();
+    let has_right_panel = right_panel.is_some();
+    let columns = match (drawer_open, has_right_panel) {
+        (true, true) => WorkspaceColumns::ThreePane,
+        (true, false) | (false, true) => WorkspaceColumns::TwoPane,
+        (false, false) => WorkspaceColumns::Single,
+    };
+    let workspace_base_class = match columns {
+        WorkspaceColumns::Single => WORKSPACE_CLOSED_CLASS,
+        WorkspaceColumns::TwoPane => WORKSPACE_SPLIT_CLASS,
+        WorkspaceColumns::ThreePane => WORKSPACE_THREE_PANE_CLASS,
+    };
+    let workspace_class = if workspace_drag().is_some() {
+        format!("{workspace_base_class} {SPLIT_DRAGGING_CLASS}")
+    } else {
+        workspace_base_class.to_owned()
+    };
+    let workspace_style = workspace_grid_style(columns, layout_config().workspace);
     let can_create = connected && creation_ready(revision, &switching.read());
     let auth_open = auth.overlay.read().is_some();
 
@@ -319,6 +375,47 @@ pub fn App() -> Element {
         div {
             class: "{SHELL_CLASS}",
             tabindex: "0",
+            onpointermove: move |event: PointerEvent| {
+                let Some(drag) = *workspace_drag.peek() else {
+                    return;
+                };
+                if drag.pointer_id != event.data().pointer_id() {
+                    return;
+                }
+                event.prevent_default();
+                let next = apply_splitter_drag(drag, event.data().client_coordinates().x);
+                layout_config.set(next);
+            },
+            onpointerup: move |event: PointerEvent| {
+                let Some(drag) = *workspace_drag.peek() else {
+                    return;
+                };
+                if drag.pointer_id != event.data().pointer_id() {
+                    return;
+                }
+                workspace_drag.set(None);
+                let final_config = apply_splitter_drag(drag, event.data().client_coordinates().x);
+                if final_config != drag.start_config {
+                    commit_layout.call(final_config);
+                } else {
+                    resize_sync.trigger();
+                }
+            },
+            onpointercancel: move |event: PointerEvent| {
+                let Some(drag) = *workspace_drag.peek() else {
+                    return;
+                };
+                if drag.pointer_id != event.data().pointer_id() {
+                    return;
+                }
+                workspace_drag.set(None);
+                let current = layout_config.peek().clamped();
+                if current != drag.start_config {
+                    commit_layout.call(current);
+                } else {
+                    resize_sync.trigger();
+                }
+            },
             onkeydown: move |event: KeyboardEvent| {
                 if auth.overlay.peek().is_some() {
                     return;
@@ -425,23 +522,54 @@ pub fn App() -> Element {
             } else if let ProjectSwitchState::Failed { message } = &*switching.read() {
                 p { id: "project-switch-error", role: "alert", class: "{PROJECT_STATUS_CLASS} text-red-300", "{message}" }
             }
-            if let Some(message) = &keybindings.warning {
-                p {
-                    id: "keybindings-config-warning",
-                    class: DRAWER_STREAM_STATUS_CLASS,
-                    role: "status",
-                    "{message}"
+            if keybindings.warning.is_some() || initial_layout.warning.is_some() {
+                if let Some(message) = &keybindings.warning {
+                    p {
+                        id: "keybindings-config-warning",
+                        class: DRAWER_STREAM_STATUS_CLASS,
+                        role: "status",
+                        "{message}"
+                    }
+                }
+                if let Some(message) = &initial_layout.warning {
+                    p {
+                        id: "layout-config-warning",
+                        class: DRAWER_STREAM_STATUS_CLASS,
+                        role: "status",
+                        "{message}"
+                    }
                 }
             }
             main {
                 id: "workspace-shell",
                 "inert": auth_open.then_some(""),
                 aria_label: "Fleet workspace",
-                class: if drawer_open { WORKSPACE_SPLIT_CLASS } else { WORKSPACE_CLOSED_CLASS },
+                class: "{workspace_class}",
+                style: workspace_style,
                 tabindex: "-1",
                 onmounted: move |event: MountedEvent| {
-                    workspace_element.set(Some(event.data()));
+                    let element = event.data();
+                    workspace_element.set(Some(element.clone()));
                     focus_workspace.call(());
+                    spawn(async move {
+                        if let Ok(rect) = element.get_client_rect().await
+                            && rect.width().is_finite()
+                            && rect.width() > 0.0
+                        {
+                            workspace_width_px.set(Some(rect.width()));
+                        }
+                    });
+                },
+                onresize: move |event: ResizeEvent| {
+                    let data = event.data();
+                    if let Ok(size) = data
+                        .get_content_box_size()
+                        .or_else(|_| data.get_border_box_size())
+                        && size.width.is_finite()
+                        && size.width > 0.0
+                    {
+                        workspace_width_px.set(Some(size.width));
+                    }
                 },
                 TicketBoard {
                     tickets: fleet.tickets,
@@ -461,89 +589,129 @@ pub fn App() -> Element {
                     },
                     render_row: Some(Callback::new(render_ticket_row)),
                 }
-                if let Some((ticket_id, ticket)) = inspected {
-                    InspectionDrawer {
-                        ticket: ticket.clone(),
-                        ticket_id: ticket_id.clone(),
-                        endpoint: endpoint.clone(),
-                        mode: input_mode(),
-                        snapshot: viewport.snapshot,
-                        stream_status: viewport.status,
-                        view: drawer_view(),
-                        on_view_change: move |view| {
-                            drawer_view.set(view);
-                            passthrough.reconcile.call(());
-                            if *input_mode.peek() == InputMode::PtyPassthrough {
-                                passthrough.focus_terminal.call(());
-                            }
-                        },
-                        on_close: close_drawer,
-                        daemon_connected: connected,
-                        footer: Some(rsx! {
-                            DrawerActionFooter {
-                                endpoint: endpoint.clone(),
-                                ticket_id: ticket_id.clone(),
-                                ticket,
-                                daemon_connected: connected,
-                                on_action_triggered: move |_| passthrough.exit_intentionally.call(()),
-                                on_resumed: Some(EventHandler::new(move |id: String| {
-                                    if inspected_ticket.peek().as_deref() == Some(id.as_str()) {
-                                        let current_gen = *fleet.connection_generation.peek();
-                                        let connected = *fleet.daemon_connected.peek();
-                                        last_inspected_live.set((
-                                            Some(id),
-                                            current_gen,
-                                            true,
-                                            connected,
-                                        ));
-                                        let status = viewport.status.peek().clone();
-                                        if matches!(
-                                            status,
-                                            ViewportStreamStatus::Closed
-                                                | ViewportStreamStatus::Idle
-                                        ) {
-                                            *resume_epoch.write() += 1;
-                                        }
-                                    }
-                                })),
-                                on_request_remove: Some(open_remove),
-                            }
-                        }),
-                        body: Some({
-                            let canvas_ticket = ticket_id.clone();
-                            let paste_ticket = ticket_id.clone();
-                            let context_paste_ticket = ticket_id.clone();
-                            rsx! {
-                                DrawerTerminalBody {
-                                    ticket_id: ticket_id.clone(),
-                                    connection_generation: generation,
-                                    session_epoch: resume_epoch(),
-                                    endpoint: endpoint.clone(),
-                                    mode: input_mode(),
-                                    view: drawer_view(),
-                                    daemon_connected: connected,
-                                    snapshot: viewport.snapshot,
-                                    stream_status: viewport.status,
-                                    input_error: passthrough.input_error,
-                                    on_canvas_mounted: move |event| {
-                                        passthrough.mounted.call((canvas_ticket.clone(), generation, event));
-                                    },
-                                    on_canvas_activate: move |()| passthrough.enter.call(false),
-                                    paste_epoch: (passthrough.paste_from_dom.epoch)(),
-                                    on_canvas_paste: Some(Callback::new(move |(epoch, request)| {
-                                        passthrough.paste_from_dom.request.call((paste_ticket.clone(), generation, epoch, request))
-                                    })),
-                                    on_canvas_context_paste: Some(EventHandler::new(move |()| {
-                                        passthrough.paste_from_context_menu.call((context_paste_ticket.clone(), generation));
-                                    })),
-                                    on_canvas_keydown: move |event| {
-                                        if *input_mode.peek() == InputMode::PtyPassthrough {
-                                            passthrough.keydown.call(event);
-                                        }
-                                    },
+                if columns != WorkspaceColumns::Single {
+                    if columns == WorkspaceColumns::TwoPane {
+                        SplitHandle {
+                            kind: SplitterKind::WorkspaceTwoPane,
+                            config: layout_config(),
+                            container_extent_px: workspace_width_px(),
+                            active: workspace_drag().is_some_and(|drag| drag.splitter == SplitterKind::WorkspaceTwoPane),
+                            on_drag_start: on_workspace_drag_start,
+                            on_key_commit: commit_layout,
+                            on_reset: commit_layout,
+                        }
+                    }
+                    if columns == WorkspaceColumns::ThreePane {
+                        SplitHandle {
+                            kind: SplitterKind::WorkspaceThreePaneLeft,
+                            config: layout_config(),
+                            container_extent_px: workspace_width_px(),
+                            active: workspace_drag().is_some_and(|drag| drag.splitter == SplitterKind::WorkspaceThreePaneLeft),
+                            on_drag_start: on_workspace_drag_start,
+                            on_key_commit: commit_layout,
+                            on_reset: commit_layout,
+                        }
+                    }
+                    if let Some((ticket_id, ticket)) = inspected {
+                        InspectionDrawer {
+                            ticket: ticket.clone(),
+                            ticket_id: ticket_id.clone(),
+                            endpoint: endpoint.clone(),
+                            mode: input_mode(),
+                            snapshot: viewport.snapshot,
+                            stream_status: viewport.status,
+                            view: drawer_view(),
+                            on_view_change: move |view| {
+                                drawer_view.set(view);
+                                passthrough.reconcile.call(());
+                                if *input_mode.peek() == InputMode::PtyPassthrough {
+                                    passthrough.focus_terminal.call(());
                                 }
-                            }
-                        }),
+                            },
+                            on_close: close_drawer,
+                            daemon_connected: connected,
+                            layout_config: Some(layout_config),
+                            on_layout_commit: Some(commit_layout),
+                            footer: Some(rsx! {
+                                DrawerActionFooter {
+                                    endpoint: endpoint.clone(),
+                                    ticket_id: ticket_id.clone(),
+                                    ticket,
+                                    daemon_connected: connected,
+                                    on_action_triggered: move |_| passthrough.exit_intentionally.call(()),
+                                    on_resumed: Some(EventHandler::new(move |id: String| {
+                                        if inspected_ticket.peek().as_deref() == Some(id.as_str()) {
+                                            let current_gen = *fleet.connection_generation.peek();
+                                            let connected = *fleet.daemon_connected.peek();
+                                            last_inspected_live.set((
+                                                Some(id),
+                                                current_gen,
+                                                true,
+                                                connected,
+                                            ));
+                                            let status = viewport.status.peek().clone();
+                                            if matches!(
+                                                status,
+                                                ViewportStreamStatus::Closed
+                                                    | ViewportStreamStatus::Idle
+                                            ) {
+                                                *resume_epoch.write() += 1;
+                                            }
+                                        }
+                                    })),
+                                    on_request_remove: Some(open_remove),
+                                }
+                            }),
+                            body: Some({
+                                let canvas_ticket = ticket_id.clone();
+                                let paste_ticket = ticket_id.clone();
+                                let context_paste_ticket = ticket_id.clone();
+                                rsx! {
+                                    DrawerTerminalBody {
+                                        ticket_id: ticket_id.clone(),
+                                        connection_generation: generation,
+                                        session_epoch: resume_epoch(),
+                                        endpoint: endpoint.clone(),
+                                        mode: input_mode(),
+                                        view: drawer_view(),
+                                        daemon_connected: connected,
+                                        snapshot: viewport.snapshot,
+                                        stream_status: viewport.status,
+                                        input_error: passthrough.input_error,
+                                        on_canvas_mounted: move |event| {
+                                            passthrough.mounted.call((canvas_ticket.clone(), generation, event));
+                                        },
+                                        on_canvas_activate: move |()| passthrough.enter.call(false),
+                                        paste_epoch: (passthrough.paste_from_dom.epoch)(),
+                                        on_canvas_paste: Some(Callback::new(move |(epoch, request)| {
+                                            passthrough.paste_from_dom.request.call((paste_ticket.clone(), generation, epoch, request))
+                                        })),
+                                        on_canvas_context_paste: Some(EventHandler::new(move |()| {
+                                            passthrough.paste_from_context_menu.call((context_paste_ticket.clone(), generation));
+                                        })),
+                                        on_canvas_keydown: move |event| {
+                                            if *input_mode.peek() == InputMode::PtyPassthrough {
+                                                passthrough.keydown.call(event);
+                                            }
+                                        },
+                                    }
+                                }
+                            }),
+                        }
+                    }
+                    if columns == WorkspaceColumns::ThreePane {
+                        SplitHandle {
+                            kind: SplitterKind::WorkspaceThreePaneRight,
+                            config: layout_config(),
+                            container_extent_px: workspace_width_px(),
+                            active: workspace_drag().is_some_and(|drag| drag.splitter == SplitterKind::WorkspaceThreePaneRight),
+                            on_drag_start: on_workspace_drag_start,
+                            on_key_commit: commit_layout,
+                            on_reset: commit_layout,
+                        }
+                    }
+                    if let Some(panel) = right_panel {
+                        {panel}
                     }
                 }
             }

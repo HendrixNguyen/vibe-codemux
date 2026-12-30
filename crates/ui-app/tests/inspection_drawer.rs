@@ -949,3 +949,135 @@ fn css_covers_the_drawer_split_and_bounded_board() {
         }
     }
 }
+
+#[test]
+fn drawer_split_separator_renders_only_in_split_view_with_aria_and_keyboard() {
+    let ticket = working_ticket(1);
+    let mut dom = drawer_fixture(ticket, false, InputMode::Normal);
+
+    let panes = by_id(&dom, "drawer-panes");
+    assert_eq!(panes.attr("data-view"), Some("split"));
+    assert_eq!(
+        panes.attr("style"),
+        Some("--drawer-terminal: 55fr; --drawer-diff: 45fr;")
+    );
+
+    let splitter = by_id(&dom, "drawer-splitter");
+    assert_eq!(splitter.attr("role"), Some("separator"));
+    assert_eq!(splitter.attr("tabindex"), Some("0"));
+    assert_eq!(splitter.attr("aria-orientation"), Some("horizontal"));
+    assert_eq!(splitter.attr("aria-valuenow"), Some("55"));
+    assert_eq!(splitter.attr("aria-valuemin"), Some("15"));
+    assert_eq!(splitter.attr("aria-valuemax"), Some("85"));
+
+    let splitter_id = splitter.element_id(&dom);
+    let panes_id = panes.element_id(&dom);
+    events::resize_event(&dom, panes_id, Some((600.0, 506.0)), (600.0, 506.0));
+    flush(&mut dom);
+
+    // Keyboard adjustments.
+    dispatch_key(&mut dom, splitter_id, Key::ArrowDown);
+    assert_eq!(
+        by_id(&dom, "drawer-splitter").attr("aria-valuenow"),
+        Some("57")
+    );
+    dispatch_key(
+        &mut dom,
+        splitter_id,
+        KeyData {
+            key: Key::ArrowUp,
+            modifiers: Modifiers::SHIFT,
+            composing: false,
+            repeating: false,
+        },
+    );
+    assert_eq!(
+        by_id(&dom, "drawer-splitter").attr("aria-valuenow"),
+        Some("52")
+    );
+    dispatch_key(&mut dom, splitter_id, Key::End);
+    assert_eq!(
+        by_id(&dom, "drawer-splitter").attr("aria-valuenow"),
+        Some("81")
+    );
+    dispatch_key(&mut dom, splitter_id, Key::Home);
+    assert_eq!(
+        by_id(&dom, "drawer-splitter").attr("aria-valuenow"),
+        Some("19")
+    );
+
+    // Pointer drag + double-click reset to 55/45.
+    events::pointer_down(&dom, splitter_id, 1, 200.0, 100.0);
+    events::pointer_move(&dom, panes_id, 1, 200.0, 200.0);
+    flush(&mut dom);
+    assert_eq!(
+        by_id(&dom, "drawer-splitter").attr("aria-valuenow"),
+        Some("39")
+    );
+    events::pointer_up(&dom, panes_id, 1, 200.0, 200.0);
+    flush(&mut dom);
+    events::double_click(&dom, splitter_id);
+    flush(&mut dom);
+    assert_eq!(
+        by_id(&dom, "drawer-panes").attr("style"),
+        Some("--drawer-terminal: 55fr; --drawer-diff: 45fr;")
+    );
+
+    // Absent in Terminal and Diff views.
+    for view_attr in ["terminal", "diff"] {
+        let tab = find(&dom, &[("data-view", view_attr), ("type", "button")])
+            .unwrap()
+            .element_id(&dom);
+        events::click(&dom, tab);
+        flush(&mut dom);
+        assert!(find(&dom, &[("id", "drawer-splitter")]).is_none());
+    }
+}
+
+#[test]
+fn layout_split_math_clamps_pixel_mins_and_handles_tiny_containers() {
+    use core_protocol::LayoutConfig;
+    use ui_app::layout_split::{
+        ActiveDrag, SplitterKind, apply_splitter_drag, apply_splitter_key, effective_bounds,
+    };
+
+    let config = LayoutConfig::default();
+
+    // Normal container (1446px -> 1440px usable): pixel min 200px (~13.9%) < ratio min 15%.
+    assert_eq!(
+        effective_bounds(SplitterKind::WorkspaceTwoPane, config, Some(1446.0)),
+        (0.15, 0.85)
+    );
+    // Smaller container (506px -> 500px usable): pixel min 200px -> 40%..60%.
+    assert_eq!(
+        effective_bounds(SplitterKind::WorkspaceTwoPane, config, Some(506.0)),
+        (0.4, 0.6)
+    );
+    // Tiny container narrower than 2 * min_px gracefully falls back to ratio bounds.
+    assert_eq!(
+        effective_bounds(SplitterKind::WorkspaceTwoPane, config, Some(120.0)),
+        (0.15, 0.85)
+    );
+
+    // Drag with None extent leaves config unchanged.
+    let drag = ActiveDrag {
+        splitter: SplitterKind::WorkspaceTwoPane,
+        pointer_id: 1,
+        start_client_pos: 100.0,
+        start_config: config,
+        container_extent_px: None,
+    };
+    assert_eq!(apply_splitter_drag(drag, 250.0), config);
+
+    // Keyboard with Ctrl modifier is ignored.
+    assert!(
+        apply_splitter_key(
+            SplitterKind::DrawerVertical,
+            config,
+            &Key::ArrowDown,
+            Modifiers::CONTROL,
+            Some(600.0),
+        )
+        .is_none()
+    );
+}

@@ -78,6 +78,14 @@ impl HtmlEventConverter for TestEventConverter {
         ResizeData::new(*data.downcast::<ResizeMeasurements>().unwrap())
     }
 
+    fn convert_pointer_data(&self, data: &PlatformEventData) -> PointerData {
+        PointerData::new(
+            data.downcast::<TestPointerData>()
+                .copied()
+                .unwrap_or_default(),
+        )
+    }
+
     unused_events! {
         convert_animation_data -> AnimationData,
         convert_cancel_data -> CancelData,
@@ -86,7 +94,6 @@ impl HtmlEventConverter for TestEventConverter {
         convert_drag_data -> DragData,
         convert_image_data -> ImageData,
         convert_media_data -> MediaData,
-        convert_pointer_data -> PointerData,
         convert_scroll_data -> ScrollData,
         convert_selection_data -> SelectionData,
         convert_toggle_data -> ToggleData,
@@ -227,6 +234,167 @@ impl HasResizeData for ResizeMeasurements {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct TestPointerData {
+    pointer_id: i32,
+    x: f64,
+    y: f64,
+    button: Option<MouseButton>,
+}
+
+impl InteractionLocation for TestPointerData {
+    fn client_coordinates(&self) -> ClientPoint {
+        ClientPoint::new(self.x, self.y)
+    }
+
+    fn page_coordinates(&self) -> PagePoint {
+        PagePoint::new(self.x, self.y)
+    }
+
+    fn screen_coordinates(&self) -> ScreenPoint {
+        ScreenPoint::new(self.x, self.y)
+    }
+}
+
+impl InteractionElementOffset for TestPointerData {
+    fn element_coordinates(&self) -> ElementPoint {
+        ElementPoint::zero()
+    }
+}
+
+impl ModifiersInteraction for TestPointerData {
+    fn modifiers(&self) -> Modifiers {
+        Modifiers::empty()
+    }
+}
+
+impl PointerInteraction for TestPointerData {
+    fn held_buttons(&self) -> MouseButtonSet {
+        MouseButtonSet::empty()
+    }
+
+    fn trigger_button(&self) -> Option<MouseButton> {
+        self.button
+    }
+}
+
+impl HasPointerData for TestPointerData {
+    fn pointer_id(&self) -> i32 {
+        self.pointer_id
+    }
+
+    fn width(&self) -> f64 {
+        1.0
+    }
+
+    fn height(&self) -> f64 {
+        1.0
+    }
+
+    fn pressure(&self) -> f32 {
+        0.5
+    }
+
+    fn tangential_pressure(&self) -> f32 {
+        0.0
+    }
+
+    fn tilt_x(&self) -> i32 {
+        0
+    }
+
+    fn tilt_y(&self) -> i32 {
+        0
+    }
+
+    fn twist(&self) -> i32 {
+        0
+    }
+
+    fn pointer_type(&self) -> String {
+        "mouse".into()
+    }
+
+    fn is_primary(&self) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[allow(dead_code)]
+pub fn double_click(dom: &VirtualDom, element: ElementId) {
+    dispatch(dom, element, "dblclick", (), true);
+}
+
+#[allow(dead_code)]
+pub fn pointer_down(
+    dom: &VirtualDom,
+    element: ElementId,
+    pointer_id: i32,
+    x: f64,
+    y: f64,
+) -> Event<PlatformEventData> {
+    dispatch(
+        dom,
+        element,
+        "pointerdown",
+        TestPointerData {
+            pointer_id,
+            x,
+            y,
+            button: Some(MouseButton::Primary),
+        },
+        true,
+    )
+}
+
+#[allow(dead_code)]
+pub fn pointer_move(
+    dom: &VirtualDom,
+    element: ElementId,
+    pointer_id: i32,
+    x: f64,
+    y: f64,
+) -> Event<PlatformEventData> {
+    dispatch(
+        dom,
+        element,
+        "pointermove",
+        TestPointerData {
+            pointer_id,
+            x,
+            y,
+            button: None,
+        },
+        true,
+    )
+}
+
+#[allow(dead_code)]
+pub fn pointer_up(
+    dom: &VirtualDom,
+    element: ElementId,
+    pointer_id: i32,
+    x: f64,
+    y: f64,
+) -> Event<PlatformEventData> {
+    dispatch(
+        dom,
+        element,
+        "pointerup",
+        TestPointerData {
+            pointer_id,
+            x,
+            y,
+            button: Some(MouseButton::Primary),
+        },
+        true,
+    )
 }
 
 #[allow(dead_code)]
