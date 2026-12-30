@@ -3,6 +3,7 @@
 pub mod hooks;
 mod lanes;
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
@@ -21,7 +22,8 @@ use crate::local_ipc::{EventPublisher, RoutedRequest};
 use crate::pty::{PtyCommand, PtyExitEvent, PtySession, PtySize};
 use core_protocol::{
     ClientRequest, ControlReply, CreateTicketMode, HarnessProfile, HookEvent,
-    MAX_HOOK_REASON_BYTES, RequestError, ServerEvent, TaskTicket, TicketDiff, TriageAction,
+    MAX_HOOK_REASON_BYTES, ProjectHarness, RequestError, ServerEvent, TaskTicket, TicketDiff,
+    TriageAction,
 };
 use lanes::Lanes;
 use state_engine::TerminalViewport;
@@ -87,6 +89,7 @@ pub struct TicketSession {
     watcher: Option<Watcher>,
     updates: Option<watch::Receiver<Option<DiffStats>>>,
     _hook_config: Option<hooks::HookConfigGuard>,
+    _lead_context: Option<crate::lead_context::LeadContextGuard>,
     #[cfg(test)]
     fail_after_prefix: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -100,6 +103,16 @@ impl TicketSession {
         params: CreateSessionParams<'_>,
         launch: (ViewportRegistry, &EventPublisher, &OsStr),
     ) -> Result<crate::admission::Admission<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        Self::provision_and_start_with_harnesses(project, params, launch, None)
+    }
+
+    /// Construct a real session with optional pre-probed harness metadata.
+    pub(crate) fn provision_and_start_with_harnesses(
+        project: &crate::admission::TrustedProject,
+        params: CreateSessionParams<'_>,
+        launch: (ViewportRegistry, &EventPublisher, &OsStr),
+        probed_harnesses: Option<&BTreeMap<String, ProjectHarness>>,
+    ) -> Result<crate::admission::Admission<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let (registry, events, ipc_endpoint) = launch;
         let CreateSessionParams {
             base,
@@ -111,6 +124,7 @@ impl TicketSession {
             parent_id,
             verify_cmd,
         } = params;
+        let is_lead = parent_id.is_none();
         let admission = project.provision_and_start(
             base,
             harness,
@@ -130,6 +144,8 @@ impl TicketSession {
                     Some(prompt),
                     mode,
                     verify_cmd,
+                    is_lead,
+                    probed_harnesses,
                 )?;
                 // Attach and scan before launching: a registration failure is still
                 // inside the worktree rollback transaction and owns no child.
@@ -240,6 +256,8 @@ impl TicketSession {
             None,
             CreateTicketMode::Interactive,
             None,
+            false,
+            None,
         )?
         .spawn(registry)
     }
@@ -254,6 +272,7 @@ impl TicketSession {
         other_workspaces: &[PathBuf],
         registry: ViewportRegistry,
         ipc_endpoint: &OsStr,
+        probed_harnesses: Option<&BTreeMap<String, ProjectHarness>>,
         reply: &tokio::sync::oneshot::Sender<ControlReply>,
     ) -> Result<(PathBuf, Self), RequestError> {
         // 1. Primary checkout verification
@@ -395,6 +414,8 @@ impl TicketSession {
             None,
             CreateTicketMode::Interactive,
             None,
+            ticket.parent_id.is_none(),
+            probed_harnesses,
         )
         .map_err(|_| RequestError::SessionIo)?;
         let mut watcher = Watcher::new();
@@ -894,9 +915,11 @@ struct PreparedSession {
     command: PtyCommand,
     lanes: Option<Lanes>,
     hook_config: Option<hooks::HookConfigGuard>,
+    lead_context: Option<crate::lead_context::LeadContextGuard>,
 }
 
 impl PreparedSession {
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         options: &SessionOptions,
         workspace: &Path,
@@ -905,6 +928,8 @@ impl PreparedSession {
         prompt: Option<&str>,
         mode: CreateTicketMode,
         verify_cmd: Option<&str>,
+        is_lead: bool,
+        probed_harnesses: Option<&BTreeMap<String, ProjectHarness>>,
     ) -> io::Result<Self> {
         let lanes = Lanes::load(
             workspace,
@@ -913,13 +938,22 @@ impl PreparedSession {
             harness.profile.prompt_patterns.as_deref(),
             verify_cmd,
         )?;
-        let (command, hook_config) =
-            prepare_command(options, workspace, harness, ipc_endpoint, mode, prompt)?;
+        let (command, hook_config, lead_context) = prepare_command(
+            options,
+            workspace,
+            harness,
+            ipc_endpoint,
+            mode,
+            prompt,
+            is_lead,
+            probed_harnesses,
+        )?;
         Ok(Self {
             ticket: options.ticket.clone(),
             command,
             lanes,
             hook_config,
+            lead_context,
         })
     }
 
@@ -935,6 +969,7 @@ impl PreparedSession {
             command,
             lanes,
             hook_config,
+            lead_context,
         } = self;
         let size = PtySize::default();
         let viewport = registry.register(&ticket, size.rows, size.cols)?;
@@ -955,6 +990,7 @@ impl PreparedSession {
                 watcher: None,
                 updates: None,
                 _hook_config: hook_config,
+                _lead_context: lead_context,
                 #[cfg(test)]
                 fail_after_prefix: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
@@ -1009,6 +1045,7 @@ fn resolve_launch_args<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_command(
     options: &SessionOptions,
     workspace: &Path,
@@ -1016,8 +1053,14 @@ fn prepare_command(
     ipc_endpoint: &OsStr,
     mode: CreateTicketMode,
     prompt: Option<&str>,
-) -> io::Result<(PtyCommand, Option<hooks::HookConfigGuard>)> {
-    let (template_args, launch_args) = resolve_launch_args(&harness.profile, mode, prompt)?;
+    is_lead: bool,
+    probed_harnesses: Option<&BTreeMap<String, ProjectHarness>>,
+) -> io::Result<(
+    PtyCommand,
+    Option<hooks::HookConfigGuard>,
+    Option<crate::lead_context::LeadContextGuard>,
+)> {
+    let (template_args, mut launch_args) = resolve_launch_args(&harness.profile, mode, prompt)?;
     // An absolute filename with its extension keeps ConPTY from looking up
     // the original token again and replacing a suffix such as .tool.
     let mut command = PtyCommand::new(&harness.executable);
@@ -1029,12 +1072,21 @@ fn prepare_command(
         workspace,
         &options.ticket,
     )?;
+    let lead_context = crate::lead_context::configure_command(
+        &mut command,
+        &options.harness,
+        template_args,
+        &mut launch_args,
+        workspace,
+        is_lead,
+        probed_harnesses,
+    )?;
     command.args(&launch_args);
     if let Some(prompt) = prompt {
         command.env("FLEET_CREATE_PROMPT", prompt);
     }
     set_workspace(&mut command, workspace);
-    Ok((command, hook_config))
+    Ok((command, hook_config, lead_context))
 }
 
 fn set_workspace(command: &mut PtyCommand, workspace: &Path) {
@@ -1121,13 +1173,15 @@ mod tests {
             executable: workspace.path().join("custom.cli.exe"),
         };
         for prompt in ["--settings", "--settings=other.json"] {
-            let (command, _) = prepare_command(
+            let (command, _, _) = prepare_command(
                 &options,
                 workspace.path(),
                 &harness,
                 OsStr::new("endpoint"),
                 CreateTicketMode::Headless,
                 Some(prompt),
+                false,
+                None,
             )
             .unwrap();
             #[cfg(unix)]
@@ -1182,6 +1236,7 @@ mod tests {
             watcher: None,
             updates: None,
             _hook_config: None,
+            _lead_context: None,
             fail_after_prefix: std::sync::atomic::AtomicBool::new(true),
             write_calls: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -1281,6 +1336,7 @@ mod tests {
             watcher: None,
             updates: None,
             _hook_config: None,
+            _lead_context: None,
             fail_after_prefix: std::sync::atomic::AtomicBool::new(true),
             write_calls: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -1294,5 +1350,199 @@ mod tests {
         ));
         assert!(session.lanes.as_ref().unwrap().awaiting_approval());
         session.finish().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    fn command_env<'a>(command: &'a PtyCommand, key: &str) -> Option<Option<&'a OsStr>> {
+        command
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new(key))
+            .map(|(_, v)| v)
+    }
+
+    #[cfg(windows)]
+    fn command_env<'a>(command: &'a PtyCommand, key: &str) -> Option<Option<&'a OsStr>> {
+        command.get_env(key).map(Some)
+    }
+
+    #[cfg(unix)]
+    fn command_args(command: &PtyCommand) -> Vec<&OsStr> {
+        command.get_args().collect()
+    }
+
+    #[cfg(windows)]
+    fn command_args(command: &PtyCommand) -> Vec<&OsStr> {
+        command.get_argv()[1..]
+            .iter()
+            .map(std::ffi::OsString::as_os_str)
+            .collect()
+    }
+
+    #[test]
+    fn tc_41_06_lead_vs_child_command_preparation() {
+        let dir = tempfile::Builder::new()
+            .prefix("afm41 spaced ")
+            .tempdir()
+            .unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        std::fs::write(dir.path().join("README.md"), "base\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("README.md")).unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let sig = git2::Signature::now("Test", "test@example.invalid").unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            "initial",
+            &repo.find_tree(tree_id).unwrap(),
+            &[],
+        )
+        .unwrap();
+
+        // 1. Lead claude-code (Interactive & Headless) injects env + --append-system-prompt
+        let mut claude_profile = core_protocol::default_profiles()
+            .remove("claude-code")
+            .unwrap();
+        claude_profile.interactive_args = vec!["--interactive".into(), "{prompt}".into()];
+        let claude = ResolvedHarness {
+            profile: claude_profile.clone(),
+            executable: dir.path().join("claude.exe"),
+        };
+        let claude_opts = SessionOptions {
+            workspace: dir.path().into(),
+            ticket: "T-LEAD-1".into(),
+            harness: "claude-code".into(),
+        };
+        let (cmd, _, guard) = prepare_command(
+            &claude_opts,
+            dir.path(),
+            &claude,
+            OsStr::new("endpoint"),
+            CreateTicketMode::Interactive,
+            Some("my task"),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(guard.is_some());
+        assert!(
+            dir.path()
+                .join(crate::lead_context::LEAD_CONTEXT_REL_PATH)
+                .is_file()
+        );
+        assert_eq!(
+            command_env(&cmd, crate::lead_context::FLEET_LEAD_CONTEXT_PATH_ENV),
+            Some(Some(OsStr::new(crate::lead_context::LEAD_CONTEXT_REL_PATH)))
+        );
+        assert_eq!(
+            command_env(&cmd, crate::lead_context::FLEET_LEAD_SYSTEM_PROMPT_ENV),
+            Some(Some(OsStr::new(
+                crate::lead_context::lead_system_prompt_directive()
+            )))
+        );
+        assert_eq!(
+            command_env(&cmd, "FLEET_CREATE_PROMPT"),
+            Some(Some(OsStr::new("my task")))
+        );
+        let args = command_args(&cmd);
+        assert!(args.contains(&OsStr::new("--append-system-prompt")));
+        assert!(args.contains(&OsStr::new("--interactive")));
+        assert!(args.contains(&OsStr::new("{prompt}")));
+        drop(guard);
+
+        // 2. Explicit --system-prompt before -- is preserved without duplicating
+        let mut override_profile = claude_profile;
+        override_profile.interactive_args =
+            vec!["--system-prompt=custom".into(), "--".into(), "tail".into()];
+        let claude_override = ResolvedHarness {
+            profile: override_profile,
+            executable: dir.path().join("claude.exe"),
+        };
+        let (cmd_override, _, guard_override) = prepare_command(
+            &claude_opts,
+            dir.path(),
+            &claude_override,
+            OsStr::new("endpoint"),
+            CreateTicketMode::Interactive,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        let args_override = command_args(&cmd_override);
+        assert!(!args_override.contains(&OsStr::new("--append-system-prompt")));
+        drop(guard_override);
+
+        // 3. Lead codex sets env without extra CLI flags; Child codex removes env
+        let codex = ResolvedHarness {
+            profile: core_protocol::default_profiles().remove("codex").unwrap(),
+            executable: dir.path().join("codex.exe"),
+        };
+        let codex_opts = SessionOptions {
+            workspace: dir.path().into(),
+            ticket: "T-CODEX".into(),
+            harness: "codex".into(),
+        };
+        let (lead_codex, _, guard_codex) = prepare_command(
+            &codex_opts,
+            dir.path(),
+            &codex,
+            OsStr::new("endpoint"),
+            CreateTicketMode::Headless,
+            Some("fix bug"),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            command_env(
+                &lead_codex,
+                crate::lead_context::FLEET_LEAD_CONTEXT_PATH_ENV
+            ),
+            Some(Some(OsStr::new(crate::lead_context::LEAD_CONTEXT_REL_PATH)))
+        );
+        assert_eq!(
+            command_args(&lead_codex),
+            [OsStr::new("exec"), OsStr::new("fix bug")]
+        );
+        drop(guard_codex);
+
+        let (child_codex, _, child_guard) = prepare_command(
+            &codex_opts,
+            dir.path(),
+            &codex,
+            OsStr::new("endpoint"),
+            CreateTicketMode::Headless,
+            Some("fix bug"),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(child_guard.is_none());
+        assert!(
+            !dir.path()
+                .join(crate::lead_context::LEAD_CONTEXT_REL_PATH)
+                .exists()
+        );
+        assert!(matches!(
+            command_env(
+                &child_codex,
+                crate::lead_context::FLEET_LEAD_CONTEXT_PATH_ENV
+            ),
+            None | Some(None)
+        ));
+        assert!(matches!(
+            command_env(
+                &child_codex,
+                crate::lead_context::FLEET_LEAD_SYSTEM_PROMPT_ENV
+            ),
+            None | Some(None)
+        ));
+        assert_eq!(
+            command_args(&child_codex),
+            [OsStr::new("exec"), OsStr::new("fix bug")]
+        );
     }
 }

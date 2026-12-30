@@ -10,6 +10,8 @@ pub mod auth_terminal;
 #[cfg(any(unix, windows))]
 pub mod dependency_reuse;
 pub mod diff_watcher;
+#[cfg(any(unix, windows))]
+pub mod lead_context;
 mod lifecycle;
 #[cfg(any(unix, windows))]
 pub mod local_ipc;

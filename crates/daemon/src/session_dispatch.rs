@@ -813,10 +813,18 @@ impl Dispatcher {
 
     // Admission reuses the existing wire reply and only returns Ok/Error variants.
     #[allow(clippy::result_large_err)]
+    #[allow(clippy::type_complexity)]
     fn check_admission(
         &self,
         request: &ClientRequest,
-    ) -> Result<(&crate::admission::TrustedProject, &str), ControlReply> {
+    ) -> Result<
+        (
+            &crate::admission::TrustedProject,
+            &str,
+            &std::collections::BTreeMap<String, core_protocol::ProjectHarness>,
+        ),
+        ControlReply,
+    > {
         let ClientRequest::CreateTicket {
             title,
             base_branch,
@@ -880,12 +888,18 @@ impl Dispatcher {
         {
             return Err(error_reply(RequestError::Busy));
         }
-        Ok((&project.trusted, project.config.base_branch.as_str()))
+        Ok((
+            &project.trusted,
+            project.config.base_branch.as_str(),
+            &project.info.harnesses,
+        ))
     }
 
     fn admit(&mut self, request: ClientRequest, reply: ReplySender) {
-        let (project, default_base) = match self.check_admission(&request) {
-            Ok((project, default_base)) => (project.clone(), default_base.to_owned()),
+        let (project, default_base, probed_harnesses) = match self.check_admission(&request) {
+            Ok((project, default_base, harnesses)) => {
+                (project.clone(), default_base.to_owned(), harnesses.clone())
+            }
             Err(response) => {
                 let _ = reply.send(response);
                 return;
@@ -938,7 +952,7 @@ impl Dispatcher {
                 )
                 .into())
             } else {
-                TicketSession::provision_and_start(
+                TicketSession::provision_and_start_with_harnesses(
                     &project,
                     CreateSessionParams {
                         base: &effective_base,
@@ -951,6 +965,7 @@ impl Dispatcher {
                         verify_cmd: verify_cmd.as_deref(),
                     },
                     (registry, &events, &endpoint),
+                    Some(&probed_harnesses),
                 )
             };
             (reply, key, outcome)
@@ -1121,6 +1136,7 @@ impl Dispatcher {
             .collect();
         let trusted = project.trusted.clone();
         let base_branch = project.config.base_branch.clone();
+        let probed_harnesses = project.info.harnesses.clone();
         let root = self.config.worktree_root.clone();
         let endpoint = self.config.ipc_endpoint.clone();
         let registry = self.registry.clone();
@@ -1134,6 +1150,7 @@ impl Dispatcher {
                 &other_workspaces,
                 registry,
                 &endpoint,
+                Some(&probed_harnesses),
                 &reply,
             );
             (reply, ticket_id, result)

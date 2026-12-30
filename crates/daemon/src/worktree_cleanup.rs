@@ -631,7 +631,10 @@ fn inspect_status(
     ))?;
     for entry in statuses.iter() {
         let status = entry.status() - Status::IGNORED;
-        if status.is_empty() || hook.is_some_and(|filter| managed_hook_only(repo, filter, &entry)) {
+        if status.is_empty()
+            || hook.is_some_and(|filter| managed_hook_only(repo, filter, &entry))
+            || managed_lead_context_only(repo, &entry)
+        {
             continue;
         }
         record_path(&mut risks, entry.path_bytes());
@@ -681,6 +684,20 @@ fn inspect_status(
 fn record_path(risks: &mut Sha256, path: &[u8]) {
     risks.update((path.len() as u64).to_le_bytes());
     risks.update(path);
+}
+
+fn managed_lead_context_only(repo: &Repository, entry: &git2::StatusEntry<'_>) -> bool {
+    if entry.status() != Status::WT_NEW {
+        return false;
+    }
+    let Some(relative) = entry.path().ok().map(Path::new) else {
+        return false;
+    };
+    if relative != Path::new(crate::lead_context::LEAD_CONTEXT_REL_PATH) {
+        return false;
+    }
+    repo.workdir()
+        .is_some_and(crate::lead_context::is_managed_lead_context_file)
 }
 
 fn managed_hook_only(
