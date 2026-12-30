@@ -11,6 +11,7 @@ pub mod fleet_state;
 pub mod inspection_drawer;
 mod ipc;
 pub mod launch_env;
+pub mod layout_split;
 pub mod modal_router;
 pub mod project_picker;
 pub mod project_switch;

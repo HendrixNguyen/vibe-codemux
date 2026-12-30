@@ -1,12 +1,16 @@
-use std::{borrow::Cow, ffi::OsString};
+use std::{borrow::Cow, ffi::OsString, rc::Rc};
 
-use core_protocol::{TaskTicket, Vt100Snapshot};
+use core_protocol::{LayoutConfig, TaskTicket, Vt100Snapshot};
 use dioxus::prelude::*;
 
 use crate::{
     badges::TicketStatusBadge,
     chrome::InputMode,
     fleet_state::ProjectSnapshot,
+    layout_split::{
+        ActiveDrag, LayoutResizeSync, SPLIT_DRAGGING_CLASS, SplitHandle, SplitterKind,
+        apply_splitter_drag, drawer_grid_style,
+    },
     ticket_navigation::{has_activation_modifiers, is_activation_key, stop_activation_keydown},
     viewport_stream::ViewportStreamStatus,
 };
@@ -22,7 +26,7 @@ pub const DRAWER_MODE_BADGE_CLASS: &str =
     "rounded border border-zinc-700 px-2 py-1 font-mono text-xs uppercase text-zinc-300";
 pub const DRAWER_PASSTHROUGH_BADGE_CLASS: &str = "rounded border border-emerald-500/30 bg-emerald-500/15 px-2 py-1 font-mono text-xs uppercase text-emerald-300";
 pub const DRAWER_PANES_SPLIT_CLASS: &str =
-    "grid min-h-0 min-w-0 flex-1 grid-rows-[55fr_45fr] overflow-hidden";
+    "grid min-h-0 min-w-0 flex-1 overflow-hidden drawer-split-panes";
 pub const DRAWER_PANES_SINGLE_CLASS: &str =
     "grid min-h-0 min-w-0 flex-1 grid-rows-1 overflow-hidden";
 pub const DRAWER_PLACEHOLDER_PANE_CLASS: &str =
@@ -201,6 +205,37 @@ pub fn DrawerToolbar(
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct DrawerSplitContext {
+    pub config: Signal<LayoutConfig>,
+    pub container_height_px: Signal<Option<f64>>,
+    pub active_drag: Signal<Option<ActiveDrag>>,
+    pub on_drag_start: EventHandler<(SplitterKind, PointerEvent)>,
+    pub on_commit: EventHandler<LayoutConfig>,
+}
+
+#[component]
+pub(crate) fn DrawerSplitSeparator() -> Element {
+    let Some(split) = try_use_context::<DrawerSplitContext>() else {
+        return rsx! {};
+    };
+    let active = split
+        .active_drag
+        .read()
+        .is_some_and(|drag| drag.splitter == SplitterKind::DrawerVertical);
+    rsx! {
+        SplitHandle {
+            kind: SplitterKind::DrawerVertical,
+            config: (split.config)(),
+            container_extent_px: (split.container_height_px)(),
+            active,
+            on_drag_start: split.on_drag_start,
+            on_key_commit: split.on_commit,
+            on_reset: split.on_commit,
+        }
+    }
+}
+
 /// The body occupies the view's pane grid. The optional footer sits below it.
 #[component]
 pub fn InspectionDrawer(
@@ -216,7 +251,49 @@ pub fn InspectionDrawer(
     daemon_connected: bool,
     body: Option<Element>,
     footer: Option<Element>,
+    #[props(default)] layout_config: Option<Signal<LayoutConfig>>,
+    #[props(default)] on_layout_commit: Option<EventHandler<LayoutConfig>>,
 ) -> Element {
+    let local_config = use_signal(LayoutConfig::default);
+    let mut config = layout_config.unwrap_or(local_config);
+    let mut panes_height_px = use_signal(|| None::<f64>);
+    let mut panes_element = use_signal(|| None::<Rc<MountedData>>);
+    let mut active_drag = use_signal(|| None::<ActiveDrag>);
+    let resize_sync = try_use_context::<LayoutResizeSync>();
+
+    let commit = use_callback(move |next: LayoutConfig| {
+        let clamped = next.clamped();
+        config.set(clamped);
+        if let Some(handler) = on_layout_commit {
+            handler.call(clamped);
+        } else if let Some(mut sync) = resize_sync {
+            sync.trigger();
+        }
+    });
+    let on_drag_start = use_callback(move |(splitter, event): (SplitterKind, PointerEvent)| {
+        active_drag.set(Some(ActiveDrag {
+            splitter,
+            pointer_id: event.data().pointer_id(),
+            start_client_pos: event.data().client_coordinates().y,
+            start_config: *config.peek(),
+            container_extent_px: *panes_height_px.peek(),
+        }));
+    });
+    use_context_provider(|| DrawerSplitContext {
+        config,
+        container_height_px: panes_height_px,
+        active_drag,
+        on_drag_start,
+        on_commit: commit,
+    });
+
+    let panes_class = if active_drag().is_some() {
+        format!("{} {SPLIT_DRAGGING_CLASS}", view.panes_class())
+    } else {
+        view.panes_class().to_owned()
+    };
+    let panes_style = drawer_grid_style(view, config().drawer);
+
     rsx! {
         aside {
             id: "inspection-drawer",
@@ -228,7 +305,72 @@ pub fn InspectionDrawer(
                 id: "drawer-panes",
                 "data-view": "{view.data_view()}",
                 "data-ticket-id": "{ticket_id}",
-                class: "{view.panes_class()}",
+                class: "{panes_class}",
+                style: panes_style,
+                onmounted: move |event: MountedEvent| {
+                    let element = event.data();
+                    panes_element.set(Some(element.clone()));
+                    spawn(async move {
+                        if let Ok(rect) = element.get_client_rect().await
+                            && rect.height().is_finite()
+                            && rect.height() > 0.0
+                        {
+                            panes_height_px.set(Some(rect.height()));
+                        }
+                    });
+                },
+                onresize: move |event: ResizeEvent| {
+                    let data = event.data();
+                    if let Ok(size) = data
+                        .get_content_box_size()
+                        .or_else(|_| data.get_border_box_size())
+                        && size.height.is_finite()
+                        && size.height > 0.0
+                    {
+                        panes_height_px.set(Some(size.height));
+                    }
+                },
+                onpointermove: move |event: PointerEvent| {
+                    let Some(drag) = *active_drag.peek() else {
+                        return;
+                    };
+                    if drag.pointer_id != event.data().pointer_id() {
+                        return;
+                    }
+                    event.prevent_default();
+                    let next = apply_splitter_drag(drag, event.data().client_coordinates().y);
+                    config.set(next);
+                },
+                onpointerup: move |event: PointerEvent| {
+                    let Some(drag) = *active_drag.peek() else {
+                        return;
+                    };
+                    if drag.pointer_id != event.data().pointer_id() {
+                        return;
+                    }
+                    active_drag.set(None);
+                    let final_config = apply_splitter_drag(drag, event.data().client_coordinates().y);
+                    if final_config != drag.start_config {
+                        commit.call(final_config);
+                    } else if let Some(mut sync) = resize_sync {
+                        sync.trigger();
+                    }
+                },
+                onpointercancel: move |event: PointerEvent| {
+                    let Some(drag) = *active_drag.peek() else {
+                        return;
+                    };
+                    if drag.pointer_id != event.data().pointer_id() {
+                        return;
+                    }
+                    active_drag.set(None);
+                    let current = config.peek().clamped();
+                    if current != drag.start_config {
+                        commit.call(current);
+                    } else if let Some(mut sync) = resize_sync {
+                        sync.trigger();
+                    }
+                },
                 if let Some(content) = body {
                     {content}
                 } else {
@@ -292,6 +434,9 @@ fn DrawerPlaceholder(
                     }
                 }
             }
+        }
+        if view == DrawerView::Split {
+            DrawerSplitSeparator {}
         }
         if view != DrawerView::Terminal {
             DrawerDiffPane { view }

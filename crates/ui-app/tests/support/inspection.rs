@@ -9,7 +9,8 @@ use std::{
 };
 
 use core_protocol::{
-    KeybindingsLoadResult, TaskTicket, TicketLane, VIEWPORT_LINKS_CAPABILITY, Vt100Snapshot,
+    KeybindingsLoadResult, LayoutConfigLoadResult, TaskTicket, TicketLane,
+    VIEWPORT_LINKS_CAPABILITY, Vt100Snapshot,
 };
 use dioxus::{
     core::{
@@ -29,6 +30,7 @@ use ui_app::{
     clipboard::{ClipboardAccess, ClipboardError, ClipboardService, SelectionReader},
     fleet_state::FleetUiState,
     inspection_drawer::InspectionContext,
+    layout_split::LayoutStorage,
     shell::{WORKSPACE_CLOSED_CLASS, WORKSPACE_SPLIT_CLASS},
     viewport_stream::{ViewportStreamStatus, viewport_endpoint},
 };
@@ -434,6 +436,23 @@ impl RenderedElementBacking for FocusLog {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct RectElementBacking(pub Rc<Cell<dioxus::html::geometry::PixelsRect>>);
+
+impl RenderedElementBacking for RectElementBacking {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn get_client_rect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = MountedResult<dioxus::html::geometry::PixelsRect>>>> {
+        let rect = self.0.get();
+        Box::pin(async move { Ok(rect) })
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct MemoryClipboard(Rc<RefCell<Option<String>>>);
 
@@ -486,6 +505,10 @@ impl MountedApp {
         let mut dom = VirtualDom::new(App);
         dom.provide_root_context(ControlEndpoint(endpoint));
         dom.provide_root_context(KeybindingsLoadResult::default());
+        dom.provide_root_context(LayoutStorage::from_fns(
+            LayoutConfigLoadResult::default,
+            |_| Ok(()),
+        ));
         dom.provide_root_context(MemoryClipboard::default().service());
         dom.provide_root_context(empty_selection());
         provide_context(&mut dom);
