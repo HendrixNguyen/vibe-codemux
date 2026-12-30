@@ -66,7 +66,8 @@ struct Output {
 }
 
 /// Bidirectional Windows PTY. Dropping the session closes subscriptions;
-/// the supervisor terminates a live direct child and releases the ConPTY.
+/// the supervisor terminates a live direct child (and any Job Object
+/// descendants when `kill_process_tree` is enabled) and releases the ConPTY.
 pub struct PtySession {
     pub(super) ticket_id: String,
     output: Mutex<Output>,
@@ -206,7 +207,11 @@ impl PtySession {
                 };
                 let (result, cancelled) = supervise(&mut running, &control);
                 let Running { child, master, job } = running;
-                let result = job.map_or(Ok(()), contained::stop_job).and(result);
+                let result = job
+                    .map_or(Ok(()), |job| {
+                        contained::stop_job(job, contained::JOB_DRAIN_DEADLINE)
+                    })
+                    .and(result);
                 finish_supervisor(
                     event_ticket_id,
                     result,
@@ -223,7 +228,9 @@ impl PtySession {
         if let Err(thread_channel::SendError(mut running)) =
             launch.send(Running { child, master, job })
         {
-            drop(running.job.take());
+            if let Some(job) = running.job.take() {
+                let _ = contained::stop_job(job, contained::JOB_DRAIN_DEADLINE);
+            }
             let _ = terminate(&mut running.child);
             return Err(io::Error::other("ConPTY supervisor exited before startup"));
         }
@@ -436,7 +443,7 @@ fn supervise(
             Ok(_) | Err(thread_channel::RecvTimeoutError::Timeout) => (),
             Err(thread_channel::RecvTimeoutError::Disconnected) => {
                 let result = if let Some(job) = running.job.take() {
-                    match contained::stop_job(job) {
+                    match contained::stop_job(job, contained::JOB_DRAIN_DEADLINE) {
                         Ok(()) => running.child.wait(),
                         Err(error) => {
                             let _ = terminate(&mut running.child);
