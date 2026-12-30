@@ -710,6 +710,10 @@ async fn command_reply(
                 | ClientRequest::RemoveTicket { .. }
                 | ClientRequest::StartAuthSession { .. }
                 | ClientRequest::StopAuthSession { .. }
+                | ClientRequest::TriageAction {
+                    action: core_protocol::TriageAction::TriggerMerge,
+                    ..
+                }
         );
         let (reply, receive) = oneshot::channel();
         requests

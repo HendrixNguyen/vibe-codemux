@@ -285,39 +285,86 @@ pub(crate) fn repo_hash(checkout: &Path) -> String {
     )
 }
 
-/// Follow HEAD one hop at a time: resolving it outright loses unborn targets.
-fn check_head(repo: &Repository, branch: &str) -> Result<(), Cause> {
-    let mut reference = repo.find_reference("HEAD")?;
+fn check_symbolic_chain(
+    repo: &Repository,
+    mut target: String,
+    branch: &str,
+    checkout_label: &Path,
+) -> Result<(), Cause> {
     let mut seen = HashSet::new();
-    while let Some(target) = reference.symbolic_target()? {
+    loop {
         // The filesystem housing Git's loose refs can be case-insensitive
         // regardless of OS (including mounted filesystems).
         if target.eq_ignore_ascii_case(branch) {
-            return Err(format!("{branch} selected by checkout {}", repo.path().display()).into());
+            return Err(
+                format!("{branch} selected by checkout {}", checkout_label.display()).into(),
+            );
         }
-        if !seen.insert(target.to_owned()) {
+        if !seen.insert(target.clone()) {
             return Err(invalid("cyclic checkout HEAD").into());
         }
-        reference = match repo.find_reference(target) {
+        let reference = match repo.find_reference(&target) {
             Err(e) if e.code() == ErrorCode::NotFound => break,
             result => result?,
         };
+        match reference.symbolic_target()? {
+            Some(next) => target = next.to_owned(),
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+/// Follow HEAD one hop at a time: resolving it outright loses unborn targets.
+fn check_head(repo: &Repository, branch: &str) -> Result<(), Cause> {
+    let reference = repo.find_reference("HEAD")?;
+    if let Some(target) = reference.symbolic_target()? {
+        check_symbolic_chain(repo, target.to_owned(), branch, repo.path())?;
+    }
+    Ok(())
+}
+
+/// Read a prunable linked worktree's admin `HEAD` directly so missing external
+/// checkout directories (e.g. deleted `/tmp` worktrees) do not break unrelated
+/// provisioning, merge, or cleanup while still protecting selected branches.
+fn check_worktree_admin_head(repo: &Repository, name: &str, branch: &str) -> Result<(), Cause> {
+    let admin_dir = repo.commondir().join("worktrees").join(name);
+    let head = fs::read_to_string(admin_dir.join("HEAD"))?;
+    let trimmed = head.trim_end_matches(['\r', '\n']);
+    if let Some(target) = trimmed.strip_prefix("ref:").map(str::trim) {
+        if target.is_empty() {
+            return Err(invalid("invalid worktree HEAD").into());
+        }
+        check_symbolic_chain(repo, target.to_owned(), branch, &admin_dir)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_unselected_linked(repo: &Repository, branch: &str) -> Result<(), Cause> {
+    for name in repo.worktrees()?.iter() {
+        let name = name?.ok_or_else(|| invalid("invalid linked checkout name"))?;
+        let wt = repo.find_worktree(name)?;
+        match Repository::open_from_worktree(&wt) {
+            Ok(wt_repo) => check_head(&wt_repo, branch)?,
+            Err(open_err) => {
+                if wt.is_prunable(None).unwrap_or(false) {
+                    check_worktree_admin_head(repo, name, branch)?;
+                } else {
+                    return Err(open_err.into());
+                }
+            }
+        }
     }
     Ok(())
 }
 
 pub(crate) fn ensure_unselected(repo: &Repository, branch: &str) -> Result<(), Cause> {
     check_head(repo, branch)?;
-    for name in repo.worktrees()?.iter() {
-        let wt =
-            repo.find_worktree(name?.ok_or_else(|| invalid("invalid linked checkout name"))?)?;
-        check_head(&Repository::open_from_worktree(&wt)?, branch)?;
-    }
-    Ok(())
+    ensure_unselected_linked(repo, branch)
 }
 
 /// Use the target tree's attributes, not files or index entries from the primary.
-fn check_filters(repo: &Repository, tree: &git2::Tree<'_>) -> Result<(), Cause> {
+pub(crate) fn check_filters(repo: &Repository, tree: &git2::Tree<'_>) -> Result<(), Cause> {
     let config = repo.config()?.snapshot()?;
     let mut index = repo.index()?;
     index.read_tree(tree)?;

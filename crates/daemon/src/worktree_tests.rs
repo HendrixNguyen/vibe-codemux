@@ -899,3 +899,44 @@ fn concurrent_calls_leave_exactly_one_worktree() {
     });
     fixture.assert_primary_unchanged();
 }
+
+#[test]
+fn prunable_linked_worktree_allows_provisioning_unless_branch_selected() {
+    let fixture = Fixture::new();
+    let stale_path = fixture._temp.path().join("stale-detached");
+    let stale_wt = fixture
+        .repo
+        .worktree("stale-detached", &stale_path, None)
+        .unwrap();
+    let stale_repo = Repository::open_from_worktree(&stale_wt).unwrap();
+    stale_repo.set_head_detached(fixture.main).unwrap();
+    drop(stale_repo);
+    drop(stale_wt);
+    fs::remove_dir_all(&stale_path).unwrap();
+    assert!(
+        fixture
+            .repo
+            .find_worktree("stale-detached")
+            .unwrap()
+            .is_prunable(None)
+            .unwrap()
+    );
+
+    let created = provision(&fixture.checkout, ID, SLUG, Some(&fixture.root)).unwrap();
+    assert!(created.path.exists());
+
+    // A prunable linked worktree whose admin HEAD still points at a branch must remain protected.
+    let protected_branch = "refs/heads/fleet/t-105-slug";
+    let admin_head = fixture
+        .repo
+        .commondir()
+        .join("worktrees")
+        .join("stale-detached")
+        .join("HEAD");
+    fs::write(&admin_head, format!("ref: {protected_branch}\n")).unwrap();
+    let err = crate::worktree::ensure_unselected(&fixture.repo, protected_branch).unwrap_err();
+    assert!(
+        err.to_string().contains("selected by checkout"),
+        "unexpected error: {err}"
+    );
+}

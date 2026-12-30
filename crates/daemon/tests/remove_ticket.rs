@@ -1000,6 +1000,7 @@ async fn start_worker(running: &Running) -> (String, ProvisionedWorktree) {
             parent_id: None,
             client_request_key: None,
             expected_project_revision: None,
+            verify_cmd: None,
         })
         .await;
     let ControlReply::Ok {
@@ -1586,6 +1587,7 @@ wait
             parent_id: None,
             client_request_key: None,
             expected_project_revision: None,
+            verify_cmd: None,
         })
         .await;
     let ControlReply::Ok {

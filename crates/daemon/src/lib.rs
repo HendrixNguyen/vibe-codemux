@@ -20,6 +20,8 @@ pub mod pty;
 #[cfg(any(unix, windows))]
 pub mod session_dispatch;
 #[cfg(any(unix, windows))]
+pub(crate) mod ticket_merge;
+#[cfg(any(unix, windows))]
 pub mod ticket_session;
 #[cfg(any(unix, windows))]
 mod ticket_state;

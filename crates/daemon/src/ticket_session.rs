@@ -68,6 +68,8 @@ pub struct CreateSessionParams<'a> {
     pub prompt: &'a str,
     pub mode: CreateTicketMode,
     pub root: Option<&'a Path>,
+    pub parent_id: Option<&'a str>,
+    pub verify_cmd: Option<&'a str>,
 }
 
 pub struct TicketSession {
@@ -106,6 +108,8 @@ impl TicketSession {
             prompt,
             mode,
             root,
+            parent_id,
+            verify_cmd,
         } = params;
         let admission = project.provision_and_start(
             base,
@@ -125,6 +129,7 @@ impl TicketSession {
                     ipc_endpoint,
                     Some(prompt),
                     mode,
+                    verify_cmd,
                 )?;
                 // Attach and scan before launching: a registration failure is still
                 // inside the worktree rollback transaction and owns no child.
@@ -140,11 +145,17 @@ impl TicketSession {
                 let mut session = prepared.spawn(registry.clone())?;
                 session.watcher = Some(watcher);
                 session.updates = Some(updates);
-                let initial =
-                    lanes::initial_ticket(ticket, harness, worktree.branch.clone(), title);
+                let initial = lanes::initial_ticket(
+                    ticket,
+                    harness,
+                    worktree.branch.clone(),
+                    title,
+                    parent_id,
+                );
                 if let Some(lanes) = &mut session.lanes {
                     lanes.set_title(title);
                     lanes.set_branch(worktree.branch.clone());
+                    lanes.set_parent_id(parent_id);
                 } else {
                     session.watched_ticket = Some(initial.clone());
                 }
@@ -228,6 +239,7 @@ impl TicketSession {
             ipc_endpoint,
             None,
             CreateTicketMode::Interactive,
+            None,
         )?
         .spawn(registry)
     }
@@ -382,6 +394,7 @@ impl TicketSession {
             ipc_endpoint,
             None,
             CreateTicketMode::Interactive,
+            None,
         )
         .map_err(|_| RequestError::SessionIo)?;
         let mut watcher = Watcher::new();
@@ -435,6 +448,7 @@ impl TicketSession {
                 harness,
                 branch,
                 &self.ticket,
+                None,
             ));
         } else if let Some(lanes) = &mut self.lanes {
             lanes.set_branch(branch);
@@ -813,6 +827,41 @@ impl TicketSession {
                     .map_err(|_| RequestError::SessionIo)?;
                 lanes.dismiss_hook_prompt(prompt_id, visible.as_deref(), events)
             }
+            ClientRequest::TriageAction {
+                ticket_id,
+                action: TriageAction::SendReply(text),
+            } => {
+                if ticket_id != &self.ticket {
+                    return Err(RequestError::NotFound);
+                }
+                let normalized = normalize_reply(text)?;
+                if let Some(lanes) = &self.lanes {
+                    if lanes.awaiting_approval() {
+                        let visible = self
+                            .viewport
+                            .last_nonblank_row_with_index()
+                            .map_err(|_| RequestError::SessionIo)?;
+                        let decision = lanes
+                            .plan_reply(&normalized)
+                            .ok_or(RequestError::InvalidRequest)?;
+                        let state_engine::Effect::WritePty(bytes) = &decision.effect else {
+                            return Err(RequestError::SessionIo);
+                        };
+                        self.write(bytes).await?;
+                        self.lanes
+                            .as_mut()
+                            .unwrap()
+                            .reply_delivered(decision, visible, events)
+                            .map_err(|_| RequestError::SessionIo)
+                    } else if lanes.is_working() {
+                        self.write(normalized.as_bytes()).await
+                    } else {
+                        Err(RequestError::InvalidRequest)
+                    }
+                } else {
+                    self.write(normalized.as_bytes()).await
+                }
+            }
             _ => Err(RequestError::UnsupportedRequest),
         }
     }
@@ -855,12 +904,14 @@ impl PreparedSession {
         ipc_endpoint: &OsStr,
         prompt: Option<&str>,
         mode: CreateTicketMode,
+        verify_cmd: Option<&str>,
     ) -> io::Result<Self> {
         let lanes = Lanes::load(
             workspace,
             &options.ticket,
             &options.harness,
             harness.profile.prompt_patterns.as_deref(),
+            verify_cmd,
         )?;
         let (command, hook_config) =
             prepare_command(options, workspace, harness, ipc_endpoint, mode, prompt)?;
@@ -991,6 +1042,20 @@ fn set_workspace(command: &mut PtyCommand, workspace: &Path) {
     command.current_dir(workspace);
     #[cfg(windows)]
     command.cwd(workspace);
+}
+
+fn normalize_reply(text: &str) -> Result<String, RequestError> {
+    if text.trim().is_empty() || text.contains('\0') || text.len() > INPUT_LIMIT {
+        return Err(RequestError::InvalidRequest);
+    }
+    let mut normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    if !normalized.ends_with('\r') {
+        normalized.push('\r');
+    }
+    if normalized.len() > INPUT_LIMIT {
+        return Err(RequestError::InvalidRequest);
+    }
+    Ok(normalized)
 }
 
 #[cfg(test)]
@@ -1178,6 +1243,56 @@ mod tests {
             2,
             "only the original and changed prompts may be written"
         );
+        session.finish().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tc_39_06_send_reply_failure_does_not_leave_needs_you() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let server = IpcServer::bind(dir.path().join("ipc.sock")).unwrap();
+        let events = server.publisher();
+        let registry = ViewportRegistry::default();
+        let viewport = registry.register("T-23", 24, 80).unwrap();
+        let (exit_tx, exits) = mpsc::unbounded_channel();
+        let mut command = PtyCommand::new("/bin/sh");
+        command.args(["-c", "sleep 30"]);
+        let pty = PtySession::spawn("T-23", command, PtySize::default(), exit_tx).unwrap();
+        let mut lanes = Lanes::fixture();
+        viewport.feed(b"Allow command? [y/N]").unwrap();
+        lanes
+            .observe_prompt(viewport.last_nonblank_row_with_index().unwrap(), &events)
+            .unwrap();
+        assert!(lanes.awaiting_approval());
+        let mut session = TicketSession {
+            ticket: "T-23".into(),
+            pty,
+            registry,
+            viewport,
+            exits,
+            exit: None,
+            reaped: Arc::default(),
+            fail_reap: false,
+            lanes: Some(lanes),
+            watched_ticket: None,
+            watcher: None,
+            updates: None,
+            _hook_config: None,
+            fail_after_prefix: std::sync::atomic::AtomicBool::new(true),
+            write_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let request = ClientRequest::TriageAction {
+            ticket_id: "T-23".into(),
+            action: TriageAction::SendReply("yes".into()),
+        };
+        assert!(matches!(
+            session.apply(request, &events).await,
+            Err(RequestError::SessionIo)
+        ));
+        assert!(session.lanes.as_ref().unwrap().awaiting_approval());
         session.finish().await.unwrap();
     }
 }

@@ -3,7 +3,7 @@ use std::{collections::HashMap, error::Error, ffi::OsString, future::Future, io,
 
 use core_protocol::{
     AuthSessionInfo, AuthSessionState, ClientRequest, ControlReply, CreateTicketMode, RemoveStatus,
-    RemoveTicketOutcome, RequestError,
+    RemoveTicketOutcome, RequestError, TicketLane, TriageAction,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -19,6 +19,7 @@ use crate::{
     },
     local_ipc::{EventPublisher, RoutedRequest, viewport::ViewportRegistry},
     project_state::{PreparedSelection, ProjectState},
+    ticket_merge::{self, MergeParams},
     ticket_session::{
         AdmissionSnapshotError, CreateSessionParams, TicketSession, hooks::ManagedHookFilter,
     },
@@ -110,6 +111,10 @@ async fn run_inner(
                 dispatch.complete_selection(outcome);
                 Ok(())
             }
+            outcome = wait_for_task(dispatch.merge.as_mut().map(|pending| &mut pending.task)) => {
+                dispatch.complete_merge(outcome);
+                Ok(())
+            }
             outcome = wait_for_task(dispatch.auth_refresh.as_mut().map(|pending| &mut pending.task)) => {
                 dispatch.complete_auth_refresh(outcome);
                 Ok(())
@@ -188,6 +193,7 @@ struct Dispatcher {
     registry: ViewportRegistry,
     events: EventPublisher,
     selection: Option<PendingSelection>,
+    merge: Option<PendingMerge>,
     auth_refresh: Option<PendingAuthRefresh>,
     auth_start: Option<JoinHandle<AuthStartOutcome>>,
     auth_session: Option<ActiveAuthSession>,
@@ -224,6 +230,7 @@ impl Dispatcher {
             registry,
             events,
             selection: None,
+            merge: None,
             auth_refresh: None,
             auth_start: None,
             auth_session: None,
@@ -321,6 +328,12 @@ impl Dispatcher {
             ClientRequest::ResumeTicket { ticket_id } => {
                 self.resume_ticket(ticket_id, reply);
             }
+            ClientRequest::TriageAction {
+                ticket_id,
+                action: TriageAction::TriggerMerge,
+            } => {
+                self.trigger_merge(ticket_id, reply);
+            }
             ClientRequest::PtyInputBytes { ref ticket_id, .. }
             | ClientRequest::PtyResize { ref ticket_id, .. }
             | ClientRequest::TriageAction { ref ticket_id, .. }
@@ -339,6 +352,10 @@ impl Dispatcher {
 
     fn project_request_pending(&self) -> bool {
         self.selection.is_some() || self.auth_refresh.is_some()
+    }
+
+    fn merge_in_progress(&self) -> bool {
+        self.merge.is_some()
     }
 
     fn removal_in_progress(&self) -> bool {
@@ -368,6 +385,7 @@ impl Dispatcher {
     fn inspect_removal(&mut self, id: String, reply: ReplySender) {
         if self.removal_in_progress()
             || self.project_request_pending()
+            || self.merge_in_progress()
             || self.inspections.len() >= 8
         {
             let _ = reply.send(error_reply(RequestError::Busy));
@@ -398,6 +416,7 @@ impl Dispatcher {
     ) {
         if self.removal_in_progress()
             || self.project_request_pending()
+            || self.merge_in_progress()
             || !self.admissions.is_empty()
             || !self.resumes.is_empty()
         {
@@ -570,6 +589,7 @@ impl Dispatcher {
 
     fn project_change_blocked(&self) -> bool {
         self.project_request_pending()
+            || self.merge_in_progress()
             || !self.admissions.is_empty()
             || !self.resumes.is_empty()
             || self.removal_in_progress()
@@ -796,14 +816,16 @@ impl Dispatcher {
     fn check_admission(
         &self,
         request: &ClientRequest,
-    ) -> Result<&crate::admission::TrustedProject, ControlReply> {
+    ) -> Result<(&crate::admission::TrustedProject, &str), ControlReply> {
         let ClientRequest::CreateTicket {
             title,
+            base_branch,
             parent_id,
             prompt,
             mode,
             client_request_key,
             expected_project_revision,
+            verify_cmd,
             ..
         } = request
         else {
@@ -818,15 +840,24 @@ impl Dispatcher {
                 error_reply(RequestError::InvalidRequest)
             });
         }
-        if self.project_request_pending() || self.removal_in_progress() {
+        if self.project_request_pending() || self.merge_in_progress() || self.removal_in_progress()
+        {
             return Err(error_reply(RequestError::Busy));
         }
         check_project_revision(&self.config.projects, *expected_project_revision)
             .map_err(error_reply)?;
+        let invalid_base = !base_branch.is_empty()
+            && (base_branch.trim().is_empty()
+                || base_branch.len() > 256
+                || base_branch.chars().any(char::is_control));
         if title.trim().is_empty()
             || title.len() > 256
             || title.chars().any(char::is_control)
-            || parent_id.is_some()
+            || invalid_base
+            || parent_id.as_deref().is_some_and(|id| !valid_parent_id(id))
+            || verify_cmd
+                .as_deref()
+                .is_some_and(|cmd| !valid_verify_cmd(cmd))
             || prompt.len() > 8192
             || prompt.contains('\0')
             || (*mode == CreateTicketMode::Headless && prompt.trim().is_empty())
@@ -849,12 +880,12 @@ impl Dispatcher {
         {
             return Err(error_reply(RequestError::Busy));
         }
-        Ok(&project.trusted)
+        Ok((&project.trusted, project.config.base_branch.as_str()))
     }
 
     fn admit(&mut self, request: ClientRequest, reply: ReplySender) {
-        let project = match self.check_admission(&request) {
-            Ok(project) => project.clone(),
+        let (project, default_base) = match self.check_admission(&request) {
+            Ok((project, default_base)) => (project.clone(), default_base.to_owned()),
             Err(response) => {
                 let _ = reply.send(response);
                 return;
@@ -873,7 +904,9 @@ impl Dispatcher {
             base_branch,
             prompt,
             mode,
+            parent_id,
             client_request_key: key,
+            verify_cmd,
             ..
         } = request
         else {
@@ -882,6 +915,11 @@ impl Dispatcher {
         if let Some((key, hash)) = key.as_ref().zip(hash) {
             self.receipts.insert(key.clone(), (hash, None));
         }
+        let effective_base = if base_branch.is_empty() {
+            default_base
+        } else {
+            base_branch
+        };
         let root = self.config.worktree_root.clone();
         let endpoint = self.config.ipc_endpoint.clone();
         let registry = self.registry.clone();
@@ -903,18 +941,83 @@ impl Dispatcher {
                 TicketSession::provision_and_start(
                     &project,
                     CreateSessionParams {
-                        base: &base_branch,
+                        base: &effective_base,
                         harness: &harness_id,
                         title: &title,
                         prompt: &prompt,
                         mode,
                         root: Some(&root),
+                        parent_id: parent_id.as_deref(),
+                        verify_cmd: verify_cmd.as_deref(),
                     },
                     (registry, &events, &endpoint),
                 )
             };
             (reply, key, outcome)
         });
+    }
+
+    fn trigger_merge(&mut self, ticket_id: String, reply: ReplySender) {
+        if !valid_read_ticket_id(&ticket_id) {
+            let _ = reply.send(error_reply(RequestError::InvalidRequest));
+            return;
+        }
+        if self.project_change_blocked() || self.pending_removals.contains_key(&ticket_id) {
+            let _ = reply.send(error_reply(RequestError::Busy));
+            return;
+        }
+        let Some((ticket, worktree_path)) = self.events.ticket_record(&ticket_id) else {
+            let _ = reply.send(error_reply(RequestError::NotFound));
+            return;
+        };
+        let Some(active) = self.config.projects.active() else {
+            let _ = reply.send(error_reply(RequestError::UnsupportedRequest));
+            return;
+        };
+        if self.routes.contains_key(&ticket_id) || ticket.lane != TicketLane::ReadyToMerge {
+            let _ = reply.send(error_reply(RequestError::InvalidRequest));
+            return;
+        }
+        let Some(worktree_path) = worktree_path else {
+            let _ = reply.send(error_reply(RequestError::InvalidRequest));
+            return;
+        };
+        let params = MergeParams {
+            ticket,
+            primary_checkout: active.trusted.checkout().to_owned(),
+            worktree_path,
+            base_branch: active.config.base_branch.clone(),
+        };
+        let task = tokio::task::spawn_blocking(move || ticket_merge::merge_ready_ticket(&params));
+        self.merge = Some(PendingMerge {
+            ticket_id,
+            reply: Some(reply),
+            task,
+        });
+    }
+
+    fn complete_merge(&mut self, outcome: Result<Result<(), RequestError>, JoinError>) {
+        let mut pending = self.merge.take().expect("merge completed");
+        let reply = pending.reply.take().expect("merge has a reply");
+        let response = match outcome {
+            Ok(Ok(())) => {
+                if let Some((mut ticket, _)) = self.events.ticket_record(&pending.ticket_id) {
+                    if let Some(transition) =
+                        state_engine::transition(Some(&ticket.lane), &state_engine::Event::Merge)
+                    {
+                        ticket.lane = transition.lane;
+                        ticket.detached = false;
+                        let _ = self.events.publish_current_ticket(ticket);
+                    }
+                    let _ = self.events.complete_ticket(&pending.ticket_id);
+                }
+                ControlReply::Ok { ticket_id: None }
+            }
+            Ok(Err(code)) => error_reply(code),
+            Err(_) => error_reply(RequestError::SessionIo),
+        };
+        let _ = reply.send(response);
+        self.maybe_start_pending_auth_reprobe();
     }
 
     fn complete_selection(&mut self, outcome: Result<SelectionResult, tokio::task::JoinError>) {
@@ -1171,6 +1274,10 @@ impl Dispatcher {
         if let Some(preparing) = self.selection.as_mut() {
             let outcome = (&mut preparing.task).await;
             self.complete_selection(outcome);
+        }
+        if let Some(merging) = self.merge.as_mut() {
+            let outcome = (&mut merging.task).await;
+            self.complete_merge(outcome);
         }
         if let Some(refreshing) = self.auth_refresh.as_mut() {
             let outcome = (&mut refreshing.task).await;
@@ -1497,6 +1604,24 @@ fn receipt_reply(reply: Option<&ControlReply>) -> ControlReply {
     })
 }
 
+struct PendingMerge {
+    ticket_id: String,
+    reply: Option<ReplySender>,
+    task: JoinHandle<Result<(), RequestError>>,
+}
+
+fn valid_parent_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
+}
+
+fn valid_verify_cmd(cmd: &str) -> bool {
+    !cmd.trim().is_empty()
+        && cmd.len() <= 1024
+        && !cmd.chars().any(char::is_control)
+        && shell_words::split(cmd)
+            .is_ok_and(|parts| parts.first().is_some_and(|bin| !bin.is_empty()))
+}
+
 // Serialization of the typed request has a fixed field order and no map-valued fields.
 fn fingerprint(request: &ClientRequest) -> [u8; 32] {
     Sha256::digest(serde_json::to_vec(request).expect("typed request serializes")).into()
@@ -1561,6 +1686,47 @@ mod tests {
         assert!(has_capacity(3, 1, 1));
         assert!(!has_capacity(3, 2, 1));
         assert!(!has_capacity(3, 3, 0));
+    }
+
+    #[test]
+    fn tc_39_02_parent_id_verify_cmd_and_fingerprint() {
+        use super::{valid_parent_id, valid_verify_cmd};
+
+        assert!(valid_parent_id("T-100"));
+        assert!(valid_parent_id(&"a".repeat(128)));
+        assert!(!valid_parent_id(""));
+        assert!(!valid_parent_id("   "));
+        assert!(!valid_parent_id(&"a".repeat(129)));
+        assert!(!valid_parent_id("T-1\n"));
+        assert!(!valid_parent_id("T-1\0"));
+
+        assert!(valid_verify_cmd("cargo test --locked"));
+        assert!(valid_verify_cmd("script.sh 'arg with spaces'"));
+        assert!(!valid_verify_cmd(""));
+        assert!(!valid_verify_cmd("   "));
+        assert!(!valid_verify_cmd(&"a".repeat(1025)));
+        assert!(!valid_verify_cmd("cmd\n"));
+        assert!(!valid_verify_cmd("echo \"unterminated"));
+        assert!(!valid_verify_cmd("\"\""));
+
+        let base = serde_json::json!({
+            "request": "create_ticket",
+            "title": "Fixture",
+            "harness_id": "codex",
+            "base_branch": "main",
+            "prompt": "Run the tests.",
+            "client_request_key": "test-key"
+        });
+        let hash = |wire| fingerprint(&serde_json::from_value::<ClientRequest>(wire).unwrap());
+        let default = hash(base.clone());
+
+        let mut with_parent = base.clone();
+        with_parent["parent_id"] = "T-100".into();
+        assert_ne!(hash(with_parent), default);
+
+        let mut with_verify = base;
+        with_verify["verify_cmd"] = "cargo test".into();
+        assert_ne!(hash(with_verify), default);
     }
 }
 
