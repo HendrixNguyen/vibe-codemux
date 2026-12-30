@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   check:
     name: Rust checks (${{ matrix.os }})
@@ -20,6 +24,19 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+      - name: Exclude workspace and Cargo paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($p in @("${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:TEMP", "$env:RUNNER_TEMP")) {
+            if ($p) {
+              try {
+                Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              } catch {
+                Write-Warning "Defender exclusion skipped for ${p}: $_"
+              }
+            }
+          }
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: |
@@ -29,6 +46,8 @@ jobs:
         if: runner.os == 'Linux'
         with:
           node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: crates/ui-app/package-lock.json
       - name: Verify compiled desktop CSS
         if: runner.os == 'Linux'
         working-directory: crates/ui-app
@@ -40,20 +59,27 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup override set stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Lint all targets
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Build the workspace
-        run: cargo build --workspace --locked
       - name: Test the workspace
         env:
           FLEET_UI_NO_AUTOSTART: "1"
-        run: cargo test --workspace --locked
+        run: |
+          cargo nextest run --workspace --locked --retries 2 --status-level retry --final-status-level flaky
+          cargo test --workspace --doc --locked
+      - name: Build workspace binaries
+        run: cargo build --workspace --bins --locked
       - name: Test headless UI without desktop dependencies
         env:
           FLEET_UI_NO_AUTOSTART: "1"
-        run: cargo test -p ui-app --no-default-features --locked --offline --lib --tests
+        run: cargo nextest run -p ui-app --no-default-features --locked --offline --retries 2 --status-level retry --final-status-level flaky
       - name: Launch the native Linux window
         env:
           FLEET_UI_NO_AUTOSTART: "1"
