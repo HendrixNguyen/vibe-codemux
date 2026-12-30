@@ -435,9 +435,26 @@ impl EventPublisher {
         else {
             return Ok(());
         };
+        ticket.detached = false;
         ticket.lane = TicketLane::Failed {
             error: error.into(),
         };
+        let frame = current.update(ticket)?;
+        let _ = self.frames.send(frame);
+        Ok(())
+    }
+
+    pub(crate) fn detach_ticket(&self, id: &str) -> io::Result<()> {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some((mut ticket, _)) = current.ticket_record(id).filter(|(ticket, _)| {
+            crate::ticket_state::is_live_lane(&ticket.lane) && !ticket.detached
+        }) else {
+            return Ok(());
+        };
+        ticket.detached = true;
         let frame = current.update(ticket)?;
         let _ = self.frames.send(frame);
         Ok(())
@@ -686,6 +703,7 @@ async fn command_reply(
         let wait_for_completion = matches!(
             envelope.payload,
             ClientRequest::CreateTicket { .. }
+                | ClientRequest::ResumeTicket { .. }
                 | ClientRequest::SelectProject { .. }
                 | ClientRequest::RefreshHarnessAuth { .. }
                 | ClientRequest::InspectRemoveTicket { .. }

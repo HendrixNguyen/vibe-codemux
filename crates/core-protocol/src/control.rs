@@ -142,6 +142,10 @@ pub enum ClientRequest {
     InspectDiff {
         ticket_id: String,
     },
+    /// Resume or relaunch a detached/stopped ticket session in its existing verified worktree.
+    ResumeTicket {
+        ticket_id: String,
+    },
 }
 
 /// Advisory signals from a running harness. Hooks never carry operator approval.

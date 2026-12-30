@@ -138,6 +138,7 @@ fn sample_ticket(id: &str) -> TaskTicket {
         harness_id: "codex".into(),
         branch_name: "agent/t-104".into(),
         worktree_path: None,
+        detached: false,
         lane: TicketLane::Working {
             activity_summary: Some("coding".into()),
         },
@@ -356,4 +357,26 @@ fn tc_38_11_unreachable_daemon_returns_nonzero_and_json_error() {
         assert_eq!(err["error"], "daemon_unreachable");
         assert!(!err["message"].as_str().unwrap().is_empty());
     }
+}
+
+#[test]
+fn tc_116_16_status_displays_detached_honestly() {
+    let mut ticket = sample_ticket("T-104");
+    ticket.detached = true;
+    let server = MockServer::start(2, move |_| ControlReply::Status {
+        project: Some("/repo".into()),
+        active_worktree_count: 0,
+        tickets: vec![ticket.clone()],
+    });
+
+    let human = run_ctl(Some(&server.endpoint), &["status"]);
+    assert!(human.status.success());
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(stdout.contains("detached"), "stdout was: {stdout}");
+    assert!(!stdout.contains("working"), "stdout was: {stdout}");
+
+    let json_out = run_ctl(Some(&server.endpoint), &["status", "--json"]);
+    assert!(json_out.status.success());
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["tickets"][0]["detached"], true);
 }

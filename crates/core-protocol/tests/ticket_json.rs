@@ -107,3 +107,21 @@ fn per_file_summary_keeps_the_path_and_line_counts() {
         ("src/lib.rs", 5, 2)
     );
 }
+
+#[test]
+fn tc_116_01_detached_field_is_backward_compatible_and_omitted_when_false() {
+    let legacy_json = ticket_updated_example()["ticket"].clone();
+    assert!(legacy_json.get("detached").is_none());
+
+    let decoded: TaskTicket = serde_json::from_value(legacy_json.clone()).unwrap();
+    assert!(!decoded.detached);
+
+    let reserialized = serde_json::to_value(&decoded).unwrap();
+    assert_eq!(reserialized, legacy_json);
+    assert!(reserialized.get("detached").is_none());
+
+    let mut detached_json = legacy_json;
+    detached_json["detached"] = json!(true);
+    let detached_ticket = round_trip::<TaskTicket>(detached_json);
+    assert!(detached_ticket.detached);
+}

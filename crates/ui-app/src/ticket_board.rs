@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use core_protocol::{TaskTicket, TicketLane};
 use dioxus::prelude::*;
 
-use crate::badges::{FAILED_TEXT, LaneBadge, LaneBadgeKind};
+use crate::badges::{DetachedBadge, FAILED_TEXT, LaneBadge, LaneBadgeKind};
 use crate::ticket_navigation::stop_activation_keydown;
 
 pub use model::{ActiveLane, BoardView, toggle_collapsed};
@@ -62,6 +62,7 @@ pub fn TicketBoard(
 
     let board = projection.read();
     let selected = filter();
+    let detached = board.detached(selected);
     let failed = board.failures(selected);
     rsx! {
         section {
@@ -82,6 +83,17 @@ pub fn TicketBoard(
                     on_select,
                     render_row,
                     collapsed,
+                }
+            }
+            if !detached.is_empty() {
+                section { "aria-labelledby": "ticket-board-detached",
+                    h2 { id: "ticket-board-detached", class: "flex items-center gap-2 px-3 py-2",
+                        DetachedBadge {}
+                        span { class: "font-mono text-xs tabular-nums text-zinc-400", "{detached.len()}" }
+                    }
+                    ul {
+                        TicketBoardRows { ids: detached.to_vec(), tickets, selected_ticket, on_select, render_row }
+                    }
                 }
             }
             if !failed.is_empty() {

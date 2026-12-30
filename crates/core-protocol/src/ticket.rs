@@ -13,6 +13,10 @@ pub struct TaskTicket {
     /// Local workspace path when available to the daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<std::path::PathBuf>,
+    /// Whether the ticket's session currently has no live PTY attached
+    /// (e.g., after daemon restart or natural PTY exit without terminal transition).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
     pub lane: TicketLane,
     pub diff: TicketDiff,
     pub telemetry: TicketTelemetry,

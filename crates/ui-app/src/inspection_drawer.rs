@@ -4,7 +4,7 @@ use core_protocol::{TaskTicket, Vt100Snapshot};
 use dioxus::prelude::*;
 
 use crate::{
-    badges::{LaneBadge, LaneBadgeKind},
+    badges::TicketStatusBadge,
     chrome::InputMode,
     fleet_state::ProjectSnapshot,
     ticket_navigation::{has_activation_modifiers, is_activation_key, stop_activation_keydown},
@@ -168,7 +168,7 @@ pub fn DrawerToolbar(
             div { class: "flex items-center gap-2",
                 h2 { id: "drawer-heading", tabindex: "-1", class: "flex-1 font-semibold", "Inspection drawer" }
                 if let Some(ticket) = &ticket {
-                    LaneBadge { kind: LaneBadgeKind::from(&ticket.lane) }
+                    TicketStatusBadge { lane: ticket.lane.clone(), detached: ticket.detached }
                 }
                 button {
                     id: "drawer-close",

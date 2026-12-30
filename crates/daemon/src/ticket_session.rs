@@ -232,6 +232,188 @@ impl TicketSession {
         .spawn(registry)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resume_in_worktree(
+        trusted: &crate::admission::TrustedProject,
+        worktree_root: &Path,
+        base_branch: &str,
+        ticket: &TaskTicket,
+        recorded_path: &Path,
+        other_workspaces: &[PathBuf],
+        registry: ViewportRegistry,
+        ipc_endpoint: &OsStr,
+        reply: &tokio::sync::oneshot::Sender<ControlReply>,
+    ) -> Result<(PathBuf, Self), RequestError> {
+        // 1. Primary checkout verification
+        let primary = trusted.checkout();
+        let repo = git2::Repository::open(primary).map_err(|_| RequestError::InvalidRequest)?;
+        if repo.is_worktree() {
+            return Err(RequestError::InvalidRequest);
+        }
+        let primary_workdir = repo
+            .workdir()
+            .and_then(|dir| dir.canonicalize().ok())
+            .ok_or(RequestError::InvalidRequest)?;
+        if primary_workdir != primary {
+            return Err(RequestError::InvalidRequest);
+        }
+        let gitdir = repo
+            .commondir()
+            .canonicalize()
+            .map_err(|_| RequestError::InvalidRequest)?;
+
+        // 2. Managed root & canonical path containment
+        let root = worktree_root
+            .canonicalize()
+            .map_err(|_| RequestError::InvalidRequest)?;
+        if root.starts_with(primary) || root.starts_with(&gitdir) {
+            return Err(RequestError::InvalidRequest);
+        }
+        let parent = root.join(crate::worktree::repo_hash(primary));
+        let expected_checkout = parent.join(&ticket.id);
+        if !recorded_path.starts_with(&root)
+            || primary.starts_with(&expected_checkout)
+            || gitdir.starts_with(&expected_checkout)
+        {
+            return Err(RequestError::InvalidRequest);
+        }
+        if recorded_path.file_name() != Some(OsStr::new(&ticket.id))
+            || recorded_path
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .as_ref()
+                != Some(&parent)
+        {
+            return Err(RequestError::InvalidRequest);
+        }
+        crate::worktree_recovery::ordinary_directory(&parent)
+            .map_err(|_| RequestError::InvalidRequest)?;
+        crate::worktree_recovery::ordinary_directory(&expected_checkout)
+            .map_err(|_| RequestError::InvalidRequest)?;
+        let checkout = expected_checkout
+            .canonicalize()
+            .map_err(|_| RequestError::InvalidRequest)?;
+        if checkout != expected_checkout {
+            return Err(RequestError::InvalidRequest);
+        }
+        if other_workspaces
+            .iter()
+            .any(|other| other.canonicalize().is_ok_and(|path| path == checkout))
+        {
+            return Err(RequestError::Busy);
+        }
+
+        // 3. Git worktree admin dir & AFM-111 ownership receipt
+        let worktrees_dir = gitdir.join("worktrees");
+        let admin = worktrees_dir.join(&ticket.id);
+        crate::worktree_recovery::ordinary_directory(&worktrees_dir)
+            .map_err(|_| RequestError::InvalidRequest)?;
+        crate::worktree_recovery::ordinary_directory(&admin)
+            .map_err(|_| RequestError::InvalidRequest)?;
+        if admin
+            .canonicalize()
+            .map_err(|_| RequestError::InvalidRequest)?
+            != admin
+        {
+            return Err(RequestError::InvalidRequest);
+        }
+        let attributed = crate::worktree_receipt::owned_branch(primary, &gitdir, &admin, &checkout)
+            .map_err(|_| RequestError::InvalidRequest)?;
+        let record = crate::worktree_recovery::managed_record(&repo, &checkout, &ticket.id)
+            .map_err(|_| RequestError::InvalidRequest)?;
+        record
+            .validate()
+            .map_err(|_| RequestError::InvalidRequest)?;
+        let linked = crate::worktree_recovery::open_managed_checkout(&checkout, &gitdir, &admin)
+            .map_err(|_| RequestError::InvalidRequest)?;
+
+        // 4. Branch integrity
+        let head = linked.head().map_err(|_| RequestError::InvalidRequest)?;
+        if !head.is_branch() {
+            return Err(RequestError::InvalidRequest);
+        }
+        let branch = head.shorthand().map_err(|_| RequestError::InvalidRequest)?;
+        if !crate::worktree_recovery::valid_ticket_branch(&ticket.id, branch) {
+            return Err(RequestError::InvalidRequest);
+        }
+        if let Some(attributed) = attributed.as_deref()
+            && branch != attributed
+        {
+            return Err(RequestError::InvalidRequest);
+        }
+        if !ticket.branch_name.is_empty()
+            && ticket.branch_name != ticket.id
+            && branch != ticket.branch_name
+        {
+            return Err(RequestError::InvalidRequest);
+        }
+        let base = crate::worktree::resolve_local_base(&repo, base_branch)
+            .map_err(|_| RequestError::InvalidRequest)?;
+        if base
+            .branches
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(branch))
+        {
+            return Err(RequestError::InvalidRequest);
+        }
+
+        // 5. Harness preflight resolution
+        let resolved = resolve_harness(&checkout, &ticket.harness_id).map_err(|error| {
+            if error.is::<HarnessUnavailableError>() {
+                RequestError::HarnessUnavailable
+            } else {
+                RequestError::InvalidRequest
+            }
+        })?;
+
+        // 6. Prepare & spawn PTY inside existing worktree
+        if reply.is_closed() {
+            return Err(RequestError::SessionIo);
+        }
+        let options = SessionOptions {
+            workspace: checkout.clone(),
+            ticket: ticket.id.clone(),
+            harness: ticket.harness_id.clone(),
+        };
+        let prepared = PreparedSession::prepare(
+            &options,
+            &checkout,
+            &resolved,
+            ipc_endpoint,
+            None,
+            CreateTicketMode::Interactive,
+        )
+        .map_err(|_| RequestError::SessionIo)?;
+        let mut watcher = Watcher::new();
+        let updates = watcher
+            .register(Registration {
+                ticket_id: ticket.id.clone(),
+                primary_repo: primary.to_owned(),
+                worktree: checkout.clone(),
+                branch: branch.to_owned(),
+                base_branch: base_branch.to_owned(),
+                managed_hook: prepared.hook_filter(),
+            })
+            .map_err(|_| RequestError::SessionIo)?;
+        let mut session = prepared
+            .spawn(registry)
+            .map_err(|_| RequestError::SessionIo)?;
+        session.watcher = Some(watcher);
+        session.updates = Some(updates);
+        if let Some(lanes) = &mut session.lanes {
+            lanes.restore_metadata(ticket, branch.to_owned());
+        } else {
+            let mut restored = ticket.clone();
+            restored.branch_name = branch.to_owned();
+            restored.detached = false;
+            restored.lane = core_protocol::TicketLane::Working {
+                activity_summary: None,
+            };
+            session.watched_ticket = Some(restored);
+        }
+        Ok((checkout, session))
+    }
+
     pub async fn watch(&mut self, mut record: Registration, harness: &str) -> io::Result<()> {
         if record.managed_hook.is_none() {
             record.managed_hook = self

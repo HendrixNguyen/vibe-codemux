@@ -6,10 +6,17 @@ use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
-use core_protocol::TaskTicket;
+use core_protocol::{TaskTicket, TicketLane};
 use serde::{Deserialize, Serialize};
 
 const VERSION: u8 = 1;
+
+pub(crate) fn is_live_lane(lane: &TicketLane) -> bool {
+    matches!(
+        lane,
+        TicketLane::Working { .. } | TicketLane::NeedsYou { .. } | TicketLane::InReview { .. }
+    )
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct StoredTicket {
@@ -154,8 +161,17 @@ impl TicketState {
     }
 
     /// A previous instance's sessions are never automatically relaunched.
-    /// Keep their last metadata and limit only how many are replayed to new clients.
+    /// Reconcile any previously live lane into `detached = true`, keep their
+    /// last metadata, and limit only how many are replayed to new clients.
     pub(crate) fn archive_previous_sessions(&mut self, limit: usize) -> io::Result<()> {
+        let mut reconciled = false;
+        for record in self.snapshot.tickets.values_mut() {
+            let should_detach = is_live_lane(&record.ticket.lane);
+            if record.ticket.detached != should_detach {
+                record.ticket.detached = should_detach;
+                reconciled = true;
+            }
+        }
         let archived: BTreeSet<_> = self.snapshot.archived.iter().collect();
         let restored = self
             .snapshot
@@ -164,7 +180,7 @@ impl TicketState {
             .filter(|id| !archived.contains(id))
             .cloned()
             .collect::<Vec<_>>();
-        if restored.is_empty() && self.snapshot.completed.len() <= limit {
+        if !reconciled && restored.is_empty() && self.snapshot.completed.len() <= limit {
             return Ok(());
         }
         self.snapshot.archived.extend(restored.iter().cloned());
@@ -289,6 +305,7 @@ mod tests {
             harness_id: "fixture".to_owned(),
             branch_name: "fleet/fixture".to_owned(),
             worktree_path: None,
+            detached: false,
             lane,
             diff: TicketDiff {
                 added: 0,
@@ -449,5 +466,130 @@ mod tests {
         assert_eq!(reopened.tickets().count(), 65);
         assert_eq!(reopened.completed().len(), 64);
         assert!(!reopened.completed().contains(&"T-000".to_owned()));
+    }
+
+    #[test]
+    fn tc_116_02_startup_reconciliation_across_all_lanes_and_pre_afm_116_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("state.json");
+        // Write a pre-AFM-116 v1 state.json without "detached" across all 6 lanes,
+        // including an already-archived Working ticket.
+        let legacy_state = serde_json::json!({
+            "version": 1,
+            "tickets": {
+                "T-work-active": {
+                    "ticket": {
+                        "id": "T-work-active",
+                        "title": "Active working",
+                        "harness_id": "codex",
+                        "branch_name": "fleet/t-work-active",
+                        "lane": { "type": "Working", "activity_summary": "editing" },
+                        "diff": { "added": 0, "removed": 0, "files_changed": 0 },
+                        "telemetry": { "cost_usd": 0.0, "cache_hit_ratio": 0.0 }
+                    },
+                    "worktree": null
+                },
+                "T-work-archived": {
+                    "ticket": {
+                        "id": "T-work-archived",
+                        "title": "Pre-AFM-116 archived working",
+                        "harness_id": "codex",
+                        "branch_name": "fleet/t-work-archived",
+                        "lane": { "type": "Working" },
+                        "diff": { "added": 0, "removed": 0, "files_changed": 0 },
+                        "telemetry": { "cost_usd": 0.0, "cache_hit_ratio": 0.0 }
+                    },
+                    "worktree": null
+                },
+                "T-needs": {
+                    "ticket": {
+                        "id": "T-needs",
+                        "title": "Needs approval",
+                        "harness_id": "codex",
+                        "branch_name": "fleet/t-needs",
+                        "lane": { "type": "NeedsYou", "reason": "Approval", "prompt_id": "p-1" },
+                        "diff": { "added": 0, "removed": 0, "files_changed": 0 },
+                        "telemetry": { "cost_usd": 0.0, "cache_hit_ratio": 0.0 }
+                    },
+                    "worktree": null
+                },
+                "T-review": {
+                    "ticket": {
+                        "id": "T-review",
+                        "title": "In review",
+                        "harness_id": "codex",
+                        "branch_name": "fleet/t-review",
+                        "lane": { "type": "InReview", "verifier": "cargo test", "attempt": 1 },
+                        "diff": { "added": 0, "removed": 0, "files_changed": 0 },
+                        "telemetry": { "cost_usd": 0.0, "cache_hit_ratio": 0.0 }
+                    },
+                    "worktree": null
+                },
+                "T-ready": {
+                    "ticket": {
+                        "id": "T-ready",
+                        "title": "Ready to merge",
+                        "harness_id": "codex",
+                        "branch_name": "fleet/t-ready",
+                        "lane": { "type": "ReadyToMerge" },
+                        "diff": { "added": 0, "removed": 0, "files_changed": 0 },
+                        "telemetry": { "cost_usd": 0.0, "cache_hit_ratio": 0.0 }
+                    },
+                    "worktree": null
+                },
+                "T-merged": {
+                    "ticket": {
+                        "id": "T-merged",
+                        "title": "Merged",
+                        "harness_id": "codex",
+                        "branch_name": "fleet/t-merged",
+                        "lane": { "type": "Merged" },
+                        "diff": { "added": 0, "removed": 0, "files_changed": 0 },
+                        "telemetry": { "cost_usd": 0.0, "cache_hit_ratio": 0.0 }
+                    },
+                    "worktree": null
+                },
+                "T-failed": {
+                    "ticket": {
+                        "id": "T-failed",
+                        "title": "Failed",
+                        "harness_id": "codex",
+                        "branch_name": "fleet/t-failed",
+                        "lane": { "type": "Failed", "error": "boom" },
+                        "diff": { "added": 0, "removed": 0, "files_changed": 0 },
+                        "telemetry": { "cost_usd": 0.0, "cache_hit_ratio": 0.0 }
+                    },
+                    "worktree": null
+                }
+            },
+            "completed": ["T-work-archived", "T-ready", "T-merged", "T-failed"],
+            "archived": ["T-work-archived", "T-ready", "T-merged", "T-failed"]
+        });
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec_pretty(&legacy_state).unwrap(),
+        )
+        .unwrap();
+
+        let mut restored = TicketState::open(directory.path()).unwrap();
+        restored.archive_previous_sessions(64).unwrap();
+
+        let is_detached =
+            |state: &TicketState, id: &str| state.tickets().find(|t| t.id == id).unwrap().detached;
+        assert!(is_detached(&restored, "T-work-active"));
+        assert!(is_detached(&restored, "T-work-archived"));
+        assert!(is_detached(&restored, "T-needs"));
+        assert!(is_detached(&restored, "T-review"));
+        assert!(!is_detached(&restored, "T-ready"));
+        assert!(!is_detached(&restored, "T-merged"));
+        assert!(!is_detached(&restored, "T-failed"));
+
+        // Verify persisted to disk and idempotent on second boot
+        let mut reopened = TicketState::open(directory.path()).unwrap();
+        assert!(is_detached(&reopened, "T-work-active"));
+        assert!(is_detached(&reopened, "T-work-archived"));
+        reopened.archive_previous_sessions(64).unwrap();
+        assert!(is_detached(&reopened, "T-work-active"));
+        assert!(!is_detached(&reopened, "T-ready"));
     }
 }

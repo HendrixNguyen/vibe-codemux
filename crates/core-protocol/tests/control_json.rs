@@ -656,6 +656,7 @@ fn tc_38_01_read_commands_are_additive_v1() {
         harness_id: "codex".into(),
         branch_name: "agent/t-104".into(),
         worktree_path: None,
+        detached: false,
         lane: TicketLane::Working {
             activity_summary: Some("running checks".into()),
         },
@@ -727,6 +728,17 @@ fn tc_38_01_read_commands_are_additive_v1() {
                 {"path": "README.md", "added": 2, "removed": 1},
                 {"path": "src/lib.rs", "added": 10, "removed": 2}
             ]
+        }),
+    );
+
+    assert_message(
+        ClientRequest::ResumeTicket {
+            ticket_id: "T-104".into(),
+        },
+        json!({
+            "protocol_version": 1,
+            "request": "resume_ticket",
+            "ticket_id": "T-104"
         }),
     );
 }

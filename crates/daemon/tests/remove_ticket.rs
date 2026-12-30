@@ -121,6 +121,7 @@ impl Fixture {
                 harness_id: "codex".into(),
                 branch_name: branch.into(),
                 worktree_path: Some(path),
+                detached: false,
                 lane: TicketLane::ReadyToMerge,
                 diff: TicketDiff {
                     added: 0,

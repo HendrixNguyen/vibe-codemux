@@ -1015,6 +1015,7 @@ mod tests {
                     harness_id: "codex".into(),
                     branch_name: worktree.branch.clone(),
                     worktree_path: Some(worktree.path.clone()),
+                    detached: false,
                     lane: TicketLane::ReadyToMerge,
                     diff: TicketDiff {
                         added: 0,

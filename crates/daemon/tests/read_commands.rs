@@ -211,6 +211,7 @@ fn sample_ticket(id: &str, branch: &str, worktree_path: Option<PathBuf>) -> Task
         harness_id: "codex".into(),
         branch_name: branch.into(),
         worktree_path,
+        detached: false,
         lane: TicketLane::Working {
             activity_summary: Some("running".into()),
         },

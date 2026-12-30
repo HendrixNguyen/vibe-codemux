@@ -85,6 +85,11 @@ async fn run_inner(
                     dispatch.finish_admission(admission);
                 }).map_err(io::Error::other)
             }
+            completed = dispatch.resumes.join_next(), if !dispatch.resumes.is_empty() => {
+                completed.expect("resume completed").map(|resumed| {
+                    dispatch.finish_resume(resumed);
+                }).map_err(io::Error::other)
+            }
             finished = dispatch.inspections.join_next(), if !dispatch.inspections.is_empty() => {
                 finished.expect("inspection completed").map(|inspection| {
                     dispatch.finish_inspection(inspection);
@@ -191,6 +196,8 @@ struct Dispatcher {
     stop: watch::Sender<bool>,
     workers: JoinSet<WorkerResult>,
     admissions: JoinSet<CompletedAdmission>,
+    resumes: JoinSet<CompletedResume>,
+    pending_resumes: std::collections::HashSet<String>,
     // Keep old keys reserved for the daemon's lifetime.
     receipts: HashMap<String, Receipt>,
     routes: HashMap<String, WorkerHandle>,
@@ -225,6 +232,8 @@ impl Dispatcher {
             stop: watch::channel(false).0,
             workers: JoinSet::new(),
             admissions: JoinSet::new(),
+            resumes: JoinSet::new(),
+            pending_resumes: std::collections::HashSet::new(),
             inspections: JoinSet::new(),
             diff_registrations: HashMap::new(),
             diff_inspections: JoinSet::new(),
@@ -309,6 +318,9 @@ impl Dispatcher {
             ClientRequest::InspectDiff { ticket_id } => {
                 self.inspect_diff(ticket_id, reply);
             }
+            ClientRequest::ResumeTicket { ticket_id } => {
+                self.resume_ticket(ticket_id, reply);
+            }
             ClientRequest::PtyInputBytes { ref ticket_id, .. }
             | ClientRequest::PtyResize { ref ticket_id, .. }
             | ClientRequest::TriageAction { ref ticket_id, .. }
@@ -387,6 +399,7 @@ impl Dispatcher {
         if self.removal_in_progress()
             || self.project_request_pending()
             || !self.admissions.is_empty()
+            || !self.resumes.is_empty()
         {
             let _ = reply.send(error_reply(RequestError::Busy));
             return;
@@ -556,7 +569,10 @@ impl Dispatcher {
     }
 
     fn project_change_blocked(&self) -> bool {
-        self.project_request_pending() || !self.admissions.is_empty() || self.removal_in_progress()
+        self.project_request_pending()
+            || !self.admissions.is_empty()
+            || !self.resumes.is_empty()
+            || self.removal_in_progress()
     }
 
     fn refresh_harness_auth(&mut self, harness_id: Option<String>, reply: ReplySender) {
@@ -825,7 +841,11 @@ impl Dispatcher {
         let limit = u64::from(project.config.max_concurrent_workers);
         if (client_request_key.is_some() && self.receipts.len() >= 256)
             || !self.admissions.is_empty()
-            || !has_capacity(limit, self.routes.len(), self.admissions.len())
+            || !has_capacity(
+                limit,
+                self.routes.len(),
+                self.admissions.len() + self.resumes.len(),
+            )
         {
             return Err(error_reply(RequestError::Busy));
         }
@@ -947,6 +967,94 @@ impl Dispatcher {
         self.maybe_start_pending_auth_reprobe();
     }
 
+    fn resume_ticket(&mut self, ticket_id: String, reply: ReplySender) {
+        if !valid_ticket_id(&ticket_id) {
+            let _ = reply.send(error_reply(RequestError::InvalidRequest));
+            return;
+        }
+        let Some((ticket, worktree_path)) = self.events.ticket_record(&ticket_id) else {
+            let _ = reply.send(error_reply(RequestError::NotFound));
+            return;
+        };
+        if self.routes.contains_key(&ticket_id)
+            || self.pending_resumes.contains(&ticket_id)
+            || self.pending_removals.contains_key(&ticket_id)
+            || self.project_request_pending()
+            || self.removal_in_progress()
+        {
+            let _ = reply.send(error_reply(RequestError::Busy));
+            return;
+        }
+        if matches!(ticket.lane, core_protocol::TicketLane::Merged)
+            || self.unverified_teardowns.contains(&ticket_id)
+            || self.events.teardown_unverified(&ticket_id)
+        {
+            let _ = reply.send(error_reply(RequestError::InvalidRequest));
+            return;
+        }
+        let Some(recorded_path) = worktree_path else {
+            let _ = reply.send(error_reply(RequestError::InvalidRequest));
+            return;
+        };
+        let Some(project) = self.config.projects.active() else {
+            let _ = reply.send(error_reply(RequestError::UnsupportedRequest));
+            return;
+        };
+        let limit = u64::from(project.config.max_concurrent_workers);
+        if !has_capacity(
+            limit,
+            self.routes.len(),
+            self.admissions.len() + self.resumes.len(),
+        ) {
+            let _ = reply.send(error_reply(RequestError::Busy));
+            return;
+        }
+        self.pending_resumes.insert(ticket_id.clone());
+        let other_workspaces: Vec<PathBuf> = self
+            .events
+            .other_active_workspaces(&ticket_id)
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        let trusted = project.trusted.clone();
+        let base_branch = project.config.base_branch.clone();
+        let root = self.config.worktree_root.clone();
+        let endpoint = self.config.ipc_endpoint.clone();
+        let registry = self.registry.clone();
+        self.resumes.spawn_blocking(move || {
+            let result = TicketSession::resume_in_worktree(
+                &trusted,
+                &root,
+                &base_branch,
+                &ticket,
+                &recorded_path,
+                &other_workspaces,
+                registry,
+                &endpoint,
+                &reply,
+            );
+            (reply, ticket_id, result)
+        });
+    }
+
+    fn finish_resume(&mut self, completed: CompletedResume) {
+        let (reply, ticket_id, result) = completed;
+        self.pending_resumes.remove(&ticket_id);
+        match result {
+            Ok((checkout, session)) => {
+                self.events.register_ticket_workspace(&ticket_id, checkout);
+                self.add_worker(session);
+                let _ = reply.send(ControlReply::Ok {
+                    ticket_id: Some(ticket_id),
+                });
+            }
+            Err(code) => {
+                let _ = reply.send(error_reply(code));
+            }
+        }
+        self.maybe_start_pending_auth_reprobe();
+    }
+
     fn finish_worker(
         &mut self,
         finished: Result<WorkerResult, tokio::task::JoinError>,
@@ -995,6 +1103,8 @@ impl Dispatcher {
                 error.to_string()
             );
             self.events.fail_ticket(&id)?;
+        } else {
+            self.events.detach_ticket(&id)?;
         }
         self.events.complete_ticket(&id)
     }
@@ -1069,6 +1179,9 @@ impl Dispatcher {
         self.stop.send_replace(true);
         while let Some(joined) = self.admissions.join_next().await {
             result = result.and(cancel_admission(joined).await);
+        }
+        while let Some(joined) = self.resumes.join_next().await {
+            result = result.and(cancel_resume(joined).await);
         }
         while let Some(joined) = self.workers.join_next().await {
             let cleanup = self.finish_worker(joined, true);
@@ -1281,6 +1394,25 @@ async fn wait_for_task<T>(task: Option<&mut JoinHandle<T>>) -> Result<T, JoinErr
     }
 }
 
+async fn cancel_resume(joined: Result<CompletedResume, tokio::task::JoinError>) -> io::Result<()> {
+    let (reply, _, resumed) = joined.map_err(io::Error::other)?;
+    match resumed {
+        Ok((_, session)) => {
+            let _ = reply.send(error_reply(RequestError::SessionIo));
+            session.cancel().await
+        }
+        Err(code) => {
+            let _ = reply.send(error_reply(code));
+            Ok(())
+        }
+    }
+}
+
+type CompletedResume = (
+    ReplySender,
+    String,
+    Result<(PathBuf, TicketSession), RequestError>,
+);
 type ReplySender = tokio::sync::oneshot::Sender<ControlReply>;
 type SelectionResult = Result<PreparedSelection, RequestError>;
 type PendingSelection = PendingProjectRequest<SelectionResult>;

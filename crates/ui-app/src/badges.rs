@@ -3,6 +3,9 @@ use dioxus::prelude::*;
 
 pub const BADGE: &str = "inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-medium";
 pub const NEUTRAL: &str = "bg-zinc-700/40 text-zinc-200 border-zinc-600/40";
+pub const DETACHED_BADGE_LABEL: &str = "Detached";
+pub const DETACHED_BADGE_COLOR: &str = "bg-amber-500/15 text-amber-300 border-amber-500/40";
+pub const DETACHED_DOT: &str = AUTH_STATUS_DOT;
 pub const AUTH_STATUS_RING: &str =
     "inline-flex items-center justify-center rounded-full border p-1";
 pub const AUTH_STATUS_DOT: &str = "h-2 w-2 rounded-full bg-current";
@@ -99,6 +102,29 @@ pub fn LaneBadge(kind: LaneBadgeKind) -> Element {
             span { aria_hidden: "true", class: "inline-flex items-center", {indicator} }
             "{label}"
         }
+    }
+}
+
+#[component]
+pub fn DetachedBadge() -> Element {
+    rsx! {
+        span {
+            class: "{BADGE} {DETACHED_BADGE_COLOR}",
+            "data-detached": "true",
+            span { aria_hidden: "true", class: "inline-flex items-center",
+                span { class: "{DETACHED_DOT}" }
+            }
+            "{DETACHED_BADGE_LABEL}"
+        }
+    }
+}
+
+#[component]
+pub fn TicketStatusBadge(lane: TicketLane, detached: bool) -> Element {
+    if detached {
+        rsx! { DetachedBadge {} }
+    } else {
+        rsx! { LaneBadge { kind: LaneBadgeKind::from(&lane) } }
     }
 }
 

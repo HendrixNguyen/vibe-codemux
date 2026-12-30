@@ -423,13 +423,17 @@ fn format_status_human(
         tickets.len()
     );
     for ticket in tickets {
-        let lane = match &ticket.lane {
-            TicketLane::NeedsYou { .. } => "needs_you",
-            TicketLane::InReview { .. } => "in_review",
-            TicketLane::Working { .. } => "working",
-            TicketLane::ReadyToMerge => "ready_to_merge",
-            TicketLane::Merged => "merged",
-            TicketLane::Failed { .. } => "failed",
+        let lane = if ticket.detached {
+            "detached"
+        } else {
+            match &ticket.lane {
+                TicketLane::NeedsYou { .. } => "needs_you",
+                TicketLane::InReview { .. } => "in_review",
+                TicketLane::Working { .. } => "working",
+                TicketLane::ReadyToMerge => "ready_to_merge",
+                TicketLane::Merged => "merged",
+                TicketLane::Failed { .. } => "failed",
+            }
         };
         let _ = writeln!(
             out,

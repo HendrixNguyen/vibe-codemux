@@ -22,6 +22,8 @@ pub const FOOTER_ACTIONS_CLASS: &str = "flex flex-wrap items-center gap-2";
 pub const FOOTER_APPROVE_CLASS: &str = "rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50";
 pub const FOOTER_REJECT_CLASS: &str = "rounded-md border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50";
 pub const FOOTER_ABORT_CLASS: &str = "rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50";
+pub const FOOTER_RESUME_ID: &str = "drawer-action-resume";
+pub const FOOTER_RESUME_CLASS: &str = "rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50";
 pub const FOOTER_STATUS_CLASS: &str = "text-xs text-zinc-400";
 pub const FOOTER_ERROR_BASE_CLASS: &str = "text-xs";
 
@@ -107,7 +109,11 @@ pub fn build_triage_action(
     ticket: Option<&TaskTicket>,
     action: FooterAction,
 ) -> Option<TriageAction> {
-    match (action, &ticket?.lane) {
+    let ticket = ticket?;
+    if ticket.detached {
+        return None;
+    }
+    match (action, &ticket.lane) {
         (
             FooterAction::Approve,
             TicketLane::NeedsYou {
@@ -138,6 +144,28 @@ pub fn evaluate_button_states(
     }
 }
 
+pub fn can_resume_ticket(ticket: Option<&TaskTicket>) -> bool {
+    let Some(ticket) = ticket else {
+        return false;
+    };
+    if matches!(ticket.lane, TicketLane::Merged) {
+        return false;
+    }
+    ticket.detached
+        || (matches!(
+            ticket.lane,
+            TicketLane::Failed { .. } | TicketLane::ReadyToMerge
+        ) && ticket.worktree_path.is_some())
+}
+
+pub fn evaluate_resume_enabled(
+    ticket: Option<&TaskTicket>,
+    daemon_connected: bool,
+    pending_for_ticket: bool,
+) -> bool {
+    daemon_connected && !pending_for_ticket && can_resume_ticket(ticket)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TriageActionError {
     InvalidRequest,
@@ -150,6 +178,12 @@ pub enum TriageActionError {
 pub struct TriageActionOutcome {
     pub ticket_id: String,
     pub action: FooterAction,
+    pub result: Result<(), TriageActionError>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumeActionOutcome {
+    pub ticket_id: String,
     pub result: Result<(), TriageActionError>,
 }
 
@@ -208,6 +242,42 @@ pub fn format_triage_error(action: FooterAction, error: &TriageActionError) -> &
     }
 }
 
+pub fn format_resume_request_error(error: RequestError) -> &'static str {
+    match error {
+        RequestError::HarnessUnavailable => {
+            "The configured harness CLI is unavailable. Check Harness Setup and try again."
+        }
+        RequestError::Busy => {
+            "A session is already running or another daemon operation is in progress."
+        }
+        RequestError::NotFound => "Ticket could not be found in the running daemon.",
+        RequestError::InvalidRequest => {
+            "Cannot resume session: the ticket worktree is missing, unverified, or not resumable."
+        }
+        RequestError::UnsupportedRequest => {
+            "Open the project that owns this ticket before resuming its session."
+        }
+        RequestError::UnsupportedVersion => "The UI and daemon use different protocol versions.",
+        RequestError::SessionIo => {
+            "The daemon encountered an I/O error while resuming the session."
+        }
+        RequestError::AdmissionCleanupFailed => "The daemon failed to clean up session resources.",
+    }
+}
+
+pub fn format_resume_error(error: &TriageActionError) -> &'static str {
+    match error {
+        TriageActionError::InvalidRequest => "Invalid resume request.",
+        TriageActionError::ConnectFailed => {
+            "Could not connect to the daemon. Try again when it is connected."
+        }
+        TriageActionError::ReplyLost => {
+            "The daemon did not confirm the resume request. Check the ticket status before trying again."
+        }
+        TriageActionError::Rejected(code) => format_resume_request_error(*code),
+    }
+}
+
 pub async fn send_triage_action(
     endpoint: &OsStr,
     ticket_id: &str,
@@ -239,10 +309,58 @@ fn triage_request(ticket_id: String, action: TriageAction) -> ClientRequest {
     ClientRequest::TriageAction { ticket_id, action }
 }
 
+pub async fn send_resume_ticket(
+    endpoint: &OsStr,
+    ticket_id: &str,
+) -> Result<(), TriageActionError> {
+    send_resume_ticket_with_timeout(endpoint, ticket_id, TRIAGE_ACTION_TIMEOUT).await
+}
+
+pub async fn send_resume_ticket_with_timeout(
+    endpoint: &OsStr,
+    ticket_id: &str,
+    deadline: Duration,
+) -> Result<(), TriageActionError> {
+    let request = ClientRequest::ResumeTicket {
+        ticket_id: ticket_id.to_owned(),
+    };
+    interpret_triage_reply(send_command(endpoint, request, deadline).await)
+}
+
+async fn send_resume_ticket_from_ui(
+    endpoint: OsString,
+    ticket_id: String,
+) -> Result<(), TriageActionError> {
+    let request = ClientRequest::ResumeTicket { ticket_id };
+    interpret_triage_reply(send_command_from_ui(endpoint, request).await)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingOp {
+    Triage(FooterAction),
+    Resume,
+}
+
+impl PendingOp {
+    const fn pending_message(self) -> &'static str {
+        match self {
+            Self::Triage(action) => action.pending_message(),
+            Self::Resume => "Resuming session…",
+        }
+    }
+
+    const fn success_message(self) -> &'static str {
+        match self {
+            Self::Triage(action) => action.success_message(),
+            Self::Resume => "Session resumed.",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PendingAction {
     seq: u64,
-    action: FooterAction,
+    op: PendingOp,
 }
 
 #[derive(Clone, Copy)]
@@ -276,13 +394,14 @@ impl FooterState {
         }
     }
 
-    fn pending_action(self, ticket_id: &str) -> Option<FooterAction> {
-        self.pending.read().get(ticket_id).map(|entry| entry.action)
+    fn pending_op(self, ticket_id: &str) -> Option<PendingOp> {
+        self.pending.read().get(ticket_id).map(|entry| entry.op)
     }
 
-    fn feedback(self, pending: Option<FooterAction>) -> Option<FeedbackKind> {
+    fn feedback(self, pending: Option<PendingOp>) -> Option<FeedbackKind> {
         pending
-            .map(|action| FeedbackKind::Status(action.pending_message()))
+            .map(PendingOp::pending_message)
+            .map(FeedbackKind::Status)
             .or_else(|| *self.feedback.read())
     }
 
@@ -304,7 +423,10 @@ impl FooterState {
 
         let seq = self.next_seq.peek().wrapping_add(1);
         self.next_seq.set(seq);
-        let pending = PendingAction { seq, action };
+        let pending = PendingAction {
+            seq,
+            op: PendingOp::Triage(action),
+        };
         let ticket_id = ticket.id.clone();
         self.pending.write().insert(ticket_id.clone(), pending);
         let endpoint = endpoint.to_owned();
@@ -314,7 +436,33 @@ impl FooterState {
 
         spawn(async move {
             let result = send_triage_action_from_ui(endpoint, ticket_id.clone(), wire_action).await;
-            self.complete(ticket_id, pending, result, on_action_result);
+            self.complete(ticket_id, pending, action, result, on_action_result);
+        });
+    }
+
+    fn submit_resume(
+        mut self,
+        endpoint: &OsStr,
+        ticket: &TaskTicket,
+        on_resume_result: Option<EventHandler<ResumeActionOutcome>>,
+        on_resumed: Option<EventHandler<String>>,
+    ) {
+        if self.pending.peek().contains_key(&ticket.id) || !can_resume_ticket(Some(ticket)) {
+            return;
+        }
+        let seq = self.next_seq.peek().wrapping_add(1);
+        self.next_seq.set(seq);
+        let pending = PendingAction {
+            seq,
+            op: PendingOp::Resume,
+        };
+        let ticket_id = ticket.id.clone();
+        self.pending.write().insert(ticket_id.clone(), pending);
+        let endpoint = endpoint.to_owned();
+
+        spawn(async move {
+            let result = send_resume_ticket_from_ui(endpoint, ticket_id.clone()).await;
+            self.complete_resume(ticket_id, pending, result, on_resume_result, on_resumed);
         });
     }
 
@@ -322,6 +470,7 @@ impl FooterState {
         mut self,
         ticket_id: String,
         pending: PendingAction,
+        action: FooterAction,
         result: Result<(), TriageActionError>,
         on_action_result: Option<EventHandler<TriageActionOutcome>>,
     ) {
@@ -338,9 +487,8 @@ impl FooterState {
             return;
         }
 
-        let action = pending.action;
         self.feedback.set(Some(match &result {
-            Ok(()) => FeedbackKind::Status(action.success_message()),
+            Ok(()) => FeedbackKind::Status(pending.op.success_message()),
             Err(error) => FeedbackKind::Error(format_triage_error(action, error)),
         }));
         if let Some(handler) = on_action_result {
@@ -349,6 +497,41 @@ impl FooterState {
                 action,
                 result,
             });
+        }
+    }
+
+    fn complete_resume(
+        mut self,
+        ticket_id: String,
+        pending: PendingAction,
+        result: Result<(), TriageActionError>,
+        on_resume_result: Option<EventHandler<ResumeActionOutcome>>,
+        on_resumed: Option<EventHandler<String>>,
+    ) {
+        if self
+            .pending
+            .peek()
+            .get(&ticket_id)
+            .is_none_or(|entry| entry.seq != pending.seq)
+        {
+            return;
+        }
+        self.pending.write().remove(&ticket_id);
+        if *self.selected_ticket.peek() != ticket_id {
+            return;
+        }
+
+        self.feedback.set(Some(match &result {
+            Ok(()) => FeedbackKind::Status(pending.op.success_message()),
+            Err(error) => FeedbackKind::Error(format_resume_error(error)),
+        }));
+        if result.is_ok()
+            && let Some(handler) = on_resumed
+        {
+            handler.call(ticket_id.clone());
+        }
+        if let Some(handler) = on_resume_result {
+            handler.call(ResumeActionOutcome { ticket_id, result });
         }
     }
 }
@@ -362,26 +545,37 @@ pub fn DrawerActionFooter(
     daemon_connected: bool,
     #[props(default)] on_action_triggered: Option<EventHandler<FooterAction>>,
     #[props(default)] on_action_result: Option<EventHandler<TriageActionOutcome>>,
+    #[props(default)] on_resume_result: Option<EventHandler<ResumeActionOutcome>>,
+    #[props(default)] on_resumed: Option<EventHandler<String>>,
     #[props(default)] on_request_remove: Option<EventHandler<String>>,
 ) -> Element {
     let state = use_footer_state(&ticket_id);
     state.select(&ticket_id);
-    let pending_action = state.pending_action(&ticket_id);
+    let pending_op = state.pending_op(&ticket_id);
     let ticket = ticket.filter(|ticket| ticket.id == ticket_id);
-    let states =
-        evaluate_button_states(ticket.as_ref(), daemon_connected, pending_action.is_some());
-    let feedback_kind = state.feedback(pending_action);
+    let states = evaluate_button_states(ticket.as_ref(), daemon_connected, pending_op.is_some());
+    let show_resume = can_resume_ticket(ticket.as_ref()) || pending_op == Some(PendingOp::Resume);
+    let resume_enabled =
+        evaluate_resume_enabled(ticket.as_ref(), daemon_connected, pending_op.is_some());
+    let feedback_kind = state.feedback(pending_op);
     let can_remove = daemon_connected && ticket.is_some();
     let remove_ticket_id = ticket_id.clone();
+    let trigger_ticket = ticket.clone();
+    let trigger_endpoint = endpoint.clone();
     let trigger = use_callback(move |action| {
-        if daemon_connected && let Some(ticket) = &ticket {
+        if daemon_connected && let Some(ticket) = &trigger_ticket {
             state.submit(
-                &endpoint,
+                &trigger_endpoint,
                 ticket,
                 action,
                 on_action_triggered,
                 on_action_result,
             );
+        }
+    });
+    let trigger_resume = use_callback(move |_| {
+        if daemon_connected && let Some(ticket) = &ticket {
+            state.submit_resume(&endpoint, ticket, on_resume_result, on_resumed);
         }
     });
 
@@ -402,10 +596,22 @@ pub fn DrawerActionFooter(
                         r#type: "button",
                         "data-action": action.data_action(),
                         disabled: !states.enabled(action),
-                        aria_busy: (pending_action == Some(action)).then_some("true"),
+                        aria_busy: (pending_op == Some(PendingOp::Triage(action))).then_some("true"),
                         class: action.class(),
                         onclick: move |_| trigger.call(action),
                         {action.label()}
+                    }
+                }
+                if show_resume {
+                    button {
+                        id: FOOTER_RESUME_ID,
+                        r#type: "button",
+                        "data-action": "resume",
+                        disabled: !resume_enabled,
+                        aria_busy: (pending_op == Some(PendingOp::Resume)).then_some("true"),
+                        class: FOOTER_RESUME_CLASS,
+                        onclick: move |_| trigger_resume.call(()),
+                        "Resume Session"
                     }
                 }
                 if let Some(remove) = on_request_remove {
