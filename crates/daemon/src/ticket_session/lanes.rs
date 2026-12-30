@@ -42,7 +42,7 @@ impl Lanes {
             base: String::new(),
             verifier: vec![],
             passive_detection: true,
-            ticket: initial_ticket("T-23", "fixture", "ticket".into(), "T-23"),
+            ticket: initial_ticket("T-23", "fixture", "ticket".into(), "T-23", None),
             prompt_detector: PtyPromptDetector::new(None).unwrap(),
             attempted_prompt: None,
             delivered_row: None,
@@ -56,20 +56,21 @@ impl Lanes {
         ticket: &str,
         harness: &str,
         prompt_patterns: Option<&[String]>,
+        verify_cmd_override: Option<&str>,
     ) -> io::Result<Option<Self>> {
         let config = ProjectConfig::load_with_reader(
             workspace,
             crate::project_state::read_regular_config_file,
         )
         .map_err(io::Error::other)?;
-        let verifier = config
-            .verify_cmd
-            .as_deref()
+        let effective_verify_cmd = verify_cmd_override.or(config.verify_cmd.as_deref());
+        let verifier = effective_verify_cmd
             .map(shell_words::split)
             .transpose()
             .map_err(io::Error::other)?
             .unwrap_or_default();
-        if config.verify_cmd.is_some() && verifier.first().is_none_or(|binary| binary.is_empty()) {
+        if effective_verify_cmd.is_some() && verifier.first().is_none_or(|binary| binary.is_empty())
+        {
             return Err(invalid("verify_cmd must name an executable"));
         }
         let branch_name = if verifier.is_empty() {
@@ -88,8 +89,8 @@ impl Lanes {
             workspace: workspace.to_owned(),
             base: config.base_branch,
             verifier,
-            passive_detection: config.verify_cmd.is_some(),
-            ticket: initial_ticket(ticket, harness, branch_name, ticket),
+            passive_detection: effective_verify_cmd.is_some(),
+            ticket: initial_ticket(ticket, harness, branch_name, ticket, None),
             prompt_detector,
             attempted_prompt: None,
             delivered_row: None,
@@ -117,6 +118,10 @@ impl Lanes {
         };
         self.ticket.diff = prior.diff;
         self.ticket.telemetry = prior.telemetry;
+    }
+
+    pub(super) fn set_parent_id(&mut self, parent_id: Option<&str>) {
+        self.ticket.parent_id = parent_id.map(str::to_owned);
     }
 
     pub(super) fn publish(&self, events: &EventPublisher) -> io::Result<()> {
@@ -304,6 +309,47 @@ impl Lanes {
         self.apply_transition(decision, events)
     }
 
+    pub(super) fn is_working(&self) -> bool {
+        matches!(self.ticket.lane, TicketLane::Working { .. })
+    }
+
+    pub(super) fn plan_reply(&self, normalized: &str) -> Option<Transition> {
+        transition(
+            Some(&self.ticket.lane),
+            &Event::Reply(normalized.to_owned()),
+        )
+    }
+
+    pub(super) fn reply_delivered(
+        &mut self,
+        decision: Transition,
+        visible: Option<(usize, String)>,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        let prompt = match &self.ticket.lane {
+            TicketLane::NeedsYou { reason, .. } => Some(reason.clone()),
+            _ => None,
+        };
+        if self.hook_pending {
+            if let Some((row, _)) = visible
+                .as_ref()
+                .filter(|v| self.hook_prompt.as_ref() == Some(v))
+            {
+                self.delivered_row = Some(*row);
+                self.attempted_prompt = Some(visible.as_ref().unwrap().1.trim().to_owned());
+            }
+        } else if let (Some(reason), Some((row, text))) = (prompt, visible)
+            && text.trim() == reason
+        {
+            self.delivered_row = Some(row);
+            self.attempted_prompt = Some(reason);
+        }
+        self.hook_pending = false;
+        self.hook_prompt = None;
+        self.prompt_detector.clear_scan();
+        self.apply_transition(decision, events)
+    }
+
     pub(super) fn apply_transition(
         &mut self,
         mut decision: Transition,
@@ -442,10 +488,11 @@ pub(super) fn initial_ticket(
     harness: &str,
     branch_name: String,
     title: &str,
+    parent_id: Option<&str>,
 ) -> TaskTicket {
     TaskTicket {
         id: ticket.to_owned(),
-        parent_id: None,
+        parent_id: parent_id.map(str::to_owned),
         title: title.to_owned(),
         harness_id: harness.to_owned(),
         branch_name,

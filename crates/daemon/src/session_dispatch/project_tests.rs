@@ -261,6 +261,7 @@ async fn exercise_selection_barrier(shutdown_before_release: bool) {
         parent_id: None,
         client_request_key: Some("fresh".into()),
         expected_project_revision: Some(0),
+        verify_cmd: None,
     };
     assert_eq!(reply(route(&queue, create)).await, busy);
     assert_eq!(
@@ -518,6 +519,7 @@ async fn assert_overlapping_requests_are_busy(endpoint: &OsStr, select: &Value, 
         parent_id: None,
         client_request_key: None,
         expected_project_revision: Some(revision),
+        verify_cmd: None,
     }));
     let (refresh_busy, select_busy, create_busy) = tokio::join!(
         request(endpoint, &refresh),
@@ -1069,6 +1071,8 @@ async fn check_active_removal_failure(fail_reap: bool) {
             prompt: "",
             mode: CreateTicketMode::Interactive,
             root: Some(&worktree_root),
+            parent_id: None,
+            verify_cmd: None,
         },
         (registry.clone(), &events, &endpoint),
     )
@@ -1216,6 +1220,8 @@ async fn tc_114_07_auth_reprobe_waits_for_all_removal_phases() {
             prompt: "",
             mode: CreateTicketMode::Interactive,
             root: Some(&worktree_root),
+            parent_id: None,
+            verify_cmd: None,
         },
         (registry.clone(), &events, &endpoint),
     )

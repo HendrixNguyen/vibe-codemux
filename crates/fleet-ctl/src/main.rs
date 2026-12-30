@@ -27,15 +27,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(cmd @ ("list-harnesses" | "status" | "inspect-diff")) => {
-            match commands::run(cmd, rest) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    error.emit();
-                    ExitCode::FAILURE
-                }
+        Some(
+            cmd @ ("list-harnesses" | "status" | "inspect-diff" | "spawn" | "send" | "merge"
+            | "abort"),
+        ) => match commands::run(cmd, rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                error.emit();
+                ExitCode::FAILURE
             }
-        }
+        },
         _ => {
             let json = has_json_flag(&all_args);
             CliError::invalid_args(json, TOP_LEVEL_USAGE).emit();

@@ -73,6 +73,8 @@ pub enum ClientRequest {
         client_request_key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_project_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_cmd: Option<String>,
     },
     SelectProject {
         path: String,

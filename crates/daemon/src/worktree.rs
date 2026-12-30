@@ -286,7 +286,7 @@ pub(crate) fn repo_hash(checkout: &Path) -> String {
 }
 
 /// Follow HEAD one hop at a time: resolving it outright loses unborn targets.
-fn check_head(repo: &Repository, branch: &str) -> Result<(), Cause> {
+pub(crate) fn check_head(repo: &Repository, branch: &str) -> Result<(), Cause> {
     let mut reference = repo.find_reference("HEAD")?;
     let mut seen = HashSet::new();
     while let Some(target) = reference.symbolic_target()? {
@@ -317,7 +317,7 @@ pub(crate) fn ensure_unselected(repo: &Repository, branch: &str) -> Result<(), C
 }
 
 /// Use the target tree's attributes, not files or index entries from the primary.
-fn check_filters(repo: &Repository, tree: &git2::Tree<'_>) -> Result<(), Cause> {
+pub(crate) fn check_filters(repo: &Repository, tree: &git2::Tree<'_>) -> Result<(), Cause> {
     let config = repo.config()?.snapshot()?;
     let mut index = repo.index()?;
     index.read_tree(tree)?;

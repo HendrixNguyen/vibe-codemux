@@ -773,6 +773,8 @@ impl SessionFixture {
                 prompt: root.path().to_str().unwrap(),
                 mode: CreateTicketMode::Interactive,
                 root: Some(root.path()),
+                parent_id: None,
+                verify_cmd: None,
             },
             (viewport.registry(), &publisher, &endpoint),
         )

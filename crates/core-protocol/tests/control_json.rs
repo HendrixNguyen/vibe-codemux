@@ -47,6 +47,7 @@ fn create_ticket_preserves_parent_and_accepts_a_root_ticket() {
                 parent_id: parent_id.map(str::to_owned),
                 client_request_key: None,
                 expected_project_revision: None,
+                verify_cmd: None,
             },
             wire.clone(),
         );
@@ -739,6 +740,102 @@ fn tc_38_01_read_commands_are_additive_v1() {
             "protocol_version": 1,
             "request": "resume_ticket",
             "ticket_id": "T-104"
+        }),
+    );
+}
+
+#[test]
+fn tc_39_01_create_ticket_verify_cmd_and_triage_actions() {
+    let legacy_wire = json!({
+        "protocol_version": 1,
+        "request": "create_ticket",
+        "title": "Child task",
+        "harness_id": "codex",
+        "base_branch": "main",
+        "prompt": "Run checks"
+    });
+    let legacy_msg = serde_json::from_value::<ControlMessage<ClientRequest>>(legacy_wire.clone())
+        .expect("decode legacy create_ticket without verify_cmd");
+    assert_eq!(
+        legacy_msg.payload,
+        ClientRequest::CreateTicket {
+            title: "Child task".into(),
+            harness_id: "codex".into(),
+            base_branch: "main".into(),
+            prompt: "Run checks".into(),
+            mode: CreateTicketMode::Interactive,
+            parent_id: None,
+            client_request_key: None,
+            expected_project_revision: None,
+            verify_cmd: None,
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&legacy_msg).expect("encode legacy"),
+        legacy_wire
+    );
+
+    assert_message(
+        ClientRequest::CreateTicket {
+            title: "Child task".into(),
+            harness_id: "codex".into(),
+            base_branch: "main".into(),
+            prompt: "Run checks".into(),
+            mode: CreateTicketMode::Headless,
+            parent_id: Some("T-100".into()),
+            client_request_key: None,
+            expected_project_revision: None,
+            verify_cmd: Some("cargo test --locked".into()),
+        },
+        json!({
+            "protocol_version": 1,
+            "request": "create_ticket",
+            "title": "Child task",
+            "harness_id": "codex",
+            "base_branch": "main",
+            "prompt": "Run checks",
+            "mode": "headless",
+            "parent_id": "T-100",
+            "verify_cmd": "cargo test --locked"
+        }),
+    );
+
+    assert_message(
+        ClientRequest::TriageAction {
+            ticket_id: "T-101".into(),
+            action: TriageAction::SendReply("continue".into()),
+        },
+        json!({
+            "protocol_version": 1,
+            "request": "triage_action",
+            "ticket_id": "T-101",
+            "action": {"type": "send_reply", "text": "continue"}
+        }),
+    );
+
+    assert_message(
+        ClientRequest::TriageAction {
+            ticket_id: "T-101".into(),
+            action: TriageAction::TriggerMerge,
+        },
+        json!({
+            "protocol_version": 1,
+            "request": "triage_action",
+            "ticket_id": "T-101",
+            "action": {"type": "trigger_merge"}
+        }),
+    );
+
+    assert_message(
+        ClientRequest::TriageAction {
+            ticket_id: "T-101".into(),
+            action: TriageAction::AbortTicket,
+        },
+        json!({
+            "protocol_version": 1,
+            "request": "triage_action",
+            "ticket_id": "T-101",
+            "action": {"type": "abort_ticket"}
         }),
     );
 }

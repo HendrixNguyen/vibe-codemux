@@ -152,6 +152,7 @@ impl Fixture {
             parent_id: None,
             client_request_key: None,
             expected_project_revision: None,
+            verify_cmd: None,
         };
         let reply = ipc::send_command(&self.endpoint, &request, WORKTREE_READY_DEADLINE)
             .await

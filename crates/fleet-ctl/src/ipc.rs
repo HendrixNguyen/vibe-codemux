@@ -10,6 +10,7 @@ use core_protocol::{
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 pub(crate) const IPC_DEADLINE: Duration = Duration::from_millis(1500);
+pub(crate) const LIFECYCLE_IPC_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const MAX_CONTROL_REPLY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug)]
@@ -37,6 +38,13 @@ pub(crate) fn endpoint() -> OsString {
 }
 
 pub(crate) fn send_request_sync(request: ClientRequest) -> Result<ControlReply, IpcError> {
+    send_request_sync_with_timeout(request, IPC_DEADLINE)
+}
+
+pub(crate) fn send_request_sync_with_timeout(
+    request: ClientRequest,
+    deadline: Duration,
+) -> Result<ControlReply, IpcError> {
     let endpoint = endpoint();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -44,7 +52,7 @@ pub(crate) fn send_request_sync(request: ClientRequest) -> Result<ControlReply, 
         .build()
         .map_err(IpcError::Io)?;
     runtime.block_on(async {
-        tokio::time::timeout(IPC_DEADLINE, send_request(&endpoint, request))
+        tokio::time::timeout(deadline, send_request(&endpoint, request))
             .await
             .map_err(|_| IpcError::Timeout)?
     })
@@ -99,6 +107,11 @@ async fn exchange(
     let mut json = serde_json::to_vec(&ControlMessage::new(request))
         .map_err(|err| IpcError::Protocol(err.to_string()))?;
     json.push(b'\n');
+    if json.len() > core_protocol::MAX_CONTROL_REQUEST_BYTES + 1 {
+        return Err(IpcError::Protocol(
+            "control request exceeds maximum size".into(),
+        ));
+    }
     stream.write_all(&json).await.map_err(IpcError::Io)?;
 
     // A queued ticket event may precede the reply on either transport.
