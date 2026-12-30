@@ -1,4 +1,4 @@
-use core_protocol::TicketLane;
+use core_protocol::{CreateTicketMode, TicketLane};
 use state_engine::{Effect, Event, Lifecycle, transition};
 
 fn working() -> TicketLane {
@@ -173,4 +173,111 @@ fn rejects_invalid_or_ineligible_events() {
     for (lane, event) in cases {
         assert!(transition(lane.as_ref(), &event).is_none(), "{event:?}");
     }
+}
+
+#[test]
+fn tc_44_01_agent_idle_keeps_working_with_summary_and_rejects_non_working() {
+    let mut model = Lifecycle::from_state(working(), 0);
+    let idle = Event::AgentIdle {
+        summary: "Idle — no changes to verify".into(),
+    };
+    let decision = model.plan(&idle).unwrap();
+    assert_eq!(decision.effect, Effect::None);
+    assert_eq!(
+        decision.lane,
+        TicketLane::Working {
+            activity_summary: Some("Idle — no changes to verify".into()),
+        }
+    );
+    assert!(model.commit(&idle, decision));
+    assert_eq!(model.attempts(), 0);
+
+    for non_working in [review(), needs()] {
+        assert!(transition(Some(&non_working), &idle).is_none());
+        assert!(
+            transition(
+                Some(&non_working),
+                &Event::AgentFinished {
+                    verifier: "verify".into()
+                }
+            )
+            .is_none()
+        );
+    }
+}
+
+#[test]
+fn tc_44_02_agent_exited_empty_maps_interactive_and_headless_modes() {
+    let reason = "No changes detected — verification skipped".to_string();
+    let interactive = Event::AgentExitedEmpty {
+        mode: CreateTicketMode::Interactive,
+        reason: reason.clone(),
+    };
+    let interactive_decision = transition(Some(&working()), &interactive).unwrap();
+    assert_eq!(interactive_decision.effect, Effect::Alert);
+    assert_eq!(
+        interactive_decision.lane,
+        TicketLane::NeedsYou {
+            prompt_id: None,
+            reason: reason.clone(),
+            pending_command: None,
+        }
+    );
+
+    let headless = Event::AgentExitedEmpty {
+        mode: CreateTicketMode::Headless,
+        reason: reason.clone(),
+    };
+    let headless_decision = transition(Some(&working()), &headless).unwrap();
+    assert_eq!(headless_decision.effect, Effect::None);
+    assert_eq!(headless_decision.lane, TicketLane::Failed { error: reason });
+
+    for non_working in [review(), needs()] {
+        assert!(transition(Some(&non_working), &interactive).is_none());
+        assert!(transition(Some(&non_working), &headless).is_none());
+    }
+}
+
+#[test]
+fn tc_44_03_lifecycle_attempt_monotonicity_overflow_and_clean_commit_guard() {
+    let mut model = Lifecycle::from_state(working(), 0);
+    model.advance_attempts_to(2);
+    model.reset_to_working();
+    let finished = Event::AgentFinished {
+        verifier: "project verify_cmd".into(),
+    };
+    let decision = model.plan(&finished).unwrap();
+    assert_eq!(
+        decision.lane,
+        TicketLane::InReview {
+            verifier: "project verify_cmd".into(),
+            attempt: 3,
+        }
+    );
+    assert!(model.commit(&finished, decision));
+    assert_eq!(model.attempts(), 3);
+
+    let saturated = Lifecycle::from_state(working(), u8::MAX);
+    assert!(saturated.plan(&finished).is_none());
+
+    assert!(
+        transition(
+            Some(&review()),
+            &Event::VerificationPassed {
+                clean: false,
+                non_empty: true,
+            }
+        )
+        .is_none()
+    );
+    assert!(
+        transition(
+            Some(&review()),
+            &Event::VerificationPassed {
+                clean: true,
+                non_empty: false,
+            }
+        )
+        .is_none()
+    );
 }

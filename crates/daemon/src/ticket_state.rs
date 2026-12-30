@@ -207,13 +207,17 @@ impl TicketState {
         Ok(())
     }
 
+    pub(crate) fn artifact_root(&self) -> &Path {
+        self.path.parent().expect("state file has a parent")
+    }
+
     pub(crate) fn record_admission(
         &mut self,
         ticket: TaskTicket,
         worktree: &Path,
         spec: &crate::artifact_writer::ArtifactSpec<'_>,
     ) -> io::Result<()> {
-        let root = self.path.parent().expect("state file has a parent");
+        let root = self.artifact_root();
         let published = crate::artifact_writer::publish_spec(root, spec)?;
         if let Some(warning) = published.cleanup_warning {
             eprintln!(

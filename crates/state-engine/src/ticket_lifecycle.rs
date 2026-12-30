@@ -1,6 +1,6 @@
 //! Pure lifecycle decisions. Callers execute effects and only commit a lane after
 //! any required effect succeeds; a failed or partial PTY write must not be retried automatically.
-use core_protocol::TicketLane;
+use core_protocol::{CreateTicketMode, TicketLane};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -12,6 +12,13 @@ pub enum Event {
     Approve,
     Reply(String),
     PromptInvalidated,
+    AgentIdle {
+        summary: String,
+    },
+    AgentExitedEmpty {
+        mode: CreateTicketMode,
+        reason: String,
+    },
     AgentFinished {
         verifier: String,
     },
@@ -53,8 +60,33 @@ pub struct Lifecycle {
 }
 
 impl Lifecycle {
+    pub fn from_state(lane: TicketLane, attempts: u8) -> Self {
+        Self {
+            lane: Some(lane),
+            attempts,
+        }
+    }
+
     pub fn lane(&self) -> Option<&TicketLane> {
         self.lane.as_ref()
+    }
+
+    pub fn attempts(&self) -> u8 {
+        self.attempts
+    }
+
+    pub fn advance_attempts_to(&mut self, floor: u8) {
+        self.attempts = self.attempts.max(floor);
+    }
+
+    pub fn reset_to_working(&mut self) {
+        self.lane = Some(TicketLane::Working {
+            activity_summary: None,
+        });
+    }
+
+    pub fn fail(&mut self, error: String) {
+        self.lane = Some(TicketLane::Failed { error });
     }
 
     pub fn plan(&self, event: &Event) -> Option<Transition> {
@@ -111,6 +143,38 @@ pub fn transition(lane: Option<&TicketLane>, event: &Event) -> Option<Transition
             (working(), Effect::WritePty(reply.as_bytes().to_vec()))
         }
         (Some(L::NeedsYou { .. }), Event::PromptInvalidated) => (working(), Effect::None),
+        (Some(L::Working { .. }), Event::AgentIdle { summary }) => (
+            L::Working {
+                activity_summary: Some(summary.clone()),
+            },
+            Effect::None,
+        ),
+        (
+            Some(L::Working { .. }),
+            Event::AgentExitedEmpty {
+                mode: CreateTicketMode::Interactive,
+                reason,
+            },
+        ) => (
+            L::NeedsYou {
+                reason: reason.clone(),
+                prompt_id: None,
+                pending_command: None,
+            },
+            Effect::Alert,
+        ),
+        (
+            Some(L::Working { .. }),
+            Event::AgentExitedEmpty {
+                mode: CreateTicketMode::Headless,
+                reason,
+            },
+        ) => (
+            L::Failed {
+                error: reason.clone(),
+            },
+            Effect::None,
+        ),
         (Some(L::Working { .. }), Event::AgentFinished { verifier }) => (
             L::InReview {
                 verifier: verifier.clone(),

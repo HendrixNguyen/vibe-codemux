@@ -1,7 +1,8 @@
 //! Publish ticket handoff artifacts below a daemon-owned project root.
 //!
 //! The caller selects `artifact_root`; this module never accepts an artifact
-//! path from IPC. It only publishes `.fleet/artifacts/<ticket-id>/spec.md`.
+//! path from IPC. It only publishes `.fleet/artifacts/<ticket-id>/spec.md`
+//! and `diff-attempt-<n>.{patch,json}`.
 
 use std::{
     fs::{self, OpenOptions},
@@ -10,6 +11,8 @@ use std::{
     process,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+use serde::{Deserialize, Serialize};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -37,6 +40,24 @@ pub struct CleanupWarning {
     pub error: io::Error,
 }
 
+/// Metadata accompanying an immutable `diff-attempt-<n>.patch` snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffSnapshotMetadata {
+    pub base_oid: String,
+    pub head_oid: String,
+    pub dirty: bool,
+    pub stats: core_protocol::TicketDiff,
+    pub attempt: u8,
+}
+
+/// A completed diff snapshot publication. Cleanup warnings do not invalidate the paths.
+#[derive(Debug)]
+pub struct PublishedDiffSnapshot {
+    pub patch_path: PathBuf,
+    pub metadata_path: PathBuf,
+    pub cleanup_warnings: Vec<CleanupWarning>,
+}
+
 /// Publishes one complete, previously absent `spec.md` below `artifact_root`.
 ///
 /// `artifact_root` is a trusted, daemon-selected root outside the tracked
@@ -56,14 +77,148 @@ fn publish_spec_with_cleanup(
     cleanup: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<PublishedSpec> {
     validate(spec)?;
-    ensure_directory(artifact_root)?;
-
-    let fleet = ensure_child_directory(artifact_root, ".fleet")?;
-    let artifacts = ensure_child_directory(&fleet, "artifacts")?;
-    let ticket = ensure_child_directory(&artifacts, spec.ticket_id)?;
-    let destination = ticket.join("spec.md");
+    let ticket = ensure_ticket_directory(artifact_root, spec.ticket_id)?;
     let content = render(spec);
-    let temporary = create_complete_temporary(&ticket, content.as_bytes())?;
+    publish_bytes_with_cleanup(&ticket, "spec.md", ".spec", content.as_bytes(), cleanup)
+}
+
+/// Publishes an immutable diff snapshot (`diff-attempt-<n>.patch` and
+/// `diff-attempt-<n>.json`) below `artifact_root`. Never overwrites existing
+/// snapshots and rolls back the `.patch` file if publishing `.json` fails.
+pub fn publish_diff_snapshot(
+    artifact_root: &Path,
+    ticket_id: &str,
+    patch: &[u8],
+    metadata: &DiffSnapshotMetadata,
+) -> io::Result<PublishedDiffSnapshot> {
+    publish_diff_snapshot_with_hooks(
+        artifact_root,
+        ticket_id,
+        patch,
+        metadata,
+        |ticket_dir, filename, temp_prefix, content| {
+            publish_bytes_with_cleanup(ticket_dir, filename, temp_prefix, content, |path| {
+                fs::remove_file(path)
+            })
+        },
+    )
+}
+
+fn publish_diff_snapshot_with_hooks(
+    artifact_root: &Path,
+    ticket_id: &str,
+    patch: &[u8],
+    metadata: &DiffSnapshotMetadata,
+    mut publish_file: impl FnMut(&Path, &str, &str, &[u8]) -> io::Result<PublishedSpec>,
+) -> io::Result<PublishedDiffSnapshot> {
+    validate_ticket_id(ticket_id)?;
+    if metadata.attempt == 0 {
+        return Err(invalid("snapshot attempt must be >= 1"));
+    }
+    for value in [&metadata.base_oid, &metadata.head_oid] {
+        if value.is_empty() || value.chars().any(char::is_control) {
+            return Err(invalid(
+                "base_oid and head_oid must be non-empty single-line text",
+            ));
+        }
+    }
+    let mut metadata_bytes = serde_json::to_vec_pretty(metadata)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    metadata_bytes.push(b'\n');
+
+    let ticket_dir = ensure_ticket_directory(artifact_root, ticket_id)?;
+    let patch_name = format!("diff-attempt-{}.patch", metadata.attempt);
+    let json_name = format!("diff-attempt-{}.json", metadata.attempt);
+
+    let patch_pub = publish_file(&ticket_dir, &patch_name, ".diff-patch", patch)?;
+    let json_pub = match publish_file(&ticket_dir, &json_name, ".diff-json", &metadata_bytes) {
+        Ok(published) => published,
+        Err(error) => {
+            if let Err(cleanup) = fs::remove_file(&patch_pub.path) {
+                return Err(io::Error::other(format!(
+                    "{error}; could not roll back patch artifact: {cleanup}"
+                )));
+            }
+            let _ = fs::remove_dir(&ticket_dir);
+            return Err(error);
+        }
+    };
+
+    let mut cleanup_warnings = Vec::new();
+    if let Some(warning) = patch_pub.cleanup_warning {
+        cleanup_warnings.push(warning);
+    }
+    if let Some(warning) = json_pub.cleanup_warning {
+        cleanup_warnings.push(warning);
+    }
+    Ok(PublishedDiffSnapshot {
+        patch_path: patch_pub.path,
+        metadata_path: json_pub.path,
+        cleanup_warnings,
+    })
+}
+
+/// Scans `<artifact_root>/.fleet/artifacts/<ticket-id>/` (without creating any
+/// directories) and returns the highest existing `diff-attempt-<n>.{patch,json}`
+/// attempt number, or `0` if none exist.
+pub fn highest_diff_attempt(artifact_root: &Path, ticket_id: &str) -> io::Result<u8> {
+    validate_ticket_id(ticket_id)?;
+    let mut dir = artifact_root.to_path_buf();
+    for component in [Some(".fleet"), Some("artifacts"), Some(ticket_id)]
+        .into_iter()
+        .flatten()
+    {
+        match ensure_directory(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        }
+        dir.push(component);
+    }
+    match ensure_directory(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    }
+
+    let mut max_attempt = 0u8;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("diff-attempt-") else {
+            continue;
+        };
+        let Some(digits) = rest
+            .strip_suffix(".patch")
+            .or_else(|| rest.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if digits.is_empty()
+            || digits.starts_with('0')
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            continue;
+        }
+        if let Ok(attempt) = digits.parse::<u8>() {
+            max_attempt = max_attempt.max(attempt);
+        }
+    }
+    Ok(max_attempt)
+}
+
+fn publish_bytes_with_cleanup(
+    ticket_dir: &Path,
+    filename: &str,
+    temp_prefix: &str,
+    content: &[u8],
+    cleanup: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<PublishedSpec> {
+    let destination = ticket_dir.join(filename);
+    let temporary = create_complete_temporary(ticket_dir, temp_prefix, content)?;
 
     match fs::hard_link(&temporary, &destination) {
         Ok(()) => {
@@ -82,13 +237,26 @@ fn publish_spec_with_cleanup(
     }
 }
 
-fn validate(spec: &ArtifactSpec<'_>) -> io::Result<()> {
-    let valid_ticket = spec.ticket_id.strip_prefix("T-").is_some_and(|digits| {
+fn ensure_ticket_directory(artifact_root: &Path, ticket_id: &str) -> io::Result<PathBuf> {
+    validate_ticket_id(ticket_id)?;
+    ensure_directory(artifact_root)?;
+    let fleet = ensure_child_directory(artifact_root, ".fleet")?;
+    let artifacts = ensure_child_directory(&fleet, "artifacts")?;
+    ensure_child_directory(&artifacts, ticket_id)
+}
+
+fn validate_ticket_id(ticket_id: &str) -> io::Result<()> {
+    let valid_ticket = ticket_id.strip_prefix("T-").is_some_and(|digits| {
         !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
     });
     if !valid_ticket {
         return Err(invalid("ticket ID must have the form T-104"));
     }
+    Ok(())
+}
+
+fn validate(spec: &ArtifactSpec<'_>) -> io::Result<()> {
+    validate_ticket_id(spec.ticket_id)?;
     for value in [spec.harness_id, spec.base_branch] {
         if value.is_empty() || value.chars().any(char::is_control) {
             return Err(invalid(
@@ -142,10 +310,10 @@ fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
         || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-fn create_complete_temporary(ticket: &Path, content: &[u8]) -> io::Result<PathBuf> {
+fn create_complete_temporary(ticket: &Path, prefix: &str, content: &[u8]) -> io::Result<PathBuf> {
     for _ in 0..128 {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = ticket.join(format!(".spec-{}-{sequence}.tmp", process::id()));
+        let temporary = ticket.join(format!("{prefix}-{}-{sequence}.tmp", process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -185,7 +353,10 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{ArtifactSpec, publish_spec, publish_spec_with_cleanup};
+    use super::{
+        ArtifactSpec, DiffSnapshotMetadata, highest_diff_attempt, publish_diff_snapshot,
+        publish_diff_snapshot_with_hooks, publish_spec, publish_spec_with_cleanup,
+    };
 
     fn spec() -> ArtifactSpec<'static> {
         ArtifactSpec {
@@ -336,5 +507,148 @@ mod tests {
             fs::read_to_string(root.join(".fleet/artifacts/T-18/spec.md")).unwrap(),
             "# Ticket specification\n\n- Ticket ID: T-18\n- Harness ID: codex\n- Base branch: main\n\n## Prompt\n\nImplement only AFM-18.\n\n## Constraints\n\nKeep the change small.\n"
         );
+    }
+
+    fn sample_metadata(attempt: u8) -> DiffSnapshotMetadata {
+        DiffSnapshotMetadata {
+            base_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+            head_oid: "fedcba9876543210fedcba9876543210fedcba98".into(),
+            dirty: true,
+            stats: core_protocol::TicketDiff {
+                added: 4,
+                removed: 1,
+                files_changed: 2,
+            },
+            attempt,
+        }
+    }
+
+    #[test]
+    fn tc_44_04_publishes_immutable_diff_snapshot_and_enforces_safety_guards() {
+        let fixture = tempdir().unwrap();
+        let meta = sample_metadata(1);
+        let patch = b"diff --git a/foo.rs b/foo.rs\n+hello\n";
+
+        let published = publish_diff_snapshot(fixture.path(), "T-44", patch, &meta).unwrap();
+        assert!(published.cleanup_warnings.is_empty());
+        assert_eq!(
+            published.patch_path,
+            fixture
+                .path()
+                .join(".fleet/artifacts/T-44/diff-attempt-1.patch")
+        );
+        assert_eq!(
+            published.metadata_path,
+            fixture
+                .path()
+                .join(".fleet/artifacts/T-44/diff-attempt-1.json")
+        );
+        assert_eq!(fs::read(&published.patch_path).unwrap(), patch);
+        let parsed: DiffSnapshotMetadata =
+            serde_json::from_slice(&fs::read(&published.metadata_path).unwrap()).unwrap();
+        assert_eq!(parsed, meta);
+
+        // Second call at same attempt must fail without overwriting.
+        let collision =
+            publish_diff_snapshot(fixture.path(), "T-44", b"overwrite", &meta).unwrap_err();
+        assert_eq!(collision.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&published.patch_path).unwrap(), patch);
+
+        // Invalid ticket ID and attempt == 0 are rejected.
+        assert_eq!(
+            publish_diff_snapshot(fixture.path(), "bad-id", patch, &meta)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            publish_diff_snapshot(fixture.path(), "T-44", patch, &sample_metadata(0))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let symlink_root = tempdir().unwrap();
+            let outside = tempdir().unwrap();
+            fs::create_dir(symlink_root.path().join(".fleet")).unwrap();
+            symlink(outside.path(), symlink_root.path().join(".fleet/artifacts")).unwrap();
+            let err = publish_diff_snapshot(symlink_root.path(), "T-44", patch, &meta).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!outside.path().join("T-44/diff-attempt-1.patch").exists());
+        }
+    }
+
+    #[test]
+    fn tc_44_05_rolls_back_patch_on_json_failure_and_scans_highest_attempt() {
+        let fixture = tempdir().unwrap();
+        // Existing spec.md must remain untouched if snapshot publication fails.
+        publish_spec(
+            fixture.path(),
+            &ArtifactSpec {
+                ticket_id: "T-44",
+                prompt: "Keep spec",
+                harness_id: "codex",
+                base_branch: "main",
+                constraints: "None",
+            },
+        )
+        .unwrap();
+
+        let err = publish_diff_snapshot_with_hooks(
+            fixture.path(),
+            "T-44",
+            b"patch",
+            &sample_metadata(1),
+            |ticket_dir, filename, temp_prefix, content| {
+                if filename.ends_with(".json") {
+                    return Err(std::io::Error::other("injected json publish failure"));
+                }
+                super::publish_bytes_with_cleanup(
+                    ticket_dir,
+                    filename,
+                    temp_prefix,
+                    content,
+                    |path| fs::remove_file(path),
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected json publish failure"));
+        let ticket_dir = fixture.path().join(".fleet/artifacts/T-44");
+        assert!(!ticket_dir.join("diff-attempt-1.patch").exists());
+        assert!(!ticket_dir.join("diff-attempt-1.json").exists());
+        assert!(ticket_dir.join("spec.md").exists());
+
+        // highest_diff_attempt on missing ticket dir returns 0 without creating dirs.
+        assert_eq!(highest_diff_attempt(fixture.path(), "T-99").unwrap(), 0);
+        assert!(!fixture.path().join(".fleet/artifacts/T-99").exists());
+
+        // Canonical positive digits only; ignore leading-zero names.
+        fs::write(ticket_dir.join("diff-attempt-01.patch"), b"ignored").unwrap();
+        fs::write(ticket_dir.join("diff-attempt-0.patch"), b"ignored").unwrap();
+        assert_eq!(highest_diff_attempt(fixture.path(), "T-44").unwrap(), 0);
+
+        fs::write(ticket_dir.join("diff-attempt-2.patch"), b"valid").unwrap();
+        assert_eq!(highest_diff_attempt(fixture.path(), "T-44").unwrap(), 2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let symlink_root = tempdir().unwrap();
+            let outside = tempdir().unwrap();
+            fs::create_dir(symlink_root.path().join(".fleet")).unwrap();
+            symlink(outside.path(), symlink_root.path().join(".fleet/artifacts")).unwrap();
+            assert_eq!(
+                highest_diff_attempt(symlink_root.path(), "T-44")
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
     }
 }
