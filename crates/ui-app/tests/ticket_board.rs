@@ -795,7 +795,7 @@ fn session_workspace() -> TempDir {
 }
 
 #[tokio::test]
-async fn daemon_stop_keeps_working_until_worker_exit_moves_to_in_review() {
+async fn daemon_stop_moves_non_empty_diff_to_in_review_then_exit_verifies_to_ready() {
     let workspace = session_workspace();
     let (commands, requests) = mpsc::channel(4);
     let server = TestServer::start(Some(commands.clone()));
@@ -853,12 +853,6 @@ async fn daemon_stop_keeps_working_until_worker_exit_moves_to_in_review() {
         timeout(DEADLINE, response).await.unwrap().unwrap(),
         ControlReply::Ok { .. }
     ));
-    sleep(Duration::from_millis(150)).await;
-    let _ = dom.render_immediate_to_vec();
-    assert!(matches!(current_lane(), Some(TicketLane::Working { .. })));
-    assert_location(&dom, ActiveLane::Working);
-
-    fs::write(workspace.path().join("exit-now"), "").unwrap();
     render_until(&mut dom, || {
         matches!(current_lane(), Some(TicketLane::InReview { .. }))
     })
@@ -874,6 +868,7 @@ async fn daemon_stop_keeps_working_until_worker_exit_moves_to_in_review() {
             .any(|class| class.contains("motion-safe:animate-spin"))
     );
 
+    fs::write(workspace.path().join("exit-now"), "").unwrap();
     fs::write(workspace.path().join("finish-verify"), "").unwrap();
     render_until(&mut dom, || {
         current_lane() == Some(TicketLane::ReadyToMerge)
