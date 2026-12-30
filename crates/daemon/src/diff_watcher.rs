@@ -28,6 +28,12 @@ pub struct DiffStats {
     pub files_changed: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiffDetails {
+    pub stats: DiffStats,
+    pub files: Vec<core_protocol::DiffFile>,
+}
+
 /// Paths and local refs supplied by admission/recovery; this module never discovers worktrees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registration {
@@ -41,6 +47,20 @@ pub struct Registration {
 }
 impl Registration {
     pub fn scan(&self) -> io::Result<DiffStats> {
+        self.scan_into(None)
+    }
+
+    pub fn scan_detailed(&self) -> io::Result<DiffDetails> {
+        let mut files = Vec::new();
+        let stats = self.scan_into(Some(&mut files))?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(DiffDetails { stats, files })
+    }
+
+    fn scan_into(
+        &self,
+        mut files: Option<&mut Vec<core_protocol::DiffFile>>,
+    ) -> io::Result<DiffStats> {
         let (primary, repo) = self.open_repositories()?;
         let base = primary
             .find_reference(&format!("refs/heads/{}", self.base_branch))
@@ -60,9 +80,17 @@ impl Registration {
         for (index, delta) in net.deltas().enumerate() {
             let path = delta_path(&delta);
             seen.extend(path.map(Path::to_owned));
-            self.add_delta_stats(&repo, &net, index, &delta, path, &mut stats)?;
+            self.add_delta_stats(
+                &repo,
+                &net,
+                index,
+                &delta,
+                path,
+                &mut stats,
+                files.as_deref_mut(),
+            )?;
         }
-        self.add_ignored_tracked_additions(&repo, &tree, &seen, &mut stats)?;
+        self.add_ignored_tracked_additions(&repo, &tree, &seen, &mut stats, files)?;
         Ok(stats)
     }
 
@@ -98,6 +126,7 @@ impl Registration {
         tree: &git2::Tree<'_>,
         seen: &HashSet<PathBuf>,
         stats: &mut DiffStats,
+        mut files: Option<&mut Vec<core_protocol::DiffFile>>,
     ) -> io::Result<()> {
         // The net diff ignores index-only changes. The index-aware diff also
         // finds tracked additions under ignored names absent from the base.
@@ -113,7 +142,15 @@ impl Registration {
                 continue;
             };
             match self.worktree.join(path).symlink_metadata() {
-                Ok(_) => self.add_delta_stats(repo, &known, index, &delta, Some(path), stats)?,
+                Ok(_) => self.add_delta_stats(
+                    repo,
+                    &known,
+                    index,
+                    &delta,
+                    Some(path),
+                    stats,
+                    files.as_deref_mut(),
+                )?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                 Err(error) => return Err(error),
             }
@@ -121,6 +158,7 @@ impl Registration {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_delta_stats(
         &self,
         #[cfg_attr(not(any(unix, windows)), allow(unused_variables))] repo: &Repository,
@@ -129,17 +167,37 @@ impl Registration {
         #[cfg_attr(not(any(unix, windows)), allow(unused_variables))] delta: &git2::DiffDelta<'_>,
         #[cfg_attr(not(any(unix, windows)), allow(unused_variables))] path: Option<&Path>,
         stats: &mut DiffStats,
+        mut files: Option<&mut Vec<core_protocol::DiffFile>>,
     ) -> io::Result<()> {
         #[cfg(any(unix, windows))]
         if let Some(filter) = &self.managed_hook
             && path.is_some_and(|path| filter.matches_path(path))
-            && add_managed_hook_stats(repo, &self.worktree, filter, delta, stats)?
+            && add_managed_hook_stats(
+                repo,
+                &self.worktree,
+                filter,
+                delta,
+                stats,
+                files.as_deref_mut(),
+            )?
         {
             return Ok(());
         }
         stats.files_changed += 1;
-        if let Some(patch) = git2::Patch::from_diff(diff, index).map_err(io::Error::other)? {
-            add_patch_stats(&patch, stats)?;
+        let (added, removed) =
+            if let Some(patch) = git2::Patch::from_diff(diff, index).map_err(io::Error::other)? {
+                patch_line_stats(&patch)?
+            } else {
+                (0, 0)
+            };
+        stats.added += added;
+        stats.removed += removed;
+        if let Some(files) = files {
+            files.push(core_protocol::DiffFile {
+                path: path.map(normalize_diff_path).unwrap_or_default(),
+                added,
+                removed,
+            });
         }
         Ok(())
     }
@@ -149,11 +207,13 @@ fn delta_path<'diff>(delta: &git2::DiffDelta<'diff>) -> Option<&'diff Path> {
     delta.new_file().path().or_else(|| delta.old_file().path())
 }
 
-fn add_patch_stats(patch: &git2::Patch<'_>, stats: &mut DiffStats) -> io::Result<()> {
+fn normalize_diff_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn patch_line_stats(patch: &git2::Patch<'_>) -> io::Result<(u64, u64)> {
     let (_, added, removed) = patch.line_stats().map_err(io::Error::other)?;
-    stats.added += added as u64;
-    stats.removed += removed as u64;
-    Ok(())
+    Ok((added as u64, removed as u64))
 }
 
 #[cfg(any(unix, windows))]
@@ -163,6 +223,7 @@ fn add_managed_hook_stats(
     filter: &ManagedHookFilter,
     delta: &git2::DiffDelta<'_>,
     stats: &mut DiffStats,
+    files: Option<&mut Vec<core_protocol::DiffFile>>,
 ) -> io::Result<bool> {
     use git2::FileMode::{Blob, BlobExecutable, Unreadable};
 
@@ -201,16 +262,26 @@ fn add_managed_hook_stats(
     let old = base.as_ref().map(git2::Blob::content);
     let new = current.as_deref();
     // Libgit2 already accounts for core.filemode in the delta's mode fields.
-    if old != new || (new.is_some() && old_mode != new_mode) {
+    let changed = old != new || (new.is_some() && old_mode != new_mode);
+    if changed {
         stats.files_changed += 1;
     }
-    if old != new {
+    let (added, removed) = if old != new {
         let attribute = repo
             .get_attr(relative, "diff", git2::AttrCheckFlags::FILE_THEN_INDEX)
             .map_err(io::Error::other)?;
         let mut options = DiffOptions::new();
         let options = match git2::AttrValue::from_string(attribute) {
-            git2::AttrValue::False => return Ok(true),
+            git2::AttrValue::False => {
+                if let (Some(files), true) = (files, changed) {
+                    files.push(core_protocol::DiffFile {
+                        path: normalize_diff_path(relative),
+                        added: 0,
+                        removed: 0,
+                    });
+                }
+                return Ok(true);
+            }
             git2::AttrValue::True => Some(options.force_text(true)),
             _ => None,
         };
@@ -222,7 +293,19 @@ fn add_managed_hook_stats(
             options,
         )
         .map_err(io::Error::other)?;
-        add_patch_stats(&patch, stats)?;
+        let (added, removed) = patch_line_stats(&patch)?;
+        stats.added += added;
+        stats.removed += removed;
+        (added, removed)
+    } else {
+        (0, 0)
+    };
+    if let (Some(files), true) = (files, changed) {
+        files.push(core_protocol::DiffFile {
+            path: normalize_diff_path(relative),
+            added,
+            removed,
+        });
     }
     Ok(true)
 }

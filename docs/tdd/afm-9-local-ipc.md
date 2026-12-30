@@ -19,6 +19,10 @@ Protocol v1 includes four auth commands. `StartAuthSession` takes a harness ID a
 
 `AuthSessionUpdated` broadcasts running and exited states. A late subscriber receives a running session after the worktree count and project snapshot, before any ticket snapshots. Exited sessions are broadcast to live subscribers only. The separate viewport endpoint accepts the returned `auth:<seq>` ID with the existing link capability. At exit it stops accepting subscriptions for that ID and gives existing subscribers a bounded opportunity to receive the final snapshot before retirement. See [AFM-114 ephemeral auth terminal](afm-114-ephemeral-auth-terminal.md) for the launch and cleanup contract.
 
+## Fast read commands (AFM-38)
+
+Protocol v1 adds three read-only requests handled without `wait_for_completion` so local IPC round-trips stay under `30ms`: `ListHarnesses` replies with `ControlReply::Harnesses` from the cached `ProjectState::active()` snapshot (never spawning `auth_probe`); `GetStatus { ticket_id }` replies with `ControlReply::Status` from in-memory `EventPublisher::status_snapshot()`; and `InspectDiff { ticket_id }` replies with `ControlReply::Diff` using a bounded in-process `libgit2` `Registration::scan_detailed()` scan (or `RequestError::NotFound` / `InvalidRequest` on missing or invalid ticket IDs). See [AFM-38 `fleet-ctl` read commands](afm-38-fleet-ctl-read-commands.md).
+
 ## Run the fixture
 
 ```sh

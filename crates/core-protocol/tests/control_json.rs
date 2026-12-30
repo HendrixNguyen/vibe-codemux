@@ -578,3 +578,155 @@ fn tc_114_01_ephemeral_auth_is_additive_v1() {
         harness
     );
 }
+
+#[test]
+fn tc_38_01_read_commands_are_additive_v1() {
+    use std::collections::BTreeMap;
+
+    use core_protocol::{DiffFile, TaskTicket, TicketDiff, TicketLane, TicketTelemetry};
+
+    for (request, wire) in [
+        (
+            ClientRequest::ListHarnesses,
+            json!({"protocol_version": 1, "request": "list_harnesses"}),
+        ),
+        (
+            ClientRequest::GetStatus { ticket_id: None },
+            json!({"protocol_version": 1, "request": "get_status"}),
+        ),
+        (
+            ClientRequest::GetStatus {
+                ticket_id: Some("T-104".into()),
+            },
+            json!({"protocol_version": 1, "request": "get_status", "ticket_id": "T-104"}),
+        ),
+        (
+            ClientRequest::InspectDiff {
+                ticket_id: "T-104".into(),
+            },
+            json!({"protocol_version": 1, "request": "inspect_diff", "ticket_id": "T-104"}),
+        ),
+    ] {
+        assert_message(request, wire);
+    }
+
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "codex".into(),
+        ProjectHarness {
+            binary: "codex".into(),
+            available: true,
+            supports_headless: true,
+            auth_readiness: AuthReadiness::Ready,
+            supports_in_app_login: true,
+        },
+    );
+    assert_message(
+        ControlReply::Harnesses {
+            project: None,
+            harnesses: BTreeMap::new(),
+        },
+        json!({"protocol_version": 1, "response": "harnesses", "harnesses": {}}),
+    );
+    assert_message(
+        ControlReply::Harnesses {
+            project: Some("/repo".into()),
+            harnesses,
+        },
+        json!({
+            "protocol_version": 1,
+            "response": "harnesses",
+            "project": "/repo",
+            "harnesses": {
+                "codex": {
+                    "binary": "codex",
+                    "available": true,
+                    "supports_headless": true,
+                    "auth_readiness": "ready",
+                    "supports_in_app_login": true
+                }
+            }
+        }),
+    );
+
+    let ticket = TaskTicket {
+        id: "T-104".into(),
+        parent_id: None,
+        title: "Read commands".into(),
+        harness_id: "codex".into(),
+        branch_name: "agent/t-104".into(),
+        worktree_path: None,
+        lane: TicketLane::Working {
+            activity_summary: Some("running checks".into()),
+        },
+        diff: TicketDiff {
+            added: 12,
+            removed: 3,
+            files_changed: 2,
+        },
+        telemetry: TicketTelemetry {
+            cost_usd: 0.04,
+            cache_hit_ratio: 0.75,
+        },
+    };
+    assert_message(
+        ControlReply::Status {
+            project: None,
+            active_worktree_count: 0,
+            tickets: Vec::new(),
+        },
+        json!({
+            "protocol_version": 1,
+            "response": "status",
+            "active_worktree_count": 0,
+            "tickets": []
+        }),
+    );
+    assert_message(
+        ControlReply::Status {
+            project: Some("/repo".into()),
+            active_worktree_count: 1,
+            tickets: vec![ticket.clone()],
+        },
+        json!({
+            "protocol_version": 1,
+            "response": "status",
+            "project": "/repo",
+            "active_worktree_count": 1,
+            "tickets": [serde_json::to_value(&ticket).unwrap()]
+        }),
+    );
+
+    assert_message(
+        ControlReply::Diff {
+            ticket_id: "T-104".into(),
+            diff: TicketDiff {
+                added: 12,
+                removed: 3,
+                files_changed: 2,
+            },
+            files: vec![
+                DiffFile {
+                    path: "README.md".into(),
+                    added: 2,
+                    removed: 1,
+                },
+                DiffFile {
+                    path: "src/lib.rs".into(),
+                    added: 10,
+                    removed: 2,
+                },
+            ],
+        },
+        json!({
+            "protocol_version": 1,
+            "response": "diff",
+            "ticket_id": "T-104",
+            "diff": {"added": 12, "removed": 3, "files_changed": 2},
+            "files": [
+                {"path": "README.md", "added": 2, "removed": 1},
+                {"path": "src/lib.rs", "added": 10, "removed": 2}
+            ]
+        }),
+    );
+}

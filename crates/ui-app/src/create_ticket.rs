@@ -120,7 +120,10 @@ fn interpret_ticket_reply(
         ControlReply::Ok { .. }
         | ControlReply::RemoveInspection { .. }
         | ControlReply::RemoveResult { .. }
-        | ControlReply::AuthSessionStarted { .. } => Err(reply_lost()),
+        | ControlReply::AuthSessionStarted { .. }
+        | ControlReply::Harnesses { .. }
+        | ControlReply::Status { .. }
+        | ControlReply::Diff { .. } => Err(reply_lost()),
     }
 }
 
@@ -169,7 +172,10 @@ fn interpret_refresh_reply(result: Result<ControlReply, CommandError>) -> Result
             ControlReply::Ok { .. }
             | ControlReply::RemoveInspection { .. }
             | ControlReply::RemoveResult { .. }
-            | ControlReply::AuthSessionStarted { .. },
+            | ControlReply::AuthSessionStarted { .. }
+            | ControlReply::Harnesses { .. }
+            | ControlReply::Status { .. }
+            | ControlReply::Diff { .. },
         )
         | Err(_) => Err(RequestError::SessionIo),
     }

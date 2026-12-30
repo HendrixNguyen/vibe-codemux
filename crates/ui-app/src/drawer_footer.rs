@@ -164,7 +164,10 @@ fn interpret_triage_reply(
         Ok(
             ControlReply::RemoveInspection { .. }
             | ControlReply::RemoveResult { .. }
-            | ControlReply::AuthSessionStarted { .. },
+            | ControlReply::AuthSessionStarted { .. }
+            | ControlReply::Harnesses { .. }
+            | ControlReply::Status { .. }
+            | ControlReply::Diff { .. },
         )
         | Err(CommandError::ReplyLost) => Err(TriageActionError::ReplyLost),
     }
