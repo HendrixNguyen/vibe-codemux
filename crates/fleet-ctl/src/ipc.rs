@@ -41,21 +41,30 @@ pub(crate) fn send_request_sync(request: ClientRequest) -> Result<ControlReply, 
     send_request_sync_with_timeout(request, IPC_DEADLINE)
 }
 
+pub(crate) fn build_runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+}
+
+pub(crate) async fn send_request_with_timeout(
+    endpoint: &OsStr,
+    request: ClientRequest,
+    deadline: Duration,
+) -> Result<ControlReply, IpcError> {
+    tokio::time::timeout(deadline, send_request(endpoint, request))
+        .await
+        .map_err(|_| IpcError::Timeout)?
+}
+
 pub(crate) fn send_request_sync_with_timeout(
     request: ClientRequest,
     deadline: Duration,
 ) -> Result<ControlReply, IpcError> {
     let endpoint = endpoint();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .map_err(IpcError::Io)?;
-    runtime.block_on(async {
-        tokio::time::timeout(deadline, send_request(&endpoint, request))
-            .await
-            .map_err(|_| IpcError::Timeout)?
-    })
+    let runtime = build_runtime().map_err(IpcError::Io)?;
+    runtime.block_on(send_request_with_timeout(&endpoint, request, deadline))
 }
 
 #[cfg(unix)]
