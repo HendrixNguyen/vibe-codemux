@@ -28,6 +28,7 @@ commands:
   send --ticket <ID> <MESSAGE> [--json]
   merge --ticket <ID> [--json]
   abort --ticket <ID> [--json]
+  mcp-stdio
   notify [--ticket ID] --event PreToolUse|Notification|Stop [--hook-stdin]";
 
 const LIST_HARNESSES_USAGE: &str = "usage: fleet-ctl list-harnesses [--json]";
@@ -53,6 +54,27 @@ impl CliError {
             message: message.into(),
             json,
         }
+    }
+
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
+    }
+
+    #[cfg(test)]
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(crate) fn with_json(mut self, json: bool) -> Self {
+        self.json = json;
+        self
+    }
+
+    pub(crate) fn to_error_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "error": self.code,
+            "message": self.message,
+        })
     }
 
     pub(crate) fn emit(&self) {
@@ -201,6 +223,352 @@ pub(crate) fn has_json_flag(args: &[OsString]) -> bool {
     false
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct HarnessesOutput {
+    pub(crate) project: Option<String>,
+    pub(crate) harnesses: BTreeMap<String, ProjectHarness>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct StatusOutput {
+    pub(crate) project: Option<String>,
+    pub(crate) active_worktree_count: usize,
+    pub(crate) tickets: Vec<TaskTicket>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DiffOutput {
+    pub(crate) ticket_id: String,
+    pub(crate) diff: TicketDiff,
+    pub(crate) files: Vec<DiffFile>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SpawnRequest {
+    pub(crate) harness_id: String,
+    pub(crate) title: String,
+    pub(crate) prompt: String,
+    pub(crate) verify_cmd: Option<String>,
+    pub(crate) base_branch: Option<String>,
+    pub(crate) mode: CreateTicketMode,
+    pub(crate) parent_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SpawnOutput {
+    pub(crate) ticket_id: String,
+    pub(crate) harness_id: String,
+    pub(crate) title: String,
+    pub(crate) mode: CreateTicketMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) parent_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ActionOutput {
+    pub(crate) ok: bool,
+    pub(crate) action: &'static str,
+    pub(crate) ticket_id: String,
+}
+
+fn build_cli_runtime(json: bool) -> Result<(OsString, tokio::runtime::Runtime), CliError> {
+    let endpoint = ipc::endpoint();
+    let runtime = ipc::build_runtime()
+        .map_err(|err| CliError::from_ipc(json, &endpoint, IpcError::Io(err)))?;
+    Ok((endpoint, runtime))
+}
+
+pub(crate) async fn exec_list_harnesses(endpoint: &OsStr) -> Result<HarnessesOutput, CliError> {
+    let reply =
+        ipc::send_request_with_timeout(endpoint, ClientRequest::ListHarnesses, ipc::IPC_DEADLINE)
+            .await
+            .map_err(|err| CliError::from_ipc(false, endpoint, err))?;
+
+    match reply {
+        ControlReply::Harnesses { project, harnesses } => {
+            Ok(HarnessesOutput { project, harnesses })
+        }
+        ControlReply::Error { code } => Err(CliError::from_request_error(false, code, None)),
+        _ => Err(CliError {
+            code: "protocol_error",
+            message: "unexpected daemon reply".into(),
+            json: false,
+        }),
+    }
+}
+
+pub(crate) async fn exec_status(
+    endpoint: &OsStr,
+    ticket_id: Option<String>,
+) -> Result<StatusOutput, CliError> {
+    if let Some(ref id) = ticket_id
+        && !valid_ticket_id(id)
+    {
+        return Err(CliError::invalid_args(false, "invalid ticket ID"));
+    }
+    let reply = ipc::send_request_with_timeout(
+        endpoint,
+        ClientRequest::GetStatus {
+            ticket_id: ticket_id.clone(),
+        },
+        ipc::IPC_DEADLINE,
+    )
+    .await
+    .map_err(|err| CliError::from_ipc(false, endpoint, err))?;
+
+    match reply {
+        ControlReply::Status {
+            project,
+            active_worktree_count,
+            tickets,
+        } => Ok(StatusOutput {
+            project,
+            active_worktree_count,
+            tickets,
+        }),
+        ControlReply::Error { code } => Err(CliError::from_request_error(
+            false,
+            code,
+            ticket_id.as_deref(),
+        )),
+        _ => Err(CliError {
+            code: "protocol_error",
+            message: "unexpected daemon reply".into(),
+            json: false,
+        }),
+    }
+}
+
+pub(crate) async fn exec_inspect_diff(
+    endpoint: &OsStr,
+    ticket_id: String,
+) -> Result<DiffOutput, CliError> {
+    if !valid_ticket_id(&ticket_id) {
+        return Err(CliError::invalid_args(false, "invalid ticket ID"));
+    }
+    let reply = ipc::send_request_with_timeout(
+        endpoint,
+        ClientRequest::InspectDiff {
+            ticket_id: ticket_id.clone(),
+        },
+        ipc::IPC_DEADLINE,
+    )
+    .await
+    .map_err(|err| CliError::from_ipc(false, endpoint, err))?;
+
+    match reply {
+        ControlReply::Diff {
+            ticket_id,
+            diff,
+            files,
+        } => Ok(DiffOutput {
+            ticket_id,
+            diff,
+            files,
+        }),
+        ControlReply::Error { code } => {
+            Err(CliError::from_request_error(false, code, Some(&ticket_id)))
+        }
+        _ => Err(CliError {
+            code: "protocol_error",
+            message: "unexpected daemon reply".into(),
+            json: false,
+        }),
+    }
+}
+
+pub(crate) async fn exec_spawn(
+    endpoint: &OsStr,
+    req: SpawnRequest,
+    env_ticket_id: Option<OsString>,
+) -> Result<SpawnOutput, CliError> {
+    if !valid_harness_id(&req.harness_id) {
+        return Err(CliError::invalid_args(false, "invalid harness ID"));
+    }
+    if !valid_title(&req.title) {
+        return Err(CliError::invalid_args(false, "invalid title"));
+    }
+    if let Some(ref cmd) = req.verify_cmd
+        && !valid_verify_cmd(cmd)
+    {
+        return Err(CliError::invalid_args(false, "invalid verify_cmd"));
+    }
+    if let Some(ref branch) = req.base_branch
+        && !valid_base_branch(branch)
+    {
+        return Err(CliError::invalid_args(false, "invalid base_branch"));
+    }
+    if let Err(msg) = validate_prompt(&req.prompt) {
+        return Err(CliError::invalid_args(false, msg));
+    }
+    if req.mode == CreateTicketMode::Headless && req.prompt.trim().is_empty() {
+        return Err(CliError::invalid_args(
+            false,
+            "headless mode requires a non-empty prompt",
+        ));
+    }
+    let parent_id = resolve_parent_id(req.parent_id, env_ticket_id, false)?;
+
+    let reply = ipc::send_request_with_timeout(
+        endpoint,
+        ClientRequest::CreateTicket {
+            title: req.title.clone(),
+            harness_id: req.harness_id.clone(),
+            base_branch: req.base_branch.unwrap_or_default(),
+            prompt: req.prompt,
+            mode: req.mode,
+            parent_id: parent_id.clone(),
+            client_request_key: None,
+            expected_project_revision: None,
+            verify_cmd: req.verify_cmd,
+        },
+        ipc::LIFECYCLE_IPC_DEADLINE,
+    )
+    .await
+    .map_err(|err| CliError::from_ipc(false, endpoint, err))?;
+
+    match reply {
+        ControlReply::Ok {
+            ticket_id: Some(ticket_id),
+        } => Ok(SpawnOutput {
+            ticket_id,
+            harness_id: req.harness_id,
+            title: req.title,
+            mode: req.mode,
+            parent_id,
+        }),
+        ControlReply::Error { code } => Err(CliError::from_request_error_for(
+            false,
+            ActionContext::Spawn,
+            code,
+            None,
+        )),
+        _ => Err(CliError {
+            code: "protocol_error",
+            message: "unexpected daemon reply".into(),
+            json: false,
+        }),
+    }
+}
+
+pub(crate) async fn exec_send(
+    endpoint: &OsStr,
+    ticket_id: String,
+    message: String,
+) -> Result<ActionOutput, CliError> {
+    if !valid_ticket_id(&ticket_id) {
+        return Err(CliError::invalid_args(false, "invalid ticket ID"));
+    }
+    if let Err(err) = validate_reply_len(&message) {
+        return Err(CliError::invalid_args(false, err));
+    }
+    let reply = ipc::send_request_with_timeout(
+        endpoint,
+        ClientRequest::TriageAction {
+            ticket_id: ticket_id.clone(),
+            action: core_protocol::TriageAction::SendReply(message),
+        },
+        ipc::IPC_DEADLINE,
+    )
+    .await
+    .map_err(|err| CliError::from_ipc(false, endpoint, err))?;
+
+    match reply {
+        ControlReply::Ok { .. } => Ok(ActionOutput {
+            ok: true,
+            action: "send",
+            ticket_id,
+        }),
+        ControlReply::Error { code } => Err(CliError::from_request_error_for(
+            false,
+            ActionContext::Send,
+            code,
+            Some(&ticket_id),
+        )),
+        _ => Err(CliError {
+            code: "protocol_error",
+            message: "unexpected daemon reply".into(),
+            json: false,
+        }),
+    }
+}
+
+pub(crate) async fn exec_merge(
+    endpoint: &OsStr,
+    ticket_id: String,
+) -> Result<ActionOutput, CliError> {
+    if !valid_ticket_id(&ticket_id) {
+        return Err(CliError::invalid_args(false, "invalid ticket ID"));
+    }
+    let reply = ipc::send_request_with_timeout(
+        endpoint,
+        ClientRequest::TriageAction {
+            ticket_id: ticket_id.clone(),
+            action: core_protocol::TriageAction::TriggerMerge,
+        },
+        ipc::LIFECYCLE_IPC_DEADLINE,
+    )
+    .await
+    .map_err(|err| CliError::from_ipc(false, endpoint, err))?;
+
+    match reply {
+        ControlReply::Ok { .. } => Ok(ActionOutput {
+            ok: true,
+            action: "merge",
+            ticket_id,
+        }),
+        ControlReply::Error { code } => Err(CliError::from_request_error_for(
+            false,
+            ActionContext::Merge,
+            code,
+            Some(&ticket_id),
+        )),
+        _ => Err(CliError {
+            code: "protocol_error",
+            message: "unexpected daemon reply".into(),
+            json: false,
+        }),
+    }
+}
+
+pub(crate) async fn exec_abort(
+    endpoint: &OsStr,
+    ticket_id: String,
+) -> Result<ActionOutput, CliError> {
+    if !valid_ticket_id(&ticket_id) {
+        return Err(CliError::invalid_args(false, "invalid ticket ID"));
+    }
+    let reply = ipc::send_request_with_timeout(
+        endpoint,
+        ClientRequest::TriageAction {
+            ticket_id: ticket_id.clone(),
+            action: core_protocol::TriageAction::AbortTicket,
+        },
+        ipc::IPC_DEADLINE,
+    )
+    .await
+    .map_err(|err| CliError::from_ipc(false, endpoint, err))?;
+
+    match reply {
+        ControlReply::Ok { .. } => Ok(ActionOutput {
+            ok: true,
+            action: "abort",
+            ticket_id,
+        }),
+        ControlReply::Error { code } => Err(CliError::from_request_error_for(
+            false,
+            ActionContext::Abort,
+            code,
+            Some(&ticket_id),
+        )),
+        _ => Err(CliError {
+            code: "protocol_error",
+            message: "unexpected daemon reply".into(),
+            json: false,
+        }),
+    }
+}
+
 pub(crate) fn run(command: &str, args: Vec<OsString>) -> Result<(), CliError> {
     let json = has_json_flag(&args);
     match command {
@@ -227,34 +595,20 @@ fn run_list_harnesses(args: &[OsString], json: bool) -> Result<(), CliError> {
         }
     }
 
-    let endpoint = ipc::endpoint();
-    let reply = ipc::send_request_sync(ClientRequest::ListHarnesses)
-        .map_err(|err| CliError::from_ipc(json, &endpoint, err))?;
+    let (endpoint, runtime) = build_cli_runtime(json)?;
+    let output = runtime
+        .block_on(exec_list_harnesses(&endpoint))
+        .map_err(|err| err.with_json(json))?;
 
-    match reply {
-        ControlReply::Harnesses { project, harnesses } => {
-            if json {
-                #[derive(Serialize)]
-                struct HarnessesOutput<'a> {
-                    project: Option<&'a str>,
-                    harnesses: &'a BTreeMap<String, ProjectHarness>,
-                }
-                print_json(&HarnessesOutput {
-                    project: project.as_deref(),
-                    harnesses: &harnesses,
-                })?;
-            } else {
-                print!("{}", format_harnesses_human(project.as_deref(), &harnesses));
-            }
-            Ok(())
-        }
-        ControlReply::Error { code } => Err(CliError::from_request_error(json, code, None)),
-        _ => Err(CliError {
-            code: "protocol_error",
-            message: "unexpected daemon reply".into(),
-            json,
-        }),
+    if json {
+        print_json(&output)?;
+    } else {
+        print!(
+            "{}",
+            format_harnesses_human(output.project.as_deref(), &output.harnesses)
+        );
     }
+    Ok(())
 }
 
 fn run_status(args: &[OsString], json: bool) -> Result<(), CliError> {
@@ -298,49 +652,24 @@ fn run_status(args: &[OsString], json: bool) -> Result<(), CliError> {
         }
     }
 
-    let endpoint = ipc::endpoint();
-    let reply = ipc::send_request_sync(ClientRequest::GetStatus {
-        ticket_id: ticket_id.clone(),
-    })
-    .map_err(|err| CliError::from_ipc(json, &endpoint, err))?;
+    let (endpoint, runtime) = build_cli_runtime(json)?;
+    let output = runtime
+        .block_on(exec_status(&endpoint, ticket_id))
+        .map_err(|err| err.with_json(json))?;
 
-    match reply {
-        ControlReply::Status {
-            project,
-            active_worktree_count,
-            tickets,
-        } => {
-            if json {
-                #[derive(Serialize)]
-                struct StatusOutput<'a> {
-                    project: Option<&'a str>,
-                    active_worktree_count: usize,
-                    tickets: &'a [TaskTicket],
-                }
-                print_json(&StatusOutput {
-                    project: project.as_deref(),
-                    active_worktree_count,
-                    tickets: &tickets,
-                })?;
-            } else {
-                print!(
-                    "{}",
-                    format_status_human(project.as_deref(), active_worktree_count, &tickets)
-                );
-            }
-            Ok(())
-        }
-        ControlReply::Error { code } => Err(CliError::from_request_error(
-            json,
-            code,
-            ticket_id.as_deref(),
-        )),
-        _ => Err(CliError {
-            code: "protocol_error",
-            message: "unexpected daemon reply".into(),
-            json,
-        }),
+    if json {
+        print_json(&output)?;
+    } else {
+        print!(
+            "{}",
+            format_status_human(
+                output.project.as_deref(),
+                output.active_worktree_count,
+                &output.tickets
+            )
+        );
     }
+    Ok(())
 }
 
 fn run_inspect_diff(args: &[OsString], json: bool) -> Result<(), CliError> {
@@ -395,44 +724,20 @@ fn run_inspect_diff(args: &[OsString], json: bool) -> Result<(), CliError> {
     }
 
     let ticket_id = ticket_id.ok_or_else(|| CliError::invalid_args(json, INSPECT_DIFF_USAGE))?;
-    let endpoint = ipc::endpoint();
-    let reply = ipc::send_request_sync(ClientRequest::InspectDiff {
-        ticket_id: ticket_id.clone(),
-    })
-    .map_err(|err| CliError::from_ipc(json, &endpoint, err))?;
+    let (endpoint, runtime) = build_cli_runtime(json)?;
+    let output = runtime
+        .block_on(exec_inspect_diff(&endpoint, ticket_id))
+        .map_err(|err| err.with_json(json))?;
 
-    match reply {
-        ControlReply::Diff {
-            ticket_id,
-            diff,
-            files,
-        } => {
-            if json {
-                #[derive(Serialize)]
-                struct DiffOutput<'a> {
-                    ticket_id: &'a str,
-                    diff: TicketDiff,
-                    files: &'a [DiffFile],
-                }
-                print_json(&DiffOutput {
-                    ticket_id: &ticket_id,
-                    diff,
-                    files: &files,
-                })?;
-            } else {
-                print!("{}", format_diff_human(&ticket_id, diff, &files));
-            }
-            Ok(())
-        }
-        ControlReply::Error { code } => {
-            Err(CliError::from_request_error(json, code, Some(&ticket_id)))
-        }
-        _ => Err(CliError {
-            code: "protocol_error",
-            message: "unexpected daemon reply".into(),
-            json,
-        }),
+    if json {
+        print_json(&output)?;
+    } else {
+        print!(
+            "{}",
+            format_diff_human(&output.ticket_id, output.diff, &output.files)
+        );
     }
+    Ok(())
 }
 
 fn valid_ticket_id(id: &str) -> bool {
@@ -441,6 +746,32 @@ fn valid_ticket_id(id: &str) -> bool {
 
 fn valid_parent_id(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
+}
+
+fn valid_harness_id(val: &str) -> bool {
+    !val.trim().is_empty() && val.len() <= 128 && !val.chars().any(char::is_control)
+}
+
+fn valid_title(val: &str) -> bool {
+    !val.trim().is_empty() && val.len() <= 256 && !val.chars().any(char::is_control)
+}
+
+fn valid_verify_cmd(val: &str) -> bool {
+    !val.trim().is_empty() && val.len() <= 1024 && !val.chars().any(char::is_control)
+}
+
+fn valid_base_branch(val: &str) -> bool {
+    !val.trim().is_empty() && val.len() <= 256 && !val.chars().any(char::is_control)
+}
+
+fn validate_prompt(prompt: &str) -> Result<(), &'static str> {
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err("prompt exceeds 8192 bytes");
+    }
+    if prompt.contains('\0') {
+        return Err("prompt must not contain NUL bytes");
+    }
+    Ok(())
 }
 
 fn validate_reply_len(text: &str) -> Result<(), &'static str> {
@@ -717,7 +1048,6 @@ fn run_spawn(args: &[OsString], json: bool) -> Result<(), CliError> {
     let harness_id = harness_id.ok_or_else(|| CliError::invalid_args(json, SPAWN_USAGE))?;
     let title = title.ok_or_else(|| CliError::invalid_args(json, SPAWN_USAGE))?;
     let mode = mode.unwrap_or(CreateTicketMode::Interactive);
-    let parent_id = resolve_parent_id(parent_id, env::var_os("FLEET_TICKET_ID"), json)?;
     let prompt = match prompt_file {
         Some(path) => read_prompt_file(Path::new(&path), json)?,
         None => String::new(),
@@ -729,63 +1059,37 @@ fn run_spawn(args: &[OsString], json: bool) -> Result<(), CliError> {
         ));
     }
 
-    let endpoint = ipc::endpoint();
-    let reply = ipc::send_request_sync_with_timeout(
-        ClientRequest::CreateTicket {
-            title: title.clone(),
-            harness_id: harness_id.clone(),
-            base_branch: base_branch.unwrap_or_default(),
-            prompt,
-            mode,
-            parent_id: parent_id.clone(),
-            client_request_key: None,
-            expected_project_revision: None,
-            verify_cmd,
-        },
-        ipc::LIFECYCLE_IPC_DEADLINE,
-    )
-    .map_err(|err| CliError::from_ipc(json, &endpoint, err))?;
+    let (endpoint, runtime) = build_cli_runtime(json)?;
+    let output = runtime
+        .block_on(exec_spawn(
+            &endpoint,
+            SpawnRequest {
+                harness_id,
+                title,
+                prompt,
+                verify_cmd,
+                base_branch,
+                mode,
+                parent_id,
+            },
+            env::var_os("FLEET_TICKET_ID"),
+        ))
+        .map_err(|err| err.with_json(json))?;
 
-    match reply {
-        ControlReply::Ok {
-            ticket_id: Some(ticket_id),
-        } => {
-            if json {
-                #[derive(Serialize)]
-                struct SpawnOutput<'a> {
-                    ticket_id: &'a str,
-                    harness_id: &'a str,
-                    title: &'a str,
-                    mode: CreateTicketMode,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    parent_id: Option<&'a str>,
-                }
-                print_json(&SpawnOutput {
-                    ticket_id: &ticket_id,
-                    harness_id: &harness_id,
-                    title: &title,
-                    mode,
-                    parent_id: parent_id.as_deref(),
-                })?;
-            } else if let Some(parent) = parent_id.as_deref() {
-                println!("Spawned ticket {ticket_id} (harness: {harness_id}, parent: {parent})");
-            } else {
-                println!("Spawned ticket {ticket_id} (harness: {harness_id})");
-            }
-            Ok(())
-        }
-        ControlReply::Error { code } => Err(CliError::from_request_error_for(
-            json,
-            ActionContext::Spawn,
-            code,
-            None,
-        )),
-        _ => Err(CliError {
-            code: "protocol_error",
-            message: "unexpected daemon reply".into(),
-            json,
-        }),
+    if json {
+        print_json(&output)?;
+    } else if let Some(parent) = output.parent_id.as_deref() {
+        println!(
+            "Spawned ticket {} (harness: {}, parent: {parent})",
+            output.ticket_id, output.harness_id
+        );
+    } else {
+        println!(
+            "Spawned ticket {} (harness: {})",
+            output.ticket_id, output.harness_id
+        );
     }
+    Ok(())
 }
 
 fn run_send(args: &[OsString], json: bool) -> Result<(), CliError> {
@@ -886,48 +1190,17 @@ fn run_send(args: &[OsString], json: bool) -> Result<(), CliError> {
 
     let ticket_id = ticket_id.ok_or_else(|| CliError::invalid_args(json, SEND_USAGE))?;
     let message = message.ok_or_else(|| CliError::invalid_args(json, SEND_USAGE))?;
-    if let Err(err) = validate_reply_len(&message) {
-        return Err(CliError::invalid_args(json, err));
-    }
+    let (endpoint, runtime) = build_cli_runtime(json)?;
+    let output = runtime
+        .block_on(exec_send(&endpoint, ticket_id, message))
+        .map_err(|err| err.with_json(json))?;
 
-    let endpoint = ipc::endpoint();
-    let reply = ipc::send_request_sync(ClientRequest::TriageAction {
-        ticket_id: ticket_id.clone(),
-        action: core_protocol::TriageAction::SendReply(message),
-    })
-    .map_err(|err| CliError::from_ipc(json, &endpoint, err))?;
-
-    match reply {
-        ControlReply::Ok { .. } => {
-            if json {
-                #[derive(Serialize)]
-                struct ActionOutput<'a> {
-                    ok: bool,
-                    action: &'a str,
-                    ticket_id: &'a str,
-                }
-                print_json(&ActionOutput {
-                    ok: true,
-                    action: "send",
-                    ticket_id: &ticket_id,
-                })?;
-            } else {
-                println!("Sent reply to ticket {ticket_id}.");
-            }
-            Ok(())
-        }
-        ControlReply::Error { code } => Err(CliError::from_request_error_for(
-            json,
-            ActionContext::Send,
-            code,
-            Some(&ticket_id),
-        )),
-        _ => Err(CliError {
-            code: "protocol_error",
-            message: "unexpected daemon reply".into(),
-            json,
-        }),
+    if json {
+        print_json(&output)?;
+    } else {
+        println!("Sent reply to ticket {}.", output.ticket_id);
     }
+    Ok(())
 }
 
 fn parse_ticket_only_args(
@@ -993,91 +1266,34 @@ fn run_merge(args: &[OsString], json: bool) -> Result<(), CliError> {
     let Some(ticket_id) = parse_ticket_only_args(args, json, MERGE_USAGE)? else {
         return Ok(());
     };
-    let endpoint = ipc::endpoint();
-    let reply = ipc::send_request_sync_with_timeout(
-        ClientRequest::TriageAction {
-            ticket_id: ticket_id.clone(),
-            action: core_protocol::TriageAction::TriggerMerge,
-        },
-        ipc::LIFECYCLE_IPC_DEADLINE,
-    )
-    .map_err(|err| CliError::from_ipc(json, &endpoint, err))?;
+    let (endpoint, runtime) = build_cli_runtime(json)?;
+    let output = runtime
+        .block_on(exec_merge(&endpoint, ticket_id))
+        .map_err(|err| err.with_json(json))?;
 
-    match reply {
-        ControlReply::Ok { .. } => {
-            if json {
-                #[derive(Serialize)]
-                struct ActionOutput<'a> {
-                    ok: bool,
-                    action: &'a str,
-                    ticket_id: &'a str,
-                }
-                print_json(&ActionOutput {
-                    ok: true,
-                    action: "merge",
-                    ticket_id: &ticket_id,
-                })?;
-            } else {
-                println!("Merged ticket {ticket_id}.");
-            }
-            Ok(())
-        }
-        ControlReply::Error { code } => Err(CliError::from_request_error_for(
-            json,
-            ActionContext::Merge,
-            code,
-            Some(&ticket_id),
-        )),
-        _ => Err(CliError {
-            code: "protocol_error",
-            message: "unexpected daemon reply".into(),
-            json,
-        }),
+    if json {
+        print_json(&output)?;
+    } else {
+        println!("Merged ticket {}.", output.ticket_id);
     }
+    Ok(())
 }
 
 fn run_abort(args: &[OsString], json: bool) -> Result<(), CliError> {
     let Some(ticket_id) = parse_ticket_only_args(args, json, ABORT_USAGE)? else {
         return Ok(());
     };
-    let endpoint = ipc::endpoint();
-    let reply = ipc::send_request_sync(ClientRequest::TriageAction {
-        ticket_id: ticket_id.clone(),
-        action: core_protocol::TriageAction::AbortTicket,
-    })
-    .map_err(|err| CliError::from_ipc(json, &endpoint, err))?;
+    let (endpoint, runtime) = build_cli_runtime(json)?;
+    let output = runtime
+        .block_on(exec_abort(&endpoint, ticket_id))
+        .map_err(|err| err.with_json(json))?;
 
-    match reply {
-        ControlReply::Ok { .. } => {
-            if json {
-                #[derive(Serialize)]
-                struct ActionOutput<'a> {
-                    ok: bool,
-                    action: &'a str,
-                    ticket_id: &'a str,
-                }
-                print_json(&ActionOutput {
-                    ok: true,
-                    action: "abort",
-                    ticket_id: &ticket_id,
-                })?;
-            } else {
-                println!("Aborted ticket {ticket_id}.");
-            }
-            Ok(())
-        }
-        ControlReply::Error { code } => Err(CliError::from_request_error_for(
-            json,
-            ActionContext::Abort,
-            code,
-            Some(&ticket_id),
-        )),
-        _ => Err(CliError {
-            code: "protocol_error",
-            message: "unexpected daemon reply".into(),
-            json,
-        }),
+    if json {
+        print_json(&output)?;
+    } else {
+        println!("Aborted ticket {}.", output.ticket_id);
     }
+    Ok(())
 }
 
 fn print_json(value: &impl Serialize) -> Result<(), CliError> {
@@ -1215,5 +1431,41 @@ mod tests {
         assert!(validate_reply_len(&"a".repeat(MAX_REPLY_BYTES + 1)).is_err());
         assert!(validate_reply_len(&"a".repeat(MAX_REPLY_BYTES)).is_err());
         assert!(validate_reply_len(&format!("{}\r", "a".repeat(MAX_REPLY_BYTES - 1))).is_ok());
+    }
+
+    #[test]
+    fn tc_40_11_shared_validation_and_error_payloads() {
+        assert!(valid_harness_id("codex"));
+        assert!(!valid_harness_id("   "));
+        assert!(!valid_harness_id(&"a".repeat(129)));
+        assert!(!valid_harness_id("codex\n"));
+
+        assert!(valid_title("Fix bug"));
+        assert!(!valid_title(""));
+        assert!(!valid_title(&"t".repeat(257)));
+        assert!(!valid_title("bad\0title"));
+
+        assert!(valid_verify_cmd("cargo test"));
+        assert!(!valid_verify_cmd("  "));
+        assert!(!valid_verify_cmd(&"c".repeat(1025)));
+        assert!(!valid_verify_cmd("cargo\ttest"));
+
+        assert!(valid_base_branch("main"));
+        assert!(!valid_base_branch(""));
+        assert!(!valid_base_branch(&"b".repeat(257)));
+        assert!(!valid_base_branch("main\r"));
+
+        assert!(validate_prompt("").is_ok());
+        assert!(validate_prompt(&"p".repeat(MAX_PROMPT_BYTES)).is_ok());
+        assert!(validate_prompt(&"p".repeat(MAX_PROMPT_BYTES + 1)).is_err());
+        assert!(validate_prompt("hello\0world").is_err());
+
+        let err = CliError::invalid_args(false, "bad input");
+        assert_eq!(err.code(), "invalid_args");
+        assert_eq!(err.message(), "bad input");
+        assert_eq!(
+            err.to_error_payload(),
+            serde_json::json!({"error": "invalid_args", "message": "bad input"})
+        );
     }
 }

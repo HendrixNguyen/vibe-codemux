@@ -1,5 +1,6 @@
 mod commands;
 mod ipc;
+mod mcp;
 mod notify;
 
 use std::env;
@@ -24,6 +25,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("fleet-ctl: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("mcp-stdio") => match mcp::run(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                error.emit();
                 ExitCode::FAILURE
             }
         },
