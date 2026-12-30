@@ -7,7 +7,9 @@ use crate::{
     chrome::InputMode,
     clipboard::{ClipboardService, SelectionReader},
     fleet_state::FleetUiState,
-    inspection_drawer::{DrawerDiffPane, DrawerView, reconcile_project_change, stream_notice},
+    inspection_drawer::{
+        DrawerDiffPane, DrawerSplitSeparator, DrawerView, reconcile_project_change, stream_notice,
+    },
     pty_input::{PtyTargetKind, encode_key, matches_key_chord},
     terminal_canvas::{DomPasteRequest, DomPasteStatus, Vt100TerminalCanvas},
     terminal_input::{
@@ -714,6 +716,9 @@ pub fn DrawerTerminalBody(
                     }
                 }
             }
+        }
+        if view == DrawerView::Split {
+            DrawerSplitSeparator {}
         }
         if view != DrawerView::Terminal {
             DrawerDiffPane { view }

@@ -15,6 +15,7 @@ use dioxus::{core::queue_effect, prelude::*};
 use tokio::sync::{Notify, oneshot};
 
 use crate::control_command::{CommandError, send_command};
+use crate::layout_split::LayoutResizeSync;
 use crate::pty_input::PtyTargetKind;
 use crate::terminal_links::{
     LinkOpener, RowLinkSegment, extract_snapshot_links, is_link_open_click,
@@ -788,6 +789,7 @@ pub fn Vt100TerminalCanvas(
     #[props(default)] canvas_id: Option<&'static str>,
     #[props(default)] cell_metrics: CellMetrics,
     #[props(default)] resize_config: PtyResizeConfig,
+    #[props(default)] resize_sync_epoch: u64,
     #[props(default)] on_resize: Option<EventHandler<(u16, u16)>>,
     #[props(default)] on_click: Option<EventHandler<MouseEvent>>,
     #[props(default)] on_keydown: Option<EventHandler<KeyboardEvent>>,
@@ -812,6 +814,38 @@ pub fn Vt100TerminalCanvas(
     #[cfg(not(feature = "desktop"))]
     let bridge_path = None::<String>;
     let controller = use_hook(|| Rc::new(RefCell::new(ResizeController::default())));
+    let mut grid_element = use_signal(|| None::<Rc<MountedData>>);
+    let sync_signal = try_use_context::<LayoutResizeSync>().map(|sync| sync.0);
+    let effective_sync_epoch = resize_sync_epoch.wrapping_add(sync_signal.map_or(0, |s| s()));
+    let mut last_sync_epoch = use_signal(|| effective_sync_epoch);
+    use_effect({
+        let controller = Rc::clone(&controller);
+        move || {
+            let sync_epoch = resize_sync_epoch.wrapping_add(sync_signal.map_or(0, |s| s()));
+            if sync_epoch == *last_sync_epoch.peek() {
+                return;
+            }
+            last_sync_epoch.set(sync_epoch);
+            let Some(grid) = grid_element.peek().clone() else {
+                return;
+            };
+            let controller = Rc::clone(&controller);
+            spawn(async move {
+                if let Ok(rect) = grid.get_client_rect().await
+                    && let Some(size) = compute_grid_size(
+                        rect.width(),
+                        rect.height(),
+                        cell_metrics.width_px,
+                        cell_metrics.height_px,
+                    )
+                    && controller.borrow_mut().observe(size, resize_config)
+                    && let Some(handler) = on_resize
+                {
+                    handler.call(size);
+                }
+            });
+        }
+    });
     use_drop({
         let controller = Rc::clone(&controller);
         move || {
@@ -878,6 +912,9 @@ pub fn Vt100TerminalCanvas(
             div {
                 class: TERMINAL_GRID_CLASS,
                 "data-terminal-grid": "true",
+                onmounted: move |event: MountedEvent| {
+                    grid_element.set(Some(event.data()));
+                },
                 onresize: move |event| {
                     let data = event.data();
                     let size = data.get_content_box_size().or_else(|_| data.get_border_box_size());
