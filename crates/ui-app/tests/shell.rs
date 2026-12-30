@@ -314,7 +314,9 @@ async fn workspace_two_pane_defaults_30_70_drag_persists_on_end_and_double_click
     let home = tempfile::tempdir().unwrap();
     let saves = std::rc::Rc::new(std::cell::Cell::new(0_usize));
     let storage = spy_storage(home.path().to_path_buf(), std::rc::Rc::clone(&saves));
-    let server = ipc::start_server(&endpoint, |events| fixture::seed_project(events, Some("repo-a")));
+    let server = ipc::start_server(&endpoint, |events| {
+        fixture::seed_project(events, Some("repo-a"))
+    });
     let mut app = MountedApp::mount_with_context(endpoint.clone(), |dom| {
         dom.provide_root_context(storage);
     });
@@ -328,7 +330,10 @@ async fn workspace_two_pane_defaults_30_70_drag_persists_on_end_and_double_click
 
     app.click_row(FIRST);
     let shell = by_id(&app.dom, "workspace-shell");
-    assert_eq!(shell.attr("class"), Some(ui_app::shell::WORKSPACE_SPLIT_CLASS));
+    assert_eq!(
+        shell.attr("class"),
+        Some(ui_app::shell::WORKSPACE_SPLIT_CLASS)
+    );
     assert_eq!(
         shell.attr("style"),
         Some("--workspace-left: 30fr; --workspace-right: 70fr;")
@@ -416,7 +421,9 @@ async fn workspace_splitter_keyboard_accessibility_commits_without_leaking() {
         saves_clone.set(saves_clone.get() + 1);
         Ok(())
     });
-    let server = ipc::start_server(&endpoint, |events| fixture::seed_project(events, Some("repo-a")));
+    let server = ipc::start_server(&endpoint, |events| {
+        fixture::seed_project(events, Some("repo-a"))
+    });
     let mut app = MountedApp::mount_with_context(endpoint, |dom| {
         dom.provide_root_context(storage);
     });
@@ -492,7 +499,9 @@ async fn workspace_three_pane_25_50_25_independent_splitters_and_reset() {
             }
         })
     });
-    let server = ipc::start_server(&endpoint, |events| fixture::seed_project(events, Some("repo-a")));
+    let server = ipc::start_server(&endpoint, |events| {
+        fixture::seed_project(events, Some("repo-a"))
+    });
     let mut app = MountedApp::mount_with_context(endpoint, |dom| {
         dom.provide_root_context(storage);
         dom.provide_root_context(right_panel);
@@ -593,7 +602,9 @@ async fn corrupted_layout_config_shows_warning_and_falls_back_to_30_70() {
         },
         |_| Ok(()),
     );
-    let server = ipc::start_server(&endpoint, |events| fixture::seed_project(events, Some("repo-a")));
+    let server = ipc::start_server(&endpoint, |events| {
+        fixture::seed_project(events, Some("repo-a"))
+    });
     let mut app = MountedApp::mount_with_context(endpoint, |dom| {
         dom.provide_root_context(storage);
     });
@@ -670,8 +681,11 @@ async fn workspace_drag_and_reset_sync_terminal_pty_resize() {
     let splitter_id = dom_id(&app, "workspace-splitter-primary");
     events::double_click(&app.dom, splitter_id);
     flush(&mut app.dom);
-    let settled =
-        with_dom_work(&mut app.dom, server.next_request_for("settled reset PtyResize")).await;
+    let settled = with_dom_work(
+        &mut app.dom,
+        server.next_request_for("settled reset PtyResize"),
+    )
+    .await;
     assert_eq!(
         settled.request,
         ClientRequest::PtyResize {

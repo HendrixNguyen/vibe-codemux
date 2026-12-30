@@ -3,10 +3,10 @@ use std::{fs, io, path::Path};
 use core_protocol::{
     DEFAULT_DRAWER_TERMINAL_RATIO, DEFAULT_THREE_PANE_LEFT_RATIO, DEFAULT_THREE_PANE_RIGHT_RATIO,
     DEFAULT_TWO_PANE_LEFT_RATIO, DrawerLayoutConfig, LAYOUT_CONFIG_FILE_NAME, LayoutConfig,
-    LayoutConfigError, LayoutConfigLoadResult, MAX_DRAWER_TERMINAL_RATIO,
-    MAX_TWO_PANE_LEFT_RATIO, MIN_DRAWER_TERMINAL_RATIO, MIN_THREE_PANE_CENTER_RATIO,
-    MIN_THREE_PANE_LEFT_RATIO, MIN_THREE_PANE_RIGHT_RATIO, MIN_TWO_PANE_LEFT_RATIO,
-    WorkspaceLayoutConfig, format_layout_config_toml, layout_config_path, load_layout_config,
+    LayoutConfigError, LayoutConfigLoadResult, MAX_DRAWER_TERMINAL_RATIO, MAX_TWO_PANE_LEFT_RATIO,
+    MIN_DRAWER_TERMINAL_RATIO, MIN_THREE_PANE_CENTER_RATIO, MIN_THREE_PANE_LEFT_RATIO,
+    MIN_THREE_PANE_RIGHT_RATIO, MIN_TWO_PANE_LEFT_RATIO, WorkspaceLayoutConfig,
+    format_layout_config_toml, layout_config_path, load_layout_config,
     load_layout_config_with_reader, parse_layout_config_toml, save_layout_config,
 };
 
@@ -146,7 +146,10 @@ terminal_ratio = 0.99
 fn missing_file_returns_silent_defaults() {
     let home = Path::new("test-home");
     let loaded = load_layout_config_with_reader(home, |path| {
-        assert_eq!(path, home.join(".agent-fleet").join(LAYOUT_CONFIG_FILE_NAME));
+        assert_eq!(
+            path,
+            home.join(".agent-fleet").join(LAYOUT_CONFIG_FILE_NAME)
+        );
         Ok(None)
     });
     assert_eq!(loaded, LayoutConfigLoadResult::default());

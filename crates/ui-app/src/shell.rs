@@ -125,7 +125,7 @@ pub fn App() -> Element {
                 container_extent_px: *workspace_width_px.peek(),
             }));
         });
-    let right_panel_renderer = use_hook(|| try_consume_context::<WorkspaceRightPanel>());
+    let right_panel_renderer = use_hook(try_consume_context::<WorkspaceRightPanel>);
     let endpoint = use_hook(|| {
         try_consume_context::<ControlEndpoint>()
             .map(|endpoint| endpoint.0)

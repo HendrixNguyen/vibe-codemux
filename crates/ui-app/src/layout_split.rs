@@ -165,8 +165,10 @@ impl LayoutStorage {
 }
 
 /// Optional right-hand workspace panel slot (used by upcoming telemetry panels AFM-69..AFM-72).
+pub type RightPanelRenderer = Rc<dyn Fn(Option<&str>) -> Option<Element>>;
+
 #[derive(Clone)]
-pub struct WorkspaceRightPanel(pub Rc<dyn Fn(Option<&str>) -> Option<Element>>);
+pub struct WorkspaceRightPanel(pub RightPanelRenderer);
 
 impl WorkspaceRightPanel {
     pub fn new<F>(render: F) -> Self
@@ -233,12 +235,7 @@ fn usable_extent(kind: SplitterKind, container_extent_px: Option<f64>) -> Option
     (usable > 0.0).then_some(usable)
 }
 
-fn safe_two_bounds(
-    min_ratio: f64,
-    max_ratio: f64,
-    min_px: f64,
-    usable: Option<f64>,
-) -> (f64, f64) {
+fn safe_two_bounds(min_ratio: f64, max_ratio: f64, min_px: f64, usable: Option<f64>) -> (f64, f64) {
     let Some(usable) = usable else {
         return (min_ratio, max_ratio);
     };
