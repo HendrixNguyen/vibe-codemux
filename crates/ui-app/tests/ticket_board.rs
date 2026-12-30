@@ -80,6 +80,7 @@ fn fixture() -> Tickets {
                 harness_id: "fixture".into(),
                 branch_name: "fixture".into(),
                 worktree_path: None,
+                detached: false,
                 lane,
                 diff: TicketDiff {
                     added: 0,

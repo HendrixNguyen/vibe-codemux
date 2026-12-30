@@ -632,6 +632,17 @@ pub fn canvas_mount_key(ticket_id: &str, connection_generation: u64) -> String {
     format!("{ticket_id}-{connection_generation}")
 }
 
+pub fn canvas_session_mount_key(
+    ticket_id: &str,
+    connection_generation: u64,
+    session_epoch: u64,
+) -> String {
+    format!(
+        "{}-{session_epoch}",
+        canvas_mount_key(ticket_id, connection_generation)
+    )
+}
+
 pub const DRAWER_TERMINAL_PANE_CLASS: &str =
     "relative flex min-h-0 min-w-0 flex-col overflow-hidden";
 pub const DRAWER_TERMINAL_PASSTHROUGH_CLASS: &str =
@@ -655,6 +666,7 @@ pub fn DrawerTerminalBody(
     on_canvas_activate: EventHandler<()>,
     on_canvas_keydown: EventHandler<KeyboardEvent>,
     #[props(default)] paste_epoch: u64,
+    #[props(default)] session_epoch: u64,
     #[props(default)] on_canvas_paste: Option<Callback<(u64, DomPasteRequest), DomPasteStatus>>,
     #[props(default)] on_canvas_context_paste: Option<EventHandler<()>>,
 ) -> Element {
@@ -684,7 +696,7 @@ pub fn DrawerTerminalBody(
                     div { id: "drawer-input-error", role: "alert", class: "{DRAWER_INPUT_ERROR_CLASS}", "{message}" }
                 }
                 div { class: "min-h-0 min-w-0 flex-1 overflow-hidden",
-                    for canvas_key in [canvas_mount_key(&ticket_id, connection_generation)] {
+                    for canvas_key in [canvas_session_mount_key(&ticket_id, connection_generation, session_epoch)] {
                         Vt100TerminalCanvas {
                             key: "{canvas_key}",
                             snapshot,

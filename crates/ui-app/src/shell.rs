@@ -1,7 +1,7 @@
 use std::{ffi::OsString, rc::Rc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use core_protocol::KeybindingsLoadResult;
+use core_protocol::{KeybindingsLoadResult, TicketLane};
 use dioxus::{core::queue_effect, prelude::*};
 
 use crate::auth_lifecycle::{AuthActions, AuthState, use_auth_lifecycle, use_auth_state};
@@ -25,7 +25,7 @@ use crate::ticket_navigation::{
     TextInputFocus, handle_navigation_keydown, reconcile_selection, stop_activation_keydown,
 };
 use crate::ticket_row::{RowFocus, render_ticket_row};
-use crate::viewport_stream::use_viewport_stream;
+use crate::viewport_stream::{ViewportStreamStatus, use_viewport_stream};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum BaseModal {
@@ -186,12 +186,55 @@ pub fn App() -> Element {
     let mut drawer_view = use_signal(DrawerView::default);
     let can_navigate = use_memo(move || !visible_tickets.read().is_empty());
 
+    let mut resume_epoch = use_signal(|| 0_u64);
+    let viewport_generation =
+        use_memo(move || (fleet.connection_generation)().wrapping_add(resume_epoch()));
     let viewport = use_viewport_stream(
         endpoint.clone(),
         inspected_ticket.into(),
         fleet.daemon_connected,
-        fleet.connection_generation,
+        viewport_generation.into(),
     );
+    let mut last_inspected_live = use_signal(|| (None::<String>, 0_u64, false, false));
+    use_effect(move || {
+        let current_id = inspected_ticket();
+        let current_gen = (fleet.connection_generation)();
+        let connected = (fleet.daemon_connected)();
+        let is_live = current_id.as_ref().is_some_and(|id| {
+            fleet.tickets.read().get(id).is_some_and(|ticket| {
+                !ticket.detached
+                    && matches!(
+                        ticket.lane,
+                        TicketLane::Working { .. }
+                            | TicketLane::NeedsYou { .. }
+                            | TicketLane::InReview { .. }
+                    )
+            })
+        });
+        let (prev_id, prev_gen, was_live, was_connected) = last_inspected_live.peek().clone();
+        if prev_id == current_id
+            && prev_gen == current_gen
+            && was_connected
+            && connected
+            && !was_live
+            && is_live
+        {
+            let status = viewport.status.peek().clone();
+            if matches!(
+                status,
+                ViewportStreamStatus::Closed | ViewportStreamStatus::Idle
+            ) {
+                *resume_epoch.write() += 1;
+            }
+        }
+        if prev_id != current_id
+            || prev_gen != current_gen
+            || was_live != is_live
+            || was_connected != connected
+        {
+            last_inspected_live.set((current_id, current_gen, is_live, connected));
+        }
+    });
     use_context_provider(|| InspectionContext {
         endpoint: endpoint.clone(),
         inspected_ticket: inspected_ticket.into(),
@@ -443,6 +486,26 @@ pub fn App() -> Element {
                                 ticket,
                                 daemon_connected: connected,
                                 on_action_triggered: move |_| passthrough.exit_intentionally.call(()),
+                                on_resumed: Some(EventHandler::new(move |id: String| {
+                                    if inspected_ticket.peek().as_deref() == Some(id.as_str()) {
+                                        let current_gen = *fleet.connection_generation.peek();
+                                        let connected = *fleet.daemon_connected.peek();
+                                        last_inspected_live.set((
+                                            Some(id),
+                                            current_gen,
+                                            true,
+                                            connected,
+                                        ));
+                                        let status = viewport.status.peek().clone();
+                                        if matches!(
+                                            status,
+                                            ViewportStreamStatus::Closed
+                                                | ViewportStreamStatus::Idle
+                                        ) {
+                                            *resume_epoch.write() += 1;
+                                        }
+                                    }
+                                })),
                                 on_request_remove: Some(open_remove),
                             }
                         }),
@@ -454,6 +517,7 @@ pub fn App() -> Element {
                                 DrawerTerminalBody {
                                     ticket_id: ticket_id.clone(),
                                     connection_generation: generation,
+                                    session_epoch: resume_epoch(),
                                     endpoint: endpoint.clone(),
                                     mode: input_mode(),
                                     view: drawer_view(),

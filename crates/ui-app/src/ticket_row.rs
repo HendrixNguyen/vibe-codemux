@@ -7,7 +7,7 @@ use dioxus::{
 };
 
 use crate::badges::{
-    DIFF_ADDED_TEXT, DIFF_REMOVED_TEXT, FAILED_TEXT, HarnessPill, LaneBadge, LaneBadgeKind,
+    DIFF_ADDED_TEXT, DIFF_REMOVED_TEXT, FAILED_TEXT, HarnessPill, TicketStatusBadge,
 };
 use crate::chrome::InputMode;
 use crate::ticket_board::{TICKET_ITEM_CLASS, TicketRowProps as BoardRowProps};
@@ -167,7 +167,7 @@ pub fn TicketRow(
                     span { class: "text-zinc-500", "/" }
                     span { class: "{DIFF_REMOVED_TEXT}", "-{removed}" }
                 }
-                LaneBadge { kind: LaneBadgeKind::from(&ticket.lane) }
+                TicketStatusBadge { lane: ticket.lane.clone(), detached: ticket.detached }
             }
             if let TicketLane::Failed { error } = &ticket.lane {
                 p { class: "px-4 pb-1 text-xs {FAILED_TEXT}", "{error}" }

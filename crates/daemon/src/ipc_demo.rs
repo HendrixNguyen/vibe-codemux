@@ -39,6 +39,7 @@ async fn publish(publisher: &EventPublisher) -> io::Result<()> {
         publisher.publish(ServerEvent::TicketUpdated {
             ticket: TaskTicket {
                 worktree_path: None,
+                detached: false,
                 id: "AFM-9".into(),
                 parent_id: None,
                 title: title.into(),

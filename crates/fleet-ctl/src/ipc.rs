@@ -179,6 +179,7 @@ mod tests {
                                 harness_id: "codex".into(),
                                 branch_name: "agent/t-1".into(),
                                 worktree_path: None,
+                                detached: false,
                                 lane: TicketLane::Working {
                                     activity_summary: None,
                                 },

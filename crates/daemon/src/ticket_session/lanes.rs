@@ -106,6 +106,19 @@ impl Lanes {
         self.ticket.branch_name = branch;
     }
 
+    pub(super) fn restore_metadata(&mut self, prior: &TaskTicket, branch: String) {
+        self.ticket.parent_id = prior.parent_id.clone();
+        self.ticket.title = prior.title.clone();
+        self.ticket.branch_name = branch;
+        self.ticket.worktree_path = prior.worktree_path.clone();
+        self.ticket.detached = false;
+        self.ticket.lane = TicketLane::Working {
+            activity_summary: None,
+        };
+        self.ticket.diff = prior.diff;
+        self.ticket.telemetry = prior.telemetry;
+    }
+
     pub(super) fn publish(&self, events: &EventPublisher) -> io::Result<()> {
         events.publish_current_ticket(self.ticket.clone())
     }
@@ -437,6 +450,7 @@ pub(super) fn initial_ticket(
         harness_id: harness.to_owned(),
         branch_name,
         worktree_path: None,
+        detached: false,
         lane: transition(None, &Event::Create)
             .expect("creation has no preconditions")
             .lane,

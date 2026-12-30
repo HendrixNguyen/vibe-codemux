@@ -23,6 +23,7 @@ pub fn ticket(number: usize, lane: TicketLane) -> TaskTicket {
         branch_name: format!("work/{number}"),
         parent_id: None,
         worktree_path: None,
+        detached: false,
         lane,
         diff: TicketDiff {
             added: 0,
