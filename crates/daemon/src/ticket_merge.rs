@@ -127,20 +127,8 @@ pub(crate) fn merge_ready_ticket(params: &MergeParams) -> Result<(), RequestErro
     }
 
     let target_ref = format!("refs/heads/{target_branch}");
-    let worktree_names = primary_repo
-        .worktrees()
+    worktree::ensure_unselected_linked(&primary_repo, &target_ref)
         .map_err(|_| RequestError::InvalidRequest)?;
-    for name in worktree_names.iter() {
-        let name = name
-            .map_err(|_| RequestError::InvalidRequest)?
-            .ok_or(RequestError::InvalidRequest)?;
-        let wt = primary_repo
-            .find_worktree(name)
-            .map_err(|_| RequestError::InvalidRequest)?;
-        let wt_repo =
-            Repository::open_from_worktree(&wt).map_err(|_| RequestError::InvalidRequest)?;
-        worktree::check_head(&wt_repo, &target_ref).map_err(|_| RequestError::InvalidRequest)?;
-    }
 
     let primary_on_target = head_selects_ref(&primary_repo, &target_ref)?;
     let reflog_msg = format!(
@@ -419,5 +407,39 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err, RequestError::InvalidRequest);
+    }
+
+    #[test]
+    fn merge_succeeds_with_unrelated_prunable_worktree() {
+        let (temp, primary, repo) = init_repo_with_main();
+        let wt = add_worktree_commit(&temp, &repo, "T-10", "feature.txt", "ok\n");
+        let stale_path = temp.path().join("stale-detached");
+        let head_oid = repo.head().unwrap().target().unwrap();
+        let stale_wt = repo.worktree("stale-detached", &stale_path, None).unwrap();
+        let stale_repo = Repository::open_from_worktree(&stale_wt).unwrap();
+        stale_repo.set_head_detached(head_oid).unwrap();
+        drop(stale_repo);
+        drop(stale_wt);
+        fs::remove_dir_all(&stale_path).unwrap();
+        assert!(
+            repo.find_worktree("stale-detached")
+                .unwrap()
+                .is_prunable(None)
+                .unwrap()
+        );
+
+        let ticket = ready_ticket("T-10", "T-10");
+        merge_ready_ticket(&MergeParams {
+            ticket,
+            primary_checkout: primary.clone(),
+            worktree_path: wt.clone(),
+            base_branch: "main".into(),
+        })
+        .unwrap();
+        assert!(primary.join("feature.txt").exists());
+        assert_eq!(
+            repo.find_reference("refs/heads/main").unwrap().target(),
+            Repository::open(&wt).unwrap().head().unwrap().target()
+        );
     }
 }
