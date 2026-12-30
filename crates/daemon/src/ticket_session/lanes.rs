@@ -7,25 +7,33 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::artifact_writer::{self, DiffSnapshotMetadata, PublishedDiffSnapshot};
+use crate::diff_watcher::{self, DiffSnapshot, ManagedHookFilter, Registration};
 use crate::local_ipc::EventPublisher;
 use core_protocol::{
-    ProjectConfig, PtyExitOutcome, RequestError, TaskTicket, TicketDiff, TicketLane,
-    TicketTelemetry,
+    CreateTicketMode, ProjectConfig, PtyExitOutcome, RequestError, TaskTicket, TicketDiff,
+    TicketLane, TicketTelemetry,
 };
 use git2::{BranchType, Oid, Repository, StatusOptions};
-use state_engine::{Event, PtyPromptDetector, Transition, transition};
+use state_engine::{Event, Lifecycle, PtyPromptDetector, Transition, transition};
 use tokio::process::Command;
 use tokio::time::timeout;
 
 static PROMPT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const VERIFY_DEADLINE: Duration = Duration::from_secs(300);
+const IDLE_NO_CHANGES: &str = "Idle — no changes to verify";
+const EMPTY_EXIT_REASON: &str = "No changes detected — verification skipped";
 
 pub(super) struct Lanes {
     workspace: PathBuf,
     base: String,
     verifier: Vec<String>,
     passive_detection: bool,
+    mode: CreateTicketMode,
+    lifecycle: Lifecycle,
+    registration: Option<Registration>,
+    managed_hook: Option<ManagedHookFilter>,
     ticket: TaskTicket,
     pub(super) prompt_detector: PtyPromptDetector,
     attempted_prompt: Option<String>,
@@ -34,15 +42,93 @@ pub(super) struct Lanes {
     hook_prompt: Option<(usize, String)>,
 }
 
+pub(super) struct StopScanInput {
+    ticket_id: String,
+    workspace: PathBuf,
+    base: String,
+    branch: String,
+    registration: Option<Registration>,
+    managed_hook: Option<ManagedHookFilter>,
+    artifact_root: Option<PathBuf>,
+}
+
+impl StopScanInput {
+    pub(super) fn scan(self) -> io::Result<StopScanResult> {
+        let snapshot = match self.registration {
+            Some(registration) => registration.capture_snapshot()?,
+            None => diff_watcher::capture_standalone_snapshot(
+                &self.workspace,
+                &self.base,
+                &self.branch,
+                self.managed_hook.as_ref(),
+            )?,
+        };
+        let existing_max_attempt = match self.artifact_root.as_deref() {
+            Some(root) => artifact_writer::highest_diff_attempt(root, &self.ticket_id)?,
+            None => 0,
+        };
+        Ok(StopScanResult {
+            snapshot,
+            existing_max_attempt,
+        })
+    }
+}
+
+pub(super) struct StopScanResult {
+    pub(super) snapshot: DiffSnapshot,
+    pub(super) existing_max_attempt: u8,
+}
+
+pub(super) struct StopPublishPlan {
+    artifact_root: PathBuf,
+    ticket_id: String,
+    patch: Vec<u8>,
+    metadata: DiffSnapshotMetadata,
+    pub(super) event: Event,
+    pub(super) decision: Transition,
+    pub(super) diff: TicketDiff,
+}
+
+impl StopPublishPlan {
+    pub(super) fn spawn_publish(
+        self,
+    ) -> (
+        tokio::task::JoinHandle<io::Result<PublishedDiffSnapshot>>,
+        Event,
+        Transition,
+        TicketDiff,
+    ) {
+        let Self {
+            artifact_root,
+            ticket_id,
+            patch,
+            metadata,
+            event,
+            decision,
+            diff,
+        } = self;
+        let handle = tokio::task::spawn_blocking(move || {
+            artifact_writer::publish_diff_snapshot(&artifact_root, &ticket_id, &patch, &metadata)
+        });
+        (handle, event, decision, diff)
+    }
+}
+
 impl Lanes {
     #[cfg(all(test, unix))]
     pub(super) fn fixture() -> Self {
+        let ticket = initial_ticket("T-23", "fixture", "ticket".into(), "T-23", None);
+        let lifecycle = Lifecycle::from_state(ticket.lane.clone(), 0);
         Self {
             workspace: PathBuf::new(),
             base: String::new(),
             verifier: vec![],
             passive_detection: true,
-            ticket: initial_ticket("T-23", "fixture", "ticket".into(), "T-23", None),
+            mode: CreateTicketMode::Interactive,
+            lifecycle,
+            registration: None,
+            managed_hook: None,
+            ticket,
             prompt_detector: PtyPromptDetector::new(None).unwrap(),
             attempted_prompt: None,
             delivered_row: None,
@@ -57,6 +143,7 @@ impl Lanes {
         harness: &str,
         prompt_patterns: Option<&[String]>,
         verify_cmd_override: Option<&str>,
+        mode: CreateTicketMode,
     ) -> io::Result<Option<Self>> {
         let config = ProjectConfig::load_with_reader(
             workspace,
@@ -85,18 +172,32 @@ impl Lanes {
                 format!("invalid prompt_patterns for {harness}: {error}"),
             )
         })?;
+        let ticket = initial_ticket(ticket, harness, branch_name, ticket, None);
+        let lifecycle = Lifecycle::from_state(ticket.lane.clone(), 0);
         Ok(Some(Self {
             workspace: workspace.to_owned(),
             base: config.base_branch,
             verifier,
             passive_detection: effective_verify_cmd.is_some(),
-            ticket: initial_ticket(ticket, harness, branch_name, ticket, None),
+            mode,
+            lifecycle,
+            registration: None,
+            managed_hook: None,
+            ticket,
             prompt_detector,
             attempted_prompt: None,
             delivered_row: None,
             hook_pending: false,
             hook_prompt: None,
         }))
+    }
+
+    pub(super) fn set_registration(&mut self, registration: Registration) {
+        self.registration = Some(registration);
+    }
+
+    pub(super) fn set_managed_hook(&mut self, filter: Option<ManagedHookFilter>) {
+        self.managed_hook = filter;
     }
 
     pub(super) fn set_title(&mut self, title: &str) {
@@ -108,14 +209,22 @@ impl Lanes {
     }
 
     pub(super) fn restore_metadata(&mut self, prior: &TaskTicket, branch: String) {
+        if let TicketLane::InReview { attempt, .. } = prior.lane {
+            self.lifecycle.advance_attempts_to(attempt);
+        }
+        self.lifecycle.reset_to_working();
         self.ticket.parent_id = prior.parent_id.clone();
         self.ticket.title = prior.title.clone();
         self.ticket.branch_name = branch;
         self.ticket.worktree_path = prior.worktree_path.clone();
         self.ticket.detached = false;
-        self.ticket.lane = TicketLane::Working {
-            activity_summary: None,
-        };
+        self.ticket.lane = self
+            .lifecycle
+            .lane()
+            .cloned()
+            .unwrap_or(TicketLane::Working {
+                activity_summary: None,
+            });
         self.ticket.diff = prior.diff;
         self.ticket.telemetry = prior.telemetry;
     }
@@ -171,15 +280,15 @@ impl Lanes {
         if let Some(prompt) = prompt
             && self.attempted_prompt.as_deref() != Some(prompt)
         {
-            let decision = transition(
-                Some(&self.ticket.lane),
-                &Event::Permission {
-                    reason: prompt.to_owned(),
-                    pending_command: None,
-                },
-            )
-            .expect("prompt is only observed while working");
-            self.apply_transition(decision, events)?;
+            let event = Event::Permission {
+                reason: prompt.to_owned(),
+                pending_command: None,
+            };
+            let decision = self
+                .lifecycle
+                .plan(&event)
+                .expect("prompt is only observed while working");
+            self.apply_lifecycle_transition(&event, decision, events)?;
         }
         Ok(())
     }
@@ -189,20 +298,17 @@ impl Lanes {
         reason: &str,
         events: &EventPublisher,
     ) -> io::Result<()> {
-        let replaced = transition(Some(&self.ticket.lane), &Event::PromptInvalidated);
-        let current = replaced
-            .as_ref()
-            .map_or(&self.ticket.lane, |step| &step.lane);
-        if let Some(decision) = transition(
-            Some(current),
-            &Event::Permission {
-                reason: reason.into(),
-                pending_command: None,
-            },
-        ) {
+        if let Some(inv) = self.lifecycle.plan(&Event::PromptInvalidated) {
+            let _ = self.lifecycle.commit(&Event::PromptInvalidated, inv);
+        }
+        let event = Event::Permission {
+            reason: reason.into(),
+            pending_command: None,
+        };
+        if let Some(decision) = self.lifecycle.plan(&event) {
             self.hook_pending = true;
             self.hook_prompt = None;
-            self.apply_transition(decision, events)?;
+            self.apply_lifecycle_transition(&event, decision, events)?;
         }
         Ok(())
     }
@@ -259,9 +365,12 @@ impl Lanes {
     fn clear_prompt(&mut self, events: &EventPublisher) -> io::Result<()> {
         self.hook_pending = false;
         self.hook_prompt = None;
-        let decision = transition(Some(&self.ticket.lane), &Event::PromptInvalidated)
+        let event = Event::PromptInvalidated;
+        let decision = self
+            .lifecycle
+            .plan(&event)
             .expect("only an approval can be invalidated");
-        self.apply_transition(decision, events)
+        self.apply_lifecycle_transition(&event, decision, events)
     }
 
     pub(super) fn prompt_id(&self) -> Option<&str> {
@@ -290,7 +399,7 @@ impl Lanes {
         if self.attempted_prompt.as_deref() == Some(prompt) {
             return None;
         }
-        let decision = transition(Some(&self.ticket.lane), &Event::Approve)?;
+        let decision = self.lifecycle.plan(&Event::Approve)?;
         // Reserve before writing: even an error or cancellation may have delivered bytes.
         self.attempted_prompt = Some(prompt.into());
         self.delivered_row = None;
@@ -306,7 +415,7 @@ impl Lanes {
         self.delivered_row = Some(row);
         self.hook_pending = false;
         self.hook_prompt = None;
-        self.apply_transition(decision, events)
+        self.apply_lifecycle_transition(&Event::Approve, decision, events)
     }
 
     pub(super) fn is_working(&self) -> bool {
@@ -314,10 +423,7 @@ impl Lanes {
     }
 
     pub(super) fn plan_reply(&self, normalized: &str) -> Option<Transition> {
-        transition(
-            Some(&self.ticket.lane),
-            &Event::Reply(normalized.to_owned()),
-        )
+        self.lifecycle.plan(&Event::Reply(normalized.to_owned()))
     }
 
     pub(super) fn reply_delivered(
@@ -347,15 +453,153 @@ impl Lanes {
         self.hook_pending = false;
         self.hook_prompt = None;
         self.prompt_detector.clear_scan();
-        self.apply_transition(decision, events)
+        let reply_text = match &decision.effect {
+            state_engine::Effect::WritePty(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            _ => String::new(),
+        };
+        self.apply_lifecycle_transition(&Event::Reply(reply_text), decision, events)
+    }
+
+    fn verifier_label(&self) -> String {
+        if self.verifier.is_empty() {
+            "pending verifier".into()
+        } else {
+            "project verify_cmd".into()
+        }
+    }
+
+    pub(super) fn prepare_stop_scan(
+        &self,
+        artifact_root: Option<PathBuf>,
+    ) -> Option<StopScanInput> {
+        if !self.is_working() {
+            return None;
+        }
+        Some(self.stop_scan_input(artifact_root))
+    }
+
+    fn stop_scan_input(&self, artifact_root: Option<PathBuf>) -> StopScanInput {
+        StopScanInput {
+            ticket_id: self.ticket.id.clone(),
+            workspace: self.workspace.clone(),
+            base: self.base.clone(),
+            branch: self.ticket.branch_name.clone(),
+            registration: self.registration.clone(),
+            managed_hook: self.managed_hook.clone(),
+            artifact_root,
+        }
+    }
+
+    pub(super) fn plan_stop_outcome(
+        &mut self,
+        scan: StopScanResult,
+        artifact_root: Option<PathBuf>,
+        events: &EventPublisher,
+    ) -> io::Result<Option<StopPublishPlan>> {
+        if !self.is_working() {
+            return Ok(None);
+        }
+        let diff = scan.snapshot.ticket_diff();
+        self.ticket.diff = diff;
+        if scan.snapshot.stats.files_changed == 0 {
+            let event = Event::AgentIdle {
+                summary: IDLE_NO_CHANGES.into(),
+            };
+            let decision = self
+                .lifecycle
+                .plan(&event)
+                .ok_or_else(|| io::Error::other("invalid lane for idle stop"))?;
+            self.apply_lifecycle_transition(&event, decision, events)?;
+            return Ok(None);
+        }
+
+        self.lifecycle
+            .advance_attempts_to(scan.existing_max_attempt);
+        let event = Event::AgentFinished {
+            verifier: self.verifier_label(),
+        };
+        let decision = self
+            .lifecycle
+            .plan(&event)
+            .ok_or_else(|| io::Error::other("invalid lane for InReview"))?;
+        let TicketLane::InReview { attempt, .. } = decision.lane else {
+            unreachable!("AgentFinished always produces InReview");
+        };
+
+        if let Some(root) = artifact_root {
+            Ok(Some(StopPublishPlan {
+                artifact_root: root,
+                ticket_id: self.ticket.id.clone(),
+                patch: scan.snapshot.patch,
+                metadata: DiffSnapshotMetadata {
+                    base_oid: scan.snapshot.base_oid,
+                    head_oid: scan.snapshot.head_oid,
+                    dirty: scan.snapshot.dirty,
+                    stats: diff,
+                    attempt,
+                },
+                event,
+                decision,
+                diff,
+            }))
+        } else {
+            self.apply_lifecycle_transition(&event, decision, events)?;
+            Ok(None)
+        }
+    }
+
+    pub(super) fn commit_stop_publish(
+        &mut self,
+        event: Event,
+        decision: Transition,
+        diff: TicketDiff,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        if !self.is_working() {
+            return Ok(());
+        }
+        self.ticket.diff = diff;
+        self.apply_lifecycle_transition(&event, decision, events)
+    }
+
+    pub(super) fn note_stop_error(
+        &mut self,
+        error: &io::Error,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        if !self.is_working() {
+            return Ok(());
+        }
+        let summary: String = format!("Diff snapshot failed: {error}")
+            .chars()
+            .take(512)
+            .collect();
+        let event = Event::AgentIdle { summary };
+        if let Some(decision) = self.lifecycle.plan(&event) {
+            self.apply_lifecycle_transition(&event, decision, events)?;
+        }
+        Ok(())
+    }
+
+    fn apply_lifecycle_transition(
+        &mut self,
+        event: &Event,
+        decision: Transition,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        if !self.lifecycle.commit(event, decision.clone()) {
+            return Err(io::Error::other("stale lifecycle transition"));
+        }
+        self.apply_transition(decision, matches!(event, Event::Permission { .. }), events)
     }
 
     pub(super) fn apply_transition(
         &mut self,
         mut decision: Transition,
+        mint_prompt_id: bool,
         events: &EventPublisher,
     ) -> io::Result<()> {
-        if let TicketLane::NeedsYou { prompt_id, .. } = &mut decision.lane {
+        if mint_prompt_id && let TicketLane::NeedsYou { prompt_id, .. } = &mut decision.lane {
             let time = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -373,16 +617,114 @@ impl Lanes {
         events: &EventPublisher,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        if self.verifier.is_empty() {
-            return Ok(());
-        }
         if exit != &(PtyExitOutcome::Exited { code: 0 }) {
+            if self.verifier.is_empty() {
+                return Ok(());
+            }
             return self.fail("worker did not exit successfully", events);
         }
         if self.awaiting_approval() {
+            if self.verifier.is_empty() {
+                return Ok(());
+            }
             return self.fail("worker exited with an unanswered approval", events);
         }
         tokio::pin!(shutdown);
+        let artifact_root = events.artifact_root();
+        let (before_base_oid, before_head_oid) = match self.ticket.lane {
+            TicketLane::Working { .. } => {
+                let scan_input = self.stop_scan_input(artifact_root.clone());
+                let scan = tokio::select! {
+                    biased;
+                    () = &mut shutdown => {
+                        if self.verifier.is_empty() {
+                            return Ok(());
+                        }
+                        return self.fail("verification cancelled by daemon shutdown", events);
+                    }
+                    result = tokio::task::spawn_blocking(move || scan_input.scan()) => match result {
+                        Ok(Ok(scan)) => scan,
+                        Ok(Err(error)) => return self.fail(&error.to_string(), events),
+                        Err(error) => return self.fail(&error.to_string(), events),
+                    },
+                };
+                self.ticket.diff = scan.snapshot.ticket_diff();
+                if scan.snapshot.stats.files_changed == 0 {
+                    self.hook_pending = false;
+                    self.hook_prompt = None;
+                    let event = Event::AgentExitedEmpty {
+                        mode: self.mode,
+                        reason: EMPTY_EXIT_REASON.into(),
+                    };
+                    let decision = self
+                        .lifecycle
+                        .plan(&event)
+                        .ok_or_else(|| io::Error::other("invalid lane for empty exit"))?;
+                    return self.apply_lifecycle_transition(&event, decision, events);
+                }
+
+                self.lifecycle
+                    .advance_attempts_to(scan.existing_max_attempt);
+                let event = Event::AgentFinished {
+                    verifier: self.verifier_label(),
+                };
+                let decision = self
+                    .lifecycle
+                    .plan(&event)
+                    .ok_or_else(|| io::Error::other("invalid lane before verification"))?;
+                let TicketLane::InReview { attempt, .. } = decision.lane else {
+                    unreachable!("AgentFinished always produces InReview");
+                };
+                let base_oid = scan.snapshot.base_oid.clone();
+                let head_oid = scan.snapshot.head_oid.clone();
+                if let Some(root) = artifact_root {
+                    let ticket_id = self.ticket.id.clone();
+                    let patch = scan.snapshot.patch;
+                    let metadata = DiffSnapshotMetadata {
+                        base_oid: base_oid.clone(),
+                        head_oid: head_oid.clone(),
+                        dirty: scan.snapshot.dirty,
+                        stats: self.ticket.diff,
+                        attempt,
+                    };
+                    let published = tokio::select! {
+                        biased;
+                        () = &mut shutdown => {
+                            if self.verifier.is_empty() {
+                                return Ok(());
+                            }
+                            return self.fail("verification cancelled by daemon shutdown", events);
+                        }
+                        result = tokio::task::spawn_blocking(move || {
+                            artifact_writer::publish_diff_snapshot(&root, &ticket_id, &patch, &metadata)
+                        }) => match result {
+                            Ok(Ok(published)) => published,
+                            Ok(Err(error)) => return self.fail(&error.to_string(), events),
+                            Err(error) => return self.fail(&error.to_string(), events),
+                        },
+                    };
+                    for warning in published.cleanup_warnings {
+                        eprintln!(
+                            "event=artifact_temp_cleanup_failed path={:?} message={:?}",
+                            warning.temporary,
+                            warning.error.to_string()
+                        );
+                    }
+                }
+                self.apply_lifecycle_transition(&event, decision, events)?;
+                (base_oid, head_oid)
+            }
+            TicketLane::InReview { .. } => {
+                if self.verifier.is_empty() {
+                    return Ok(());
+                }
+                (String::new(), String::new())
+            }
+            _ => return Ok(()),
+        };
+        if self.verifier.is_empty() {
+            return Ok(());
+        }
         let before = tokio::select! {
             biased;
             () = &mut shutdown => return self.fail("verification cancelled by daemon shutdown", events),
@@ -391,20 +733,7 @@ impl Lanes {
                 Err(error) => return self.fail(&error.to_string(), events),
             },
         };
-        self.ticket.diff = before.diff;
-        let decision = transition(
-            Some(&self.ticket.lane),
-            &Event::AgentFinished {
-                verifier: "project verify_cmd".into(),
-            },
-        )
-        .ok_or_else(|| io::Error::other("invalid lane before verification"))?;
-        self.apply_transition(decision, events)?;
-        tokio::select! {
-            biased;
-            () = &mut shutdown => return self.fail("verification cancelled by daemon shutdown", events),
-            () = std::future::ready(()) => (),
-        }
+        let _ = (before_base_oid, before_head_oid);
         let mut child = match Command::new(&self.verifier[0])
             .args(&self.verifier[1..])
             .current_dir(&self.workspace)
@@ -453,15 +782,15 @@ impl Lanes {
         }
         // Both inspections establish a clean, non-empty candidate; the head
         // and base equality check above ensures verification covered that candidate.
-        let decision = transition(
-            Some(&self.ticket.lane),
-            &Event::VerificationPassed {
-                clean: true,
-                non_empty: true,
-            },
-        )
-        .ok_or_else(|| io::Error::other("invalid lane after verification"))?;
-        self.apply_transition(decision, events)
+        let event = Event::VerificationPassed {
+            clean: true,
+            non_empty: true,
+        };
+        let decision = self
+            .lifecycle
+            .plan(&event)
+            .ok_or_else(|| io::Error::other("invalid lane after verification"))?;
+        self.apply_lifecycle_transition(&event, decision, events)
     }
 
     async fn inspect_async(&self) -> io::Result<Candidate> {
@@ -476,9 +805,9 @@ impl Lanes {
     }
 
     fn fail(mut self, message: &str, events: &EventPublisher) -> io::Result<()> {
-        self.ticket.lane = TicketLane::Failed {
-            error: message.chars().take(512).collect(),
-        };
+        let error: String = message.chars().take(512).collect();
+        self.lifecycle.fail(error.clone());
+        self.ticket.lane = TicketLane::Failed { error };
         self.publish(events)
     }
 }
@@ -528,7 +857,6 @@ fn local_head(repo: &Repository) -> io::Result<(String, Oid)> {
 struct Candidate {
     head: Oid,
     base: Oid,
-    diff: TicketDiff,
 }
 
 fn inspect(workspace: &Path, base: &str, expected_branch: &str) -> io::Result<Candidate> {
@@ -568,15 +896,7 @@ fn inspect(workspace: &Path, base: &str, expected_branch: &str) -> io::Result<Ca
     if stats.files_changed() == 0 {
         return Err(invalid("ticket branch has no changes to merge"));
     }
-    Ok(Candidate {
-        head,
-        base,
-        diff: TicketDiff {
-            added: stats.insertions() as u64,
-            removed: stats.deletions() as u64,
-            files_changed: stats.files_changed() as u64,
-        },
-    })
+    Ok(Candidate { head, base })
 }
 
 fn invalid(message: &'static str) -> io::Error {

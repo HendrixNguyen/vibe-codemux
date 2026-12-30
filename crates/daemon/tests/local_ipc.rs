@@ -1416,6 +1416,7 @@ async fn admitted_session_replays_final_diff_and_worktree_after_restart() {
     })
     .await
     .unwrap();
+    expect_worktree_count(&mut events, 0).await;
     let mut after = connect(&endpoint.name).await;
     let snapshot = next_ticket_event(&mut after).await;
     assert_eq!(snapshot["ticket"]["diff"], final_diff);
@@ -1569,7 +1570,7 @@ async fn recovered_session_publishes_live_diff_without_verifier() {
     assert_eq!(next_event(&mut after_exit).await, project);
     let snapshot = next_event(&mut after_exit).await;
     assert_eq!(snapshot["event"], "ticket_updated");
-    assert_eq!(snapshot["ticket"]["lane"]["type"], "Working");
+    assert_eq!(snapshot["ticket"]["lane"]["type"], "InReview");
     assert_eq!(snapshot["ticket"]["diff"], final_diff);
     assert_eq!(
         snapshot["ticket"]["worktree_path"],

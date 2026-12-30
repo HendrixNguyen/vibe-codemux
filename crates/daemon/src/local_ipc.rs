@@ -233,6 +233,17 @@ impl EventPublisher {
         (self.frames.subscribe(), initial)
     }
 
+    pub(crate) fn artifact_root(&self) -> Option<PathBuf> {
+        let current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        current
+            .state
+            .as_ref()
+            .map(|state| state.artifact_root().to_path_buf())
+    }
+
     pub fn publish_auth_session(&self, session: Option<AuthSessionInfo>) -> io::Result<usize> {
         let running = session
             .as_ref()

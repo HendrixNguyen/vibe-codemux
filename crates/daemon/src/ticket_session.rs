@@ -74,6 +74,23 @@ pub struct CreateSessionParams<'a> {
     pub verify_cmd: Option<&'a str>,
 }
 
+enum PendingStop {
+    Scanning(tokio::task::JoinHandle<io::Result<lanes::StopScanResult>>),
+    Publishing {
+        handle: tokio::task::JoinHandle<io::Result<crate::artifact_writer::PublishedDiffSnapshot>>,
+        event: state_engine::Event,
+        decision: state_engine::Transition,
+        diff: core_protocol::TicketDiff,
+    },
+}
+
+enum PendingStopOutcome {
+    Scanned(Result<io::Result<lanes::StopScanResult>, tokio::task::JoinError>),
+    Published(
+        Result<io::Result<crate::artifact_writer::PublishedDiffSnapshot>, tokio::task::JoinError>,
+    ),
+}
+
 pub struct TicketSession {
     ticket: String,
     pty: PtySession,
@@ -85,6 +102,7 @@ pub struct TicketSession {
     #[cfg(test)]
     pub(crate) fail_reap: bool,
     lanes: Option<Lanes>,
+    pending_stop: Option<PendingStop>,
     watched_ticket: Option<TaskTicket>,
     watcher: Option<Watcher>,
     updates: Option<watch::Receiver<Option<DiffStats>>>,
@@ -150,14 +168,15 @@ impl TicketSession {
                 // Attach and scan before launching: a registration failure is still
                 // inside the worktree rollback transaction and owns no child.
                 let mut watcher = Watcher::new();
-                let updates = watcher.register(Registration {
+                let registration = Registration {
                     ticket_id: ticket.to_owned(),
                     primary_repo: project.checkout().to_owned(),
                     worktree: worktree.path.clone(),
                     branch: worktree.branch.clone(),
                     base_branch: base.to_owned(),
                     managed_hook: prepared.hook_filter(),
-                })?;
+                };
+                let updates = watcher.register(registration.clone())?;
                 let mut session = prepared.spawn(registry.clone())?;
                 session.watcher = Some(watcher);
                 session.updates = Some(updates);
@@ -169,6 +188,7 @@ impl TicketSession {
                     parent_id,
                 );
                 if let Some(lanes) = &mut session.lanes {
+                    lanes.set_registration(registration);
                     lanes.set_title(title);
                     lanes.set_branch(worktree.branch.clone());
                     lanes.set_parent_id(parent_id);
@@ -263,7 +283,7 @@ impl TicketSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resume_in_worktree(
+    pub fn resume_in_worktree(
         trusted: &crate::admission::TrustedProject,
         worktree_root: &Path,
         base_branch: &str,
@@ -419,15 +439,16 @@ impl TicketSession {
         )
         .map_err(|_| RequestError::SessionIo)?;
         let mut watcher = Watcher::new();
+        let registration = Registration {
+            ticket_id: ticket.id.clone(),
+            primary_repo: primary.to_owned(),
+            worktree: checkout.clone(),
+            branch: branch.to_owned(),
+            base_branch: base_branch.to_owned(),
+            managed_hook: prepared.hook_filter(),
+        };
         let updates = watcher
-            .register(Registration {
-                ticket_id: ticket.id.clone(),
-                primary_repo: primary.to_owned(),
-                worktree: checkout.clone(),
-                branch: branch.to_owned(),
-                base_branch: base_branch.to_owned(),
-                managed_hook: prepared.hook_filter(),
-            })
+            .register(registration.clone())
             .map_err(|_| RequestError::SessionIo)?;
         let mut session = prepared
             .spawn(registry)
@@ -435,6 +456,7 @@ impl TicketSession {
         session.watcher = Some(watcher);
         session.updates = Some(updates);
         if let Some(lanes) = &mut session.lanes {
+            lanes.set_registration(registration);
             lanes.restore_metadata(ticket, branch.to_owned());
         } else {
             let mut restored = ticket.clone();
@@ -456,6 +478,7 @@ impl TicketSession {
                 .map(hooks::HookConfigGuard::diff_filter);
         }
         let branch = record.branch.clone();
+        let registration_for_lanes = record.clone();
         let (watcher, updates) = tokio::task::spawn_blocking(move || {
             let mut watcher = Watcher::new();
             let updates = watcher.register(record)?;
@@ -472,6 +495,7 @@ impl TicketSession {
                 None,
             ));
         } else if let Some(lanes) = &mut self.lanes {
+            lanes.set_registration(registration_for_lanes);
             lanes.set_branch(branch);
         }
         self.watcher = Some(watcher);
@@ -534,6 +558,30 @@ impl TicketSession {
             Err(error) => Err(error),
         };
         commands.close();
+        if let Some(pending) = self.pending_stop.take() {
+            match pending {
+                PendingStop::Scanning(handle) => handle.abort(),
+                PendingStop::Publishing {
+                    handle,
+                    event,
+                    decision,
+                    diff,
+                } => {
+                    if let Ok(Ok(published)) = handle.await {
+                        for warning in published.cleanup_warnings {
+                            eprintln!(
+                                "event=artifact_temp_cleanup_failed path={:?} message={:?}",
+                                warning.temporary,
+                                warning.error.to_string()
+                            );
+                        }
+                        if let Some(lanes) = &mut self.lanes {
+                            lanes.commit_stop_publish(event, decision, diff, &events)?;
+                        }
+                    }
+                }
+            }
+        }
         let final_registration = if matches!(&result, Ok(true)) {
             // A successful pump has already received the worker exit. The
             // last edit can precede it by less than the watcher's debounce.
@@ -724,6 +772,83 @@ impl TicketSession {
                         }
                     }
                 }
+                pending = async {
+                    match self.pending_stop.as_mut() {
+                        Some(PendingStop::Scanning(handle)) => PendingStopOutcome::Scanned(handle.await),
+                        Some(PendingStop::Publishing { handle, .. }) => PendingStopOutcome::Published(handle.await),
+                        None => std::future::pending().await,
+                    }
+                }, if self.pending_stop.is_some() => {
+                    match (self.pending_stop.take(), pending) {
+                        (Some(PendingStop::Scanning(_)), PendingStopOutcome::Scanned(result)) => {
+                            match result {
+                                Ok(Ok(scan_result)) => {
+                                    let artifact_root = events.artifact_root();
+                                    if let Some(lanes) = &mut self.lanes
+                                        && let Some(plan) = lanes.plan_stop_outcome(
+                                            scan_result,
+                                            artifact_root,
+                                            events,
+                                        )?
+                                    {
+                                        let (handle, event, decision, diff) = plan.spawn_publish();
+                                        self.pending_stop = Some(PendingStop::Publishing {
+                                            handle,
+                                            event,
+                                            decision,
+                                            diff,
+                                        });
+                                    }
+                                }
+                                Ok(Err(error)) => {
+                                    if let Some(lanes) = &mut self.lanes {
+                                        lanes.note_stop_error(&error, events)?;
+                                    }
+                                }
+                                Err(error) => {
+                                    if let Some(lanes) = &mut self.lanes {
+                                        lanes.note_stop_error(&io::Error::other(error), events)?;
+                                    }
+                                }
+                            }
+                        }
+                        (
+                            Some(PendingStop::Publishing {
+                                event,
+                                decision,
+                                diff,
+                                ..
+                            }),
+                            PendingStopOutcome::Published(result),
+                        ) => {
+                            match result {
+                                Ok(Ok(published)) => {
+                                    for warning in published.cleanup_warnings {
+                                        eprintln!(
+                                            "event=artifact_temp_cleanup_failed path={:?} message={:?}",
+                                            warning.temporary,
+                                            warning.error.to_string()
+                                        );
+                                    }
+                                    if let Some(lanes) = &mut self.lanes {
+                                        lanes.commit_stop_publish(event, decision, diff, events)?;
+                                    }
+                                }
+                                Ok(Err(error)) => {
+                                    if let Some(lanes) = &mut self.lanes {
+                                        lanes.note_stop_error(&error, events)?;
+                                    }
+                                }
+                                Err(error) => {
+                                    if let Some(lanes) = &mut self.lanes {
+                                        lanes.note_stop_error(&io::Error::other(error), events)?;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -738,24 +863,34 @@ impl TicketSession {
                 if ticket_id != &self.ticket {
                     return Err(RequestError::NotFound);
                 }
-                if let HookEvent::Notification {
-                    permission_reason: Some(reason),
-                } = hook
-                {
-                    if reason.trim().is_empty()
-                        || reason.len() > MAX_HOOK_REASON_BYTES
-                        || reason.chars().any(char::is_control)
-                    {
-                        return Err(RequestError::InvalidRequest);
+                match hook {
+                    HookEvent::Notification {
+                        permission_reason: Some(reason),
+                    } => {
+                        if reason.trim().is_empty()
+                            || reason.len() > MAX_HOOK_REASON_BYTES
+                            || reason.chars().any(char::is_control)
+                        {
+                            return Err(RequestError::InvalidRequest);
+                        }
+                        self.lanes
+                            .as_mut()
+                            .ok_or(RequestError::UnsupportedRequest)?
+                            .observe_hook_permission(reason, events)
+                            .map_err(|_| RequestError::SessionIo)?;
                     }
-                    self.lanes
-                        .as_mut()
-                        .ok_or(RequestError::UnsupportedRequest)?
-                        .observe_hook_permission(reason, events)
-                        .map_err(|_| RequestError::SessionIo)?;
+                    HookEvent::Stop => {
+                        if self.pending_stop.is_none()
+                            && let Some(lanes) = &self.lanes
+                            && let Some(input) = lanes.prepare_stop_scan(events.artifact_root())
+                        {
+                            self.pending_stop = Some(PendingStop::Scanning(
+                                tokio::task::spawn_blocking(move || input.scan()),
+                            ));
+                        }
+                    }
+                    HookEvent::PreToolUse | HookEvent::Notification { .. } => {}
                 }
-                // PreToolUse, generic notifications and Stop are advisory.
-                // Claude Stop marks a turn, not successful worker termination.
                 Ok(())
             }
             ClientRequest::PtyInputBytes {
@@ -931,12 +1066,13 @@ impl PreparedSession {
         is_lead: bool,
         probed_harnesses: Option<&BTreeMap<String, ProjectHarness>>,
     ) -> io::Result<Self> {
-        let lanes = Lanes::load(
+        let mut lanes = Lanes::load(
             workspace,
             &options.ticket,
             &options.harness,
             harness.profile.prompt_patterns.as_deref(),
             verify_cmd,
+            mode,
         )?;
         let (command, hook_config, lead_context) = prepare_command(
             options,
@@ -948,6 +1084,13 @@ impl PreparedSession {
             is_lead,
             probed_harnesses,
         )?;
+        if let Some(lanes) = &mut lanes {
+            lanes.set_managed_hook(
+                hook_config
+                    .as_ref()
+                    .map(hooks::HookConfigGuard::diff_filter),
+            );
+        }
         Ok(Self {
             ticket: options.ticket.clone(),
             command,
@@ -986,6 +1129,7 @@ impl PreparedSession {
                 #[cfg(test)]
                 fail_reap: false,
                 lanes,
+                pending_stop: None,
                 watched_ticket: None,
                 watcher: None,
                 updates: None,
@@ -1232,6 +1376,7 @@ mod tests {
             reaped: Arc::default(),
             fail_reap: false,
             lanes: Some(lanes),
+            pending_stop: None,
             watched_ticket: None,
             watcher: None,
             updates: None,
@@ -1332,6 +1477,7 @@ mod tests {
             reaped: Arc::default(),
             fail_reap: false,
             lanes: Some(lanes),
+            pending_stop: None,
             watched_ticket: None,
             watcher: None,
             updates: None,
