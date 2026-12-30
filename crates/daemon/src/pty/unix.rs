@@ -20,11 +20,12 @@ use rustix::termios::{Winsize, tcsetwinsize};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Mutex, mpsc};
 
-const AUTH_STOP_GRACE: Duration = Duration::from_millis(250);
+const GROUP_STOP_GRACE: Duration = Duration::from_millis(250);
 const REAP_INTERVAL: Duration = Duration::from_millis(25);
 
 /// A nonblocking bidirectional Unix PTY. Dropping the session closes the
-/// master and asks its supervisor to terminate and reap the direct child.
+/// master and asks its supervisor to terminate and reap the child's process
+/// group when `kill_process_tree` is enabled (the default on Unix).
 pub struct PtySession {
     pub(super) ticket_id: String,
     master: AsyncFd<File>,
@@ -109,7 +110,7 @@ impl PtySession {
         let (keep_child, cancel) = thread_channel::channel();
         let (launch, child) = thread_channel::sync_channel::<Child>(1);
         let event_ticket_id = ticket_id.clone();
-        // Keep the auth PTY open until the reaper can signal the group.
+        // Keep the PTY master open until the reaper finishes signalling the process group.
         let group_master = options
             .kill_process_tree
             .then(|| master.get_ref().try_clone())
@@ -275,7 +276,7 @@ fn reap_process_group(
             Err(thread_channel::RecvTimeoutError::Timeout)
         ) {
             let _ = kill_process_group(group, Signal::TERM);
-            let deadline = Instant::now() + AUTH_STOP_GRACE;
+            let deadline = Instant::now() + GROUP_STOP_GRACE;
             while !exited()? && Instant::now() < deadline {
                 thread::sleep(REAP_INTERVAL);
             }

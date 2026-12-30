@@ -1511,3 +1511,165 @@ async fn tc_111_10_active_partial_failure_updates_lane_and_allows_dismissal() {
     );
     running.stop().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tc_43_05_unix_remove_ticket_reaps_process_group_before_worktree_delete() {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+    use std::time::Instant;
+
+    struct PidGuard(Vec<Pid>);
+    impl PidGuard {
+        fn disarm(&mut self) {
+            self.0.clear();
+        }
+    }
+    impl Drop for PidGuard {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                let _ = kill_process(*pid, Signal::KILL);
+            }
+        }
+    }
+
+    let markers = tempfile::tempdir().unwrap();
+    let leader_file = markers.path().join("leader.pid");
+    let child_file = markers.path().join("child.pid");
+
+    let fixture = Fixture::new(false);
+    let checkout = fixture.repo.workdir().unwrap();
+    let script = r#"
+trap '' TERM HUP
+(
+    trap '' TERM HUP
+    n=0
+    while [ "$n" -lt 600 ]; do
+        touch grandchild-heartbeat
+        n=$((n + 1))
+        sleep 0.1
+    done
+) &
+descendant=$!
+printf '%s\n' "$$" > "$1"
+printf '%s\n' "$descendant" > "$2"
+printf 'ready\n' > child-ready
+wait
+"#;
+    let args = vec![
+        "-c".to_string(),
+        script.to_string(),
+        "afm43".to_string(),
+        leader_file.to_str().unwrap().to_string(),
+        child_file.to_str().unwrap().to_string(),
+    ];
+    let args_toml = serde_json::to_string(&args).unwrap();
+    fs::create_dir(checkout.join(".fleet")).unwrap();
+    fs::write(
+        checkout.join(".fleet/harnesses.toml"),
+        format!(
+            "[harnesses.codex]\nbinary = \"/bin/sh\"\ninteractive_args = {args_toml}\nheadless_args = []\nstrengths = []\ncost_tier = 'low'\n"
+        ),
+    )
+    .unwrap();
+    commit(&fixture.repo, "configure shell harness");
+
+    let running = fixture.start(None);
+    let reply = running
+        .request(ClientRequest::CreateTicket {
+            title: "Process group removal".into(),
+            harness_id: "codex".into(),
+            base_branch: "main".into(),
+            prompt: String::new(),
+            mode: CreateTicketMode::Interactive,
+            parent_id: None,
+            client_request_key: None,
+            expected_project_revision: None,
+        })
+        .await;
+    let ControlReply::Ok {
+        ticket_id: Some(id),
+    } = reply
+    else {
+        panic!("{reply:?}")
+    };
+
+    let summary = running.inspect(&id).await;
+    assert!(summary.active_session && summary.can_cleanup, "{summary:?}");
+    let worktree = ProvisionedWorktree {
+        path: PathBuf::from(summary.worktree_path.unwrap()),
+        branch: summary.branch_name.unwrap(),
+    };
+
+    wait_for_child(&worktree.path).await;
+    timeout(DEADLINE, async {
+        while !leader_file.is_file()
+            || !child_file.is_file()
+            || !worktree.path.join("grandchild-heartbeat").is_file()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let parse_pid = |path: &Path| {
+        let raw: i32 = fs::read_to_string(path).unwrap().trim().parse().unwrap();
+        Pid::from_raw(raw).unwrap()
+    };
+    let leader = parse_pid(&leader_file);
+    let child = parse_pid(&child_file);
+    let mut guard = PidGuard(vec![leader, child]);
+
+    kill_process(child, Signal::TERM).unwrap();
+    assert_eq!(
+        test_kill_process(child),
+        Ok(()),
+        "grandchild should ignore SIGTERM"
+    );
+
+    let dirty = running.inspect(&id).await;
+    let before = Instant::now();
+    let outcome = running
+        .remove_with_token(&id, true, true, dirty.confirmation_token)
+        .await;
+    assert!(
+        before.elapsed() >= Duration::from_millis(250),
+        "{:?} elapsed before reaper grace",
+        before.elapsed()
+    );
+    assert_success(outcome, RemoveStatus::Removed, true);
+    assert!(!worktree.path.exists());
+    assert_eq!(test_kill_process(leader), Err(Errno::SRCH));
+
+    timeout(DEADLINE, async {
+        loop {
+            if test_kill_process(child) == Err(Errno::SRCH) {
+                #[cfg(target_os = "linux")]
+                {
+                    let proc_path = format!("/proc/{}", child.as_raw_nonzero());
+                    if !Path::new(&proc_path).exists() {
+                        break;
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "grandchild {} did not exit within {DEADLINE:?}",
+            child.as_raw_nonzero()
+        )
+    });
+    guard.disarm();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!worktree.path.exists());
+    running.assert_ticket(&id, false);
+    running.assert_git(&id, &worktree, (false, false, false));
+    running.stop().await;
+}
