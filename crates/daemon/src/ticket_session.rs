@@ -1858,6 +1858,8 @@ mod tests {
             fail_reap: false,
             lanes: Some(Lanes::fixture()),
             pending_stop: None,
+            pending_verify: None,
+            abort_requested: false,
             watched_ticket: None,
             watcher: None,
             updates: None,
