@@ -13,6 +13,10 @@ mod backend;
 mod backend;
 
 pub use backend::PtySession;
+#[cfg(unix)]
+pub(crate) use backend::GROUP_STOP_GRACE;
+#[cfg(windows)]
+pub(crate) use backend::{JOB_DRAIN_DEADLINE, stop_job};
 #[cfg(windows)]
 pub use portable_pty::CommandBuilder as PtyCommand;
 #[cfg(unix)]

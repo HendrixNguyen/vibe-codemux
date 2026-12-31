@@ -17,6 +17,8 @@ pub struct ProjectConfig {
     pub junction_paths: Vec<PathBuf>,
     pub max_depth: u32,
     pub max_concurrent_workers: u32,
+    /// Seconds before `verify_cmd` and its subtree are killed. The daemon rejects 0.
+    pub verify_timeout_secs: u64,
 }
 
 impl Default for ProjectConfig {
@@ -27,6 +29,7 @@ impl Default for ProjectConfig {
             junction_paths: Vec::new(),
             max_depth: 1,
             max_concurrent_workers: 5,
+            verify_timeout_secs: 300,
         }
     }
 }

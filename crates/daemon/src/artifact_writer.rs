@@ -1,8 +1,8 @@
 //! Publish ticket handoff artifacts below a daemon-owned project root.
 //!
 //! The caller selects `artifact_root`; this module never accepts an artifact
-//! path from IPC. It only publishes `.fleet/artifacts/<ticket-id>/spec.md`
-//! and `diff-attempt-<n>.{patch,json}`.
+//! path from IPC. It only publishes `.fleet/artifacts/<ticket-id>/spec.md`,
+//! `diff-attempt-<n>.{patch,json}`, and `verification.log`.
 
 use std::{
     fs::{self, OpenOptions},
@@ -15,6 +15,125 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(unix, windows))]
+pub(crate) const VERIFICATION_LOG_CAP: u64 = 10 * 1024 * 1024;
+#[cfg(any(unix, windows))]
+pub(crate) const TRUNCATION_MARKER: &[u8] = b"\n=== verification.log truncated at 10 MiB cap ===\n";
+
+#[cfg(any(unix, windows))]
+pub(crate) struct VerificationLog {
+    file: fs::File,
+    path: PathBuf,
+    budget: u64,
+    truncated: bool,
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn open_verification_log(
+    artifact_root: &Path,
+    ticket_id: &str,
+    attempt: u8,
+) -> io::Result<VerificationLog> {
+    open_verification_log_with_cap(artifact_root, ticket_id, attempt, VERIFICATION_LOG_CAP)
+}
+
+#[cfg(any(unix, windows))]
+fn open_verification_log_with_cap(
+    artifact_root: &Path,
+    ticket_id: &str,
+    attempt: u8,
+    cap: u64,
+) -> io::Result<VerificationLog> {
+    if attempt == 0 {
+        return Err(invalid("verification attempt must be at least 1"));
+    }
+    let dir = ensure_ticket_directory(artifact_root, ticket_id)?;
+    let path = dir.join("verification.log");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) || !meta.is_file() {
+                return Err(invalid("verification.log must be a regular file"));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+
+    let file = options.open(&path)?;
+    let meta = file.metadata()?;
+    if is_link_or_reparse(&meta) || !meta.is_file() {
+        return Err(invalid("verification.log must be a regular file"));
+    }
+
+    let existing = meta.len();
+    let marker_len = TRUNCATION_MARKER.len() as u64;
+    let max_body = cap.saturating_sub(marker_len);
+    let truncated = existing > max_body;
+    let budget = max_body.saturating_sub(existing);
+
+    let mut log = VerificationLog {
+        file,
+        path,
+        budget,
+        truncated,
+    };
+    if !log.truncated {
+        let header = if existing == 0 {
+            format!("=== Attempt {attempt} ===\n")
+        } else {
+            format!("\n=== Attempt {attempt} ===\n")
+        };
+        log.append(header.as_bytes())?;
+    }
+    Ok(log)
+}
+
+#[cfg(any(unix, windows))]
+impl VerificationLog {
+    pub(crate) fn append(&mut self, chunk: &[u8]) -> io::Result<()> {
+        if self.truncated || chunk.is_empty() {
+            return Ok(());
+        }
+        let chunk_len = chunk.len() as u64;
+        if chunk_len <= self.budget {
+            self.file.write_all(chunk)?;
+            self.budget -= chunk_len;
+        } else {
+            let take = self.budget as usize;
+            if take > 0 {
+                self.file.write_all(&chunk[..take])?;
+            }
+            self.file.write_all(TRUNCATION_MARKER)?;
+            self.budget = 0;
+            self.truncated = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
 
 /// The immutable inputs recorded in a ticket's handoff artifact.
 #[derive(Clone, Copy, Debug)]
@@ -648,6 +767,279 @@ mod tests {
                     .unwrap_err()
                     .kind(),
                 std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn tc_45_15_verification_log_lives_under_artifact_root_only() {
+        let root = tempdir().unwrap();
+        let worktree = tempdir().unwrap();
+        fs::write(worktree.path().join("marker.txt"), "keep").unwrap();
+
+        let mut log = super::open_verification_log(root.path(), "T-45", 1).unwrap();
+        log.append(b"hello log\n").unwrap();
+        let expected_path = root.path().join(".fleet/artifacts/T-45/verification.log");
+        assert_eq!(log.path(), expected_path);
+        assert!(expected_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&expected_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let entries: Vec<_> = fs::read_dir(worktree.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec!["marker.txt"]);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn tc_45_16_attempt_headers_append_and_preserve_history() {
+        let root = tempdir().unwrap();
+        assert_eq!(
+            super::open_verification_log(root.path(), "T-45", 0)
+                .err()
+                .map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+
+        let mut log1 = super::open_verification_log(root.path(), "T-45", 1).unwrap();
+        log1.append(b"first output\n").unwrap();
+        drop(log1);
+
+        let mut log2 = super::open_verification_log(root.path(), "T-45", 2).unwrap();
+        log2.append(b"second output\n").unwrap();
+        drop(log2);
+
+        let content = fs::read_to_string(root.path().join(".fleet/artifacts/T-45/verification.log"))
+            .unwrap();
+        assert_eq!(
+            content,
+            "=== Attempt 1 ===\nfirst output\n\n=== Attempt 2 ===\nsecond output\n"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn tc_45_19_cap_boundaries_prefix_budget_and_reopen() {
+        let marker_len = super::TRUNCATION_MARKER.len() as u64;
+        // Straddling chunk writes exact prefix then marker.
+        {
+            let root = tempdir().unwrap();
+            let cap = marker_len + 32;
+            let mut log = super::open_verification_log_with_cap(root.path(), "T-45", 1, cap).unwrap();
+            assert!(!log.truncated());
+            // Header is "=== Attempt 1 ===\n" (18 bytes); remaining budget = 14 bytes.
+            log.append(b"0123456789ABCDEFGH").unwrap();
+            assert!(log.truncated());
+            log.append(b"ignored-after-cap").unwrap();
+            let bytes = fs::read(log.path()).unwrap();
+            assert_eq!(bytes.len() as u64, cap);
+            let expected = [
+                b"=== Attempt 1 ===\n".as_slice(),
+                b"0123456789ABCD".as_slice(),
+                super::TRUNCATION_MARKER,
+            ]
+            .concat();
+            assert_eq!(bytes, expected);
+        }
+
+        // Budget exactly 0 after header.
+        {
+            let root = tempdir().unwrap();
+            let cap = marker_len + 18;
+            let mut log = super::open_verification_log_with_cap(root.path(), "T-45", 1, cap).unwrap();
+            assert!(!log.truncated());
+            log.append(b"x").unwrap();
+            assert!(log.truncated());
+            let bytes = fs::read(log.path()).unwrap();
+            assert_eq!(bytes.len() as u64, cap);
+        }
+
+        // Header longer than budget.
+        {
+            let root = tempdir().unwrap();
+            let cap = marker_len + 5;
+            let log = super::open_verification_log_with_cap(root.path(), "T-45", 1, cap).unwrap();
+            assert!(log.truncated());
+            let bytes = fs::read(log.path()).unwrap();
+            assert!(bytes.len() as u64 <= cap);
+        }
+
+        // Reopening an already capped file writes nothing and is truncated.
+        {
+            let root = tempdir().unwrap();
+            let cap = marker_len + 32;
+            let mut log1 =
+                super::open_verification_log_with_cap(root.path(), "T-45", 1, cap).unwrap();
+            log1.append(b"0123456789ABCDEFGH").unwrap();
+            let before = fs::read(log1.path()).unwrap();
+            drop(log1);
+
+            let mut log2 =
+                super::open_verification_log_with_cap(root.path(), "T-45", 2, cap).unwrap();
+            assert!(log2.truncated());
+            log2.append(b"more").unwrap();
+            assert_eq!(fs::read(log2.path()).unwrap(), before);
+        }
+
+        // Foreign file already over the cap is left untouched and marked truncated.
+        {
+            let root = tempdir().unwrap();
+            let cap = marker_len + 20;
+            let dir = root.path().join(".fleet/artifacts/T-45");
+            fs::create_dir_all(&dir).unwrap();
+            let foreign = vec![b'F'; (cap + 10) as usize];
+            fs::write(dir.join("verification.log"), &foreign).unwrap();
+
+            let mut log =
+                super::open_verification_log_with_cap(root.path(), "T-45", 1, cap).unwrap();
+            assert!(log.truncated());
+            log.append(b"nope").unwrap();
+            assert_eq!(fs::read(log.path()).unwrap(), foreign);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn tc_45_24_verification_log_rejects_links_traversal_and_non_files() {
+        let root = tempdir().unwrap();
+        for bad in ["../x", "T-abc", ""] {
+            assert_eq!(
+                super::open_verification_log(root.path(), bad, 1)
+                    .err()
+                    .map(|e| e.kind()),
+                Some(std::io::ErrorKind::InvalidInput)
+            );
+        }
+
+        // Symlinked parent directory (.fleet/artifacts).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_root = tempdir().unwrap();
+            let outside = tempdir().unwrap();
+            fs::create_dir(link_root.path().join(".fleet")).unwrap();
+            symlink(outside.path(), link_root.path().join(".fleet/artifacts")).unwrap();
+            assert_eq!(
+                super::open_verification_log(link_root.path(), "T-45", 1)
+                    .err()
+                    .map(|e| e.kind()),
+                Some(std::io::ErrorKind::InvalidInput)
+            );
+            assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+        }
+
+        // Windows junction parent directory.
+        #[cfg(windows)]
+        {
+            let link_root = tempdir().unwrap();
+            let outside = tempdir().unwrap();
+            fs::create_dir(link_root.path().join(".fleet")).unwrap();
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    link_root
+                        .path()
+                        .join(".fleet")
+                        .join("artifacts")
+                        .to_str()
+                        .unwrap(),
+                    outside.path().to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(
+                super::open_verification_log(link_root.path(), "T-45", 1)
+                    .err()
+                    .map(|e| e.kind()),
+                Some(std::io::ErrorKind::InvalidInput)
+            );
+            assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+        }
+
+        // Symlinked leaf file.
+        {
+            let leaf_root = tempdir().unwrap();
+            let target_dir = tempdir().unwrap();
+            let target_file = target_dir.path().join("target.txt");
+            fs::write(&target_file, b"untouched").unwrap();
+            let ticket_dir = leaf_root.path().join(".fleet/artifacts/T-45");
+            fs::create_dir_all(&ticket_dir).unwrap();
+            let log_path = ticket_dir.join("verification.log");
+
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target_file, &log_path).unwrap();
+                assert_eq!(
+                    super::open_verification_log(leaf_root.path(), "T-45", 1)
+                        .err()
+                        .map(|e| e.kind()),
+                    Some(std::io::ErrorKind::InvalidInput)
+                );
+                assert_eq!(fs::read(&target_file).unwrap(), b"untouched");
+            }
+            #[cfg(windows)]
+            {
+                match std::os::windows::fs::symlink_file(&target_file, &log_path) {
+                    Ok(()) => {
+                        assert_eq!(
+                            super::open_verification_log(leaf_root.path(), "T-45", 1)
+                                .err()
+                                .map(|e| e.kind()),
+                            Some(std::io::ErrorKind::InvalidInput)
+                        );
+                        assert_eq!(fs::read(&target_file).unwrap(), b"untouched");
+                    }
+                    Err(e) if e.raw_os_error() == Some(1314) => {
+                        eprintln!("tc_45_24 leaf symlink skipped: ERROR_PRIVILEGE_NOT_HELD");
+                    }
+                    Err(e) => panic!("unexpected symlink_file error: {e}"),
+                }
+            }
+        }
+
+        // Leaf is a directory.
+        {
+            let dir_root = tempdir().unwrap();
+            let log_as_dir = dir_root
+                .path()
+                .join(".fleet/artifacts/T-45/verification.log");
+            fs::create_dir_all(&log_as_dir).unwrap();
+            assert_eq!(
+                super::open_verification_log(dir_root.path(), "T-45", 1)
+                    .err()
+                    .map(|e| e.kind()),
+                Some(std::io::ErrorKind::InvalidInput)
+            );
+        }
+
+        // Leaf is a FIFO on Unix.
+        #[cfg(unix)]
+        {
+            let fifo_root = tempdir().unwrap();
+            let ticket_dir = fifo_root.path().join(".fleet/artifacts/T-45");
+            fs::create_dir_all(&ticket_dir).unwrap();
+            let fifo_path = ticket_dir.join("verification.log");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(
+                super::open_verification_log(fifo_root.path(), "T-45", 1)
+                    .err()
+                    .map(|e| e.kind()),
+                Some(std::io::ErrorKind::InvalidInput)
             );
         }
     }

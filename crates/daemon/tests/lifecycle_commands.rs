@@ -2,6 +2,8 @@
 
 #[path = "support/daemon_fixture.rs"]
 mod daemon_fixture;
+#[path = "support/verifier_scripts.rs"]
+mod verifier_scripts;
 
 use std::{
     env,
@@ -246,9 +248,9 @@ async fn read_matching_frame(
 
 fn verifier_cmd_str(args: &[&str]) -> String {
     let exe = env::current_exe().unwrap();
-    let mut parts = vec![shell_words::quote(exe.to_str().unwrap()).into_owned()];
+    let mut parts = vec![verifier_scripts::os_shell_quote(exe.to_str().unwrap())];
     for arg in VERIFIER_ARGS.iter().chain(args.iter()) {
-        parts.push(shell_words::quote(arg).into_owned());
+        parts.push(verifier_scripts::os_shell_quote(arg));
     }
     parts.join(" ")
 }
@@ -427,30 +429,36 @@ async fn tc_39_04_verify_cmd_override_no_shell_expansion_and_lanes() {
     let fixture = Fixture::start(Some(&failing_cfg));
     let mut events = fixture.events().await;
 
-    // Malformed verify_cmd fails before worktree allocation.
-    let bad = fixture
-        .request_reply(&ClientRequest::CreateTicket {
-            title: "Malformed verify".into(),
-            harness_id: "fixture".into(),
-            base_branch: String::new(),
-            prompt: "commit:ok.txt".into(),
-            mode: CreateTicketMode::Headless,
-            parent_id: None,
-            client_request_key: None,
-            expected_project_revision: None,
-            verify_cmd: Some("echo \"unterminated".into()),
-        })
-        .await;
-    assert_eq!(
-        bad,
-        ControlReply::Error {
-            code: RequestError::InvalidRequest
-        }
-    );
-    assert_eq!(fixture.repo.worktrees().unwrap().len(), 0);
+    // Malformed verify_cmd fails before worktree allocation (Unix shell-words preflight).
+    #[cfg(unix)]
+    {
+        let bad = fixture
+            .request_reply(&ClientRequest::CreateTicket {
+                title: "Malformed verify".into(),
+                harness_id: "fixture".into(),
+                base_branch: String::new(),
+                prompt: "commit:ok.txt".into(),
+                mode: CreateTicketMode::Headless,
+                parent_id: None,
+                client_request_key: None,
+                expected_project_revision: None,
+                verify_cmd: Some("echo \"unterminated".into()),
+            })
+            .await;
+        assert_eq!(
+            bad,
+            ControlReply::Error {
+                code: RequestError::InvalidRequest
+            }
+        );
+        assert_eq!(fixture.repo.worktrees().unwrap().len(), 0);
+    }
 
     // Passing verify_cmd with shell metacharacter argument that must NOT be expanded.
+    #[cfg(unix)]
     let pwned_arg = "$(touch PWNED)";
+    #[cfg(windows)]
+    let pwned_arg = "& type nul > PWNED";
     let pass_cmd = verifier_cmd_str(&["mark", pwned_arg]);
     let reply = fixture
         .request_reply(&ClientRequest::CreateTicket {
@@ -484,7 +492,7 @@ async fn tc_39_04_verify_cmd_override_no_shell_expansion_and_lanes() {
     let ran = fs::read_to_string(&marker_path).unwrap();
     let _ = fs::remove_file(&marker_path);
     assert!(ran.contains(&format!("ticket={ticket_id}")));
-    assert!(ran.contains("$(touch PWNED)"));
+    assert!(ran.contains(pwned_arg));
 
     // Failing verify_cmd transitions to Failed.
     let fail_cmd = verifier_cmd_str(&["fail"]);

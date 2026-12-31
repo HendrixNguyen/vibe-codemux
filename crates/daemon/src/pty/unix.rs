@@ -20,7 +20,7 @@ use rustix::termios::{Winsize, tcsetwinsize};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Mutex, mpsc};
 
-const GROUP_STOP_GRACE: Duration = Duration::from_millis(250);
+pub(crate) const GROUP_STOP_GRACE: Duration = Duration::from_millis(250);
 const REAP_INTERVAL: Duration = Duration::from_millis(25);
 
 /// A nonblocking bidirectional Unix PTY. Dropping the session closes the

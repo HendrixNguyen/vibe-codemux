@@ -1668,11 +1668,17 @@ fn valid_parent_id(id: &str) -> bool {
 }
 
 fn valid_verify_cmd(cmd: &str) -> bool {
-    !cmd.trim().is_empty()
-        && cmd.len() <= 1024
-        && !cmd.chars().any(char::is_control)
-        && shell_words::split(cmd)
-            .is_ok_and(|parts| parts.first().is_some_and(|bin| !bin.is_empty()))
+    let basic = !cmd.trim().is_empty() && cmd.len() <= 1024 && !cmd.chars().any(char::is_control);
+    #[cfg(unix)]
+    {
+        basic
+            && shell_words::split(cmd)
+                .is_ok_and(|parts| parts.first().is_some_and(|bin| !bin.is_empty()))
+    }
+    #[cfg(windows)]
+    {
+        basic
+    }
 }
 
 // Serialization of the typed request has a fixed field order and no map-valued fields.
@@ -1759,8 +1765,16 @@ mod tests {
         assert!(!valid_verify_cmd("   "));
         assert!(!valid_verify_cmd(&"a".repeat(1025)));
         assert!(!valid_verify_cmd("cmd\n"));
-        assert!(!valid_verify_cmd("echo \"unterminated"));
-        assert!(!valid_verify_cmd("\"\""));
+        #[cfg(unix)]
+        {
+            assert!(!valid_verify_cmd("echo \"unterminated"));
+            assert!(!valid_verify_cmd("\"\""));
+        }
+        #[cfg(windows)]
+        {
+            assert!(valid_verify_cmd(r#""C:\Program Files\x\""#));
+            assert!(valid_verify_cmd("echo it's fine"));
+        }
 
         let base = serde_json::json!({
             "request": "create_ticket",

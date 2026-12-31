@@ -104,6 +104,8 @@ pub struct TicketSession {
     pub(crate) fail_reap: bool,
     lanes: Option<Lanes>,
     pending_stop: Option<PendingStop>,
+    pending_verify: Option<lanes::PendingVerify>,
+    abort_requested: bool,
     watched_ticket: Option<TaskTicket>,
     watcher: Option<Watcher>,
     updates: Option<watch::Receiver<Option<DiffStats>>>,
@@ -613,12 +615,22 @@ impl TicketSession {
         } else {
             Ok(())
         };
-        let lanes = self.lanes.take();
+        let mut lanes = self.lanes.take();
+        let mut pending_verify = self.pending_verify.take();
+        let abort_requested = self.abort_requested;
+        if (abort_requested || !matches!(&result, Ok(true)))
+            && let Some(pending) = pending_verify.take()
+            && let Some(report) = pending.cancel().await
+            && abort_requested
+            && let Some(lanes) = &mut lanes
+        {
+            let _ = lanes.finish_verification(report, &events);
+        }
         let reaped = self.finish().await;
         watcher_stopped?;
         final_update?;
         match result {
-            Ok(true) => {
+            Ok(true) if !abort_requested => {
                 let event = reaped?;
                 events.publish(ServerEvent::PtyExited {
                     ticket_id: event.ticket_id,
@@ -626,19 +638,29 @@ impl TicketSession {
                 })?;
                 if let Some(lanes) = lanes {
                     lanes
-                        .complete(&event.outcome, &events, &mut shutdown)
+                        .complete(&event.outcome, pending_verify, &events, &mut shutdown)
                         .await?;
                 }
                 Ok(())
             }
+            Ok(true) => {
+                let event = reaped?;
+                events.publish(ServerEvent::PtyExited {
+                    ticket_id: event.ticket_id,
+                    outcome: event.outcome,
+                })?;
+                Ok(())
+            }
             Ok(false) => check_shutdown(reaped?),
-            Err(error) => match reaped.and_then(check_shutdown) {
-                Ok(()) => Err(error),
-                Err(cleanup) => Err(io::Error::new(
-                    error.kind(),
-                    format!("{error}; session cleanup: {cleanup}"),
-                )),
-            },
+            Err(error) => {
+                match reaped.and_then(check_shutdown) {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(io::Error::new(
+                        error.kind(),
+                        format!("{error}; session cleanup: {cleanup}"),
+                    )),
+                }
+            }
         }
     }
 
@@ -786,6 +808,7 @@ impl TicketSession {
                         let stop = aborting && result.is_ok();
                         let _ = reply.send(result.map_or_else(|code| ControlReply::Error { code }, |()| ControlReply::Ok { ticket_id: None }));
                         if stop {
+                            self.abort_requested = true;
                             return Ok(());
                         }
                     }
@@ -817,7 +840,7 @@ impl TicketSession {
                                     if let Some(lanes) = &mut self.lanes
                                         && let Some(plan) = lanes.plan_stop_outcome(
                                             scan_result,
-                                            artifact_root,
+                                            artifact_root.clone(),
                                             events,
                                         )?
                                     {
@@ -828,6 +851,13 @@ impl TicketSession {
                                             decision,
                                             diff,
                                         });
+                                    }
+                                    if self.pending_stop.is_none()
+                                        && self.pending_verify.is_none()
+                                        && let Some(lanes) = &mut self.lanes
+                                    {
+                                        self.pending_verify =
+                                            lanes.start_verification(artifact_root);
                                     }
                                 }
                                 Ok(Err(error)) => {
@@ -862,6 +892,10 @@ impl TicketSession {
                                     }
                                     if let Some(lanes) = &mut self.lanes {
                                         lanes.commit_stop_publish(event, decision, diff, events)?;
+                                        if self.pending_verify.is_none() {
+                                            self.pending_verify =
+                                                lanes.start_verification(events.artifact_root());
+                                        }
                                     }
                                 }
                                 Ok(Err(error)) => {
@@ -877,6 +911,36 @@ impl TicketSession {
                             }
                         }
                         _ => {}
+                    }
+                }
+                report = async {
+                    match self.pending_verify.as_mut() {
+                        Some(pending) => (&mut pending.handle).await,
+                        None => std::future::pending().await,
+                    }
+                }, if self.pending_verify.is_some() => {
+                    let attempt = self.pending_verify.as_ref().map_or(1, |p| p.attempt);
+                    self.pending_verify = None;
+                    if let Some(lanes) = &mut self.lanes {
+                        match report {
+                            Ok(report) => lanes.finish_verification(report, events)?,
+                            Err(err) => {
+                                let report = crate::verifier::VerifyReport {
+                                    outcome: crate::verifier::VerifyOutcome {
+                                        status: crate::verifier::VerifyStatus::SpawnFailed(format!(
+                                            "verification task failed: {err}"
+                                        )),
+                                        attempt,
+                                        log_path: None,
+                                        log_truncated: false,
+                                        tail: crate::verifier::TailBuffer::default(),
+                                        elapsed: std::time::Duration::ZERO,
+                                    },
+                                    post: None,
+                                };
+                                lanes.finish_verification(report, events)?;
+                            }
+                        }
                     }
                 }
             }
@@ -1181,6 +1245,8 @@ impl PreparedSession {
                 fail_reap: false,
                 lanes,
                 pending_stop: None,
+                pending_verify: None,
+                abort_requested: false,
                 watched_ticket: None,
                 watcher: None,
                 updates: None,
@@ -1430,6 +1496,8 @@ mod tests {
             fail_reap: false,
             lanes: Some(lanes),
             pending_stop: None,
+            pending_verify: None,
+            abort_requested: false,
             watched_ticket: None,
             watcher: None,
             updates: None,
@@ -1532,6 +1600,8 @@ mod tests {
             fail_reap: false,
             lanes: Some(lanes),
             pending_stop: None,
+            pending_verify: None,
+            abort_requested: false,
             watched_ticket: None,
             watcher: None,
             updates: None,

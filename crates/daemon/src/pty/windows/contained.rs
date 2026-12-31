@@ -40,7 +40,7 @@ use crate::{
     auth_probe::{create_kill_on_close_job, resume_initial_thread},
 };
 
-pub(super) const JOB_DRAIN_DEADLINE: Duration = Duration::from_secs(3);
+pub(crate) const JOB_DRAIN_DEADLINE: Duration = Duration::from_secs(3);
 const JOB_DRAIN_POLL: Duration = Duration::from_millis(10);
 
 pub(super) struct Console(HPCON);
@@ -162,7 +162,7 @@ impl Drop for Console {
     }
 }
 
-pub(super) fn stop_job(job: OwnedHandle, deadline: Duration) -> io::Result<()> {
+pub(crate) fn stop_job(job: OwnedHandle, deadline: Duration) -> io::Result<()> {
     let end = Instant::now() + deadline;
     // Snapshot live process handles before TerminateJobObject so we also wait
     // for every process kernel object to signal WAIT_OBJECT_0 after
