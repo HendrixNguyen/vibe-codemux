@@ -1418,6 +1418,17 @@ async fn tc_47_40_create_ticket_goldfish_review_plumbs_and_changes_fingerprint()
             ),
         ],
     );
+    {
+        let mut index = git_repo.index().unwrap();
+        index.add_path(Path::new(".fleet/harnesses.toml")).unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = git_repo.find_tree(tree_id).unwrap();
+        let parent = git_repo.head().unwrap().peel_to_commit().unwrap();
+        let sig = git_repo.signature().unwrap();
+        git_repo
+            .commit(Some("HEAD"), &sig, &sig, "harnesses", &tree, &[&parent])
+            .unwrap();
+    }
     let fixture = ProjectIpcFixture::start(
         root,
         AuthProbe {
@@ -1448,7 +1459,7 @@ async fn tc_47_40_create_ticket_goldfish_review_plumbs_and_changes_fingerprint()
         goldfish_review: true,
     }));
     let first = request(&endpoint, &create_true).await;
-    assert_eq!(first["response"], "ok");
+    assert_eq!(first["response"], "ok", "first reply: {first:?}");
 
     let replay = request(&endpoint, &create_true).await;
     assert_eq!(replay, first);
