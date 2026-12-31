@@ -107,7 +107,8 @@ fn run_fake_reviewer(reviewer_id: &str) {
         .expect("prompt in spec.md")
         .trim();
     let signals = PathBuf::from(signals_str);
-    let mode = fs::read_to_string(signals.join("reviewer-mode")).unwrap_or_else(|_| "approve".into());
+    let mode =
+        fs::read_to_string(signals.join("reviewer-mode")).unwrap_or_else(|_| "approve".into());
     let worktree_hint = fs::read_to_string(signals.join("worktree-path")).unwrap_or_default();
     let worktree_hint = worktree_hint.trim();
 
@@ -136,7 +137,10 @@ fn run_fake_reviewer(reviewer_id: &str) {
     };
 
     let evidence = ReviewerEvidence {
-        cwd: std::env::current_dir().unwrap().to_string_lossy().into_owned(),
+        cwd: std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         entries,
         argv: std::env::args().collect(),
         env_keys,
@@ -416,7 +420,10 @@ impl TestSession {
             self.signals.path().to_string_lossy().as_bytes(),
         )
         .unwrap();
-        git(&self.worktree, &["add", "feat.txt", ".fleet-verify-signals"]);
+        git(
+            &self.worktree,
+            &["add", "feat.txt", ".fleet-verify-signals"],
+        );
         git(&self.worktree, &["commit", "-qm", "feature"]);
     }
 
@@ -557,7 +564,11 @@ async fn tc_47_33_zero_context_proof_and_no_worktree_mutation() {
     assert!(!cwd.starts_with(&s.worktree));
     assert!(!cwd.starts_with(s.state_dir.path()));
     assert!(!cwd.exists());
-    assert!(!ev.env_keys.iter().any(|k| k.to_ascii_uppercase().starts_with("FLEET_")));
+    assert!(
+        !ev.env_keys
+            .iter()
+            .any(|k| k.to_ascii_uppercase().starts_with("FLEET_"))
+    );
     assert!(!ev.env_values_contain_worktree);
     let wt_str = s.worktree.to_string_lossy();
     assert!(!ev.argv.iter().any(|a| a.contains(wt_str.as_ref())));
@@ -634,7 +645,10 @@ async fn tc_47_36_enabled_without_verify_cmd_skips_review_and_never_merges() {
         matches!(lane, TicketLane::InReview { .. })
     })
     .await;
-    assert!(matches!(ticket.lane, TicketLane::InReview { attempt: 1, .. }));
+    assert!(matches!(
+        ticket.lane,
+        TicketLane::InReview { attempt: 1, .. }
+    ));
     let _ = s.stop.send(());
     let _ = s.session.await.unwrap();
     let _ = s.server.await;
@@ -743,10 +757,7 @@ async fn tc_47_39_stop_then_exit_reviews_lane_attempt() {
         })
         .await
         .unwrap();
-    assert!(matches!(
-        reply_rx.await.unwrap(),
-        ControlReply::Ok { .. }
-    ));
+    assert!(matches!(reply_rx.await.unwrap(), ControlReply::Ok { .. }));
     let _ = wait_for_lane(&mut s.events, &s.ticket, |lane| {
         matches!(lane, TicketLane::InReview { attempt: 1, .. })
     })

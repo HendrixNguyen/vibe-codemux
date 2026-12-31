@@ -1372,7 +1372,8 @@ async fn tc_47_40_create_ticket_goldfish_review_plumbs_and_changes_fingerprint()
     {
         let mut cfg = git_repo.config().unwrap();
         cfg.set_str("user.name", "Fixture").unwrap();
-        cfg.set_str("user.email", "fixture@example.invalid").unwrap();
+        cfg.set_str("user.email", "fixture@example.invalid")
+            .unwrap();
         std::fs::write(repo.join("README.md"), "base\n").unwrap();
         let mut index = git_repo.index().unwrap();
         index.add_path(Path::new("README.md")).unwrap();
@@ -1384,11 +1385,20 @@ async fn tc_47_40_create_ticket_goldfish_review_plumbs_and_changes_fingerprint()
             .unwrap();
         let _ = git_repo.set_head("refs/heads/master");
         git_repo
-            .branch("main", &git_repo.head().unwrap().peel_to_commit().unwrap(), true)
+            .branch(
+                "main",
+                &git_repo.head().unwrap().peel_to_commit().unwrap(),
+                true,
+            )
             .unwrap();
         git_repo.set_head("refs/heads/main").unwrap();
     }
-    let codex = write_fake_cli(&repo, "codex fixture", "echo '1 credential'", "echo 1 credential");
+    let codex = write_fake_cli(
+        &repo,
+        "codex fixture",
+        "echo '1 credential'",
+        "echo 1 credential",
+    );
     let reviewer = write_fake_cli(
         &repo,
         "reviewer fixture",
@@ -1398,7 +1408,10 @@ async fn tc_47_40_create_ticket_goldfish_review_plumbs_and_changes_fingerprint()
     write_harness_fixtures(
         &repo,
         &[
-            ("codex", harness_profile("codex", &codex, "[]", "['{prompt}']")),
+            (
+                "codex",
+                harness_profile("codex", &codex, "[]", "['{prompt}']"),
+            ),
             (
                 "claude-code",
                 harness_profile("claude-code", &reviewer, "[]", "['{prompt}']"),
@@ -1444,7 +1457,9 @@ async fn tc_47_40_create_ticket_goldfish_review_plumbs_and_changes_fingerprint()
     let mismatch = request(&endpoint, &create_true).await;
     assert_eq!(
         mismatch,
-        json!(ControlMessage::new(error_reply(RequestError::InvalidRequest)))
+        json!(ControlMessage::new(error_reply(
+            RequestError::InvalidRequest
+        )))
     );
 
     fixture.dispatcher.abort();

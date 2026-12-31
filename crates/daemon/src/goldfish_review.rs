@@ -91,9 +91,8 @@ impl ReviewPlan {
         let home = env::home_dir().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "home directory is unavailable")
         })?;
-        let profiles =
-            load_harnesses_with_reader(&home, workspace, read_regular_config_file)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let profiles = load_harnesses_with_reader(&home, workspace, read_regular_config_file)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let caps = collect_capabilities_from(&profiles, workspace, probed);
         let harness_id = select_reviewer(worker, explicit, &caps)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -152,7 +151,9 @@ impl ReviewPlan {
             let retry = attempt_idx > 0;
             let sandbox = Sandbox::create(&inputs, attempt, &self.checkout)
                 .map_err(|error| format!("goldfish review failed closed: {error}"))?;
-            let output = self.invoke_once(&sandbox, &helpers, attempt, retry, shutdown).await;
+            let output = self
+                .invoke_once(&sandbox, &helpers, attempt, retry, shutdown)
+                .await;
             close_sandbox(sandbox);
 
             let stdout = match output {
@@ -242,10 +243,11 @@ impl ReviewPlan {
             cmd.env(AUTH_SHIM_ENV, shim);
         }
 
-        let mut launched = tokio::task::spawn_blocking(move || auth_probe::spawn_contained(&mut cmd))
-            .await
-            .map_err(|error| InvokeError::Failed(error.to_string()))?
-            .map_err(|error| InvokeError::Failed(error.to_string()))?;
+        let mut launched =
+            tokio::task::spawn_blocking(move || auth_probe::spawn_contained(&mut cmd))
+                .await
+                .map_err(|error| InvokeError::Failed(error.to_string()))?
+                .map_err(|error| InvokeError::Failed(error.to_string()))?;
 
         let (stdout, stderr) = take_pipes(&mut launched)?;
         let deadline = self.runner.deadline;
@@ -307,10 +309,8 @@ fn take_pipes(launched: &mut LaunchedProbe) -> Result<(ChildStdout, ChildStderr)
         .stderr
         .take()
         .ok_or_else(|| InvokeError::Failed("reviewer stderr pipe missing".into()))?;
-    let stdout =
-        ChildStdout::from_std(std_out).map_err(|e| InvokeError::Failed(e.to_string()))?;
-    let stderr =
-        ChildStderr::from_std(std_err).map_err(|e| InvokeError::Failed(e.to_string()))?;
+    let stdout = ChildStdout::from_std(std_out).map_err(|e| InvokeError::Failed(e.to_string()))?;
+    let stderr = ChildStderr::from_std(std_err).map_err(|e| InvokeError::Failed(e.to_string()))?;
     Ok((stdout, stderr))
 }
 
@@ -342,11 +342,7 @@ pub(crate) struct Sandbox {
 }
 
 impl Sandbox {
-    pub(crate) fn create(
-        inputs: &ReviewInputs,
-        attempt: u8,
-        workspace: &Path,
-    ) -> io::Result<Self> {
+    pub(crate) fn create(inputs: &ReviewInputs, attempt: u8, workspace: &Path) -> io::Result<Self> {
         Self::create_in(None, inputs, attempt, workspace)
     }
 

@@ -853,7 +853,8 @@ fn tc_47_11_create_ticket_goldfish_review_is_wire_v1_compatible() {
         "base_branch": "main",
         "prompt": "Do work."
     });
-    let decoded: ControlMessage<ClientRequest> = serde_json::from_value(legacy_wire.clone()).unwrap();
+    let decoded: ControlMessage<ClientRequest> =
+        serde_json::from_value(legacy_wire.clone()).unwrap();
     assert!(matches!(
         decoded.payload,
         ClientRequest::CreateTicket {

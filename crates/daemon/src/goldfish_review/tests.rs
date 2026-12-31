@@ -10,7 +10,9 @@ use core_protocol::{AuthReadiness, CostTier, HarnessProfile};
 use super::{
     ReviewPlan, ReviewRunner, is_denied_env_key, isolate_env, review_prompt, select_reviewer,
 };
-use crate::artifact_writer::{ArtifactSpec, DiffSnapshotMetadata, publish_diff_snapshot, publish_spec};
+use crate::artifact_writer::{
+    ArtifactSpec, DiffSnapshotMetadata, publish_diff_snapshot, publish_spec,
+};
 use crate::lead_context::HarnessCapability;
 
 fn cap(
@@ -36,18 +38,39 @@ fn cap(
 #[test]
 fn tc_47_14_selects_different_ready_headless_harness() {
     let caps = BTreeMap::from([
-        cap("claude-code", true, true, AuthReadiness::Ready, CostTier::High),
+        cap(
+            "claude-code",
+            true,
+            true,
+            AuthReadiness::Ready,
+            CostTier::High,
+        ),
         cap("codex", true, true, AuthReadiness::Ready, CostTier::Medium),
     ]);
-    assert_eq!(select_reviewer("claude-code", None, &caps).unwrap(), "codex");
+    assert_eq!(
+        select_reviewer("claude-code", None, &caps).unwrap(),
+        "codex"
+    );
 }
 
 #[test]
 fn tc_47_15_cost_tier_then_id_tie_break_and_ready_beats_unknown() {
     let caps = BTreeMap::from([
-        cap("claude-code", true, true, AuthReadiness::Ready, CostTier::High),
+        cap(
+            "claude-code",
+            true,
+            true,
+            AuthReadiness::Ready,
+            CostTier::High,
+        ),
         cap("codex", true, true, AuthReadiness::Ready, CostTier::Medium),
-        cap("gemini-cli", true, true, AuthReadiness::Ready, CostTier::Low),
+        cap(
+            "gemini-cli",
+            true,
+            true,
+            AuthReadiness::Ready,
+            CostTier::Low,
+        ),
     ]);
     assert_eq!(
         select_reviewer("claude-code", None, &caps).unwrap(),
@@ -63,8 +86,20 @@ fn tc_47_15_cost_tier_then_id_tie_break_and_ready_beats_unknown() {
 
     let auth_wins = BTreeMap::from([
         cap("worker", true, true, AuthReadiness::Ready, CostTier::High),
-        cap("cheap-unknown", true, true, AuthReadiness::Unknown, CostTier::Low),
-        cap("expensive-ready", true, true, AuthReadiness::Ready, CostTier::High),
+        cap(
+            "cheap-unknown",
+            true,
+            true,
+            AuthReadiness::Unknown,
+            CostTier::Low,
+        ),
+        cap(
+            "expensive-ready",
+            true,
+            true,
+            AuthReadiness::Ready,
+            CostTier::High,
+        ),
     ]);
     assert_eq!(
         select_reviewer("worker", None, &auth_wins).unwrap(),
@@ -76,9 +111,27 @@ fn tc_47_15_cost_tier_then_id_tie_break_and_ready_beats_unknown() {
 fn tc_47_16_falls_back_to_worker_when_it_is_the_only_ready_harness() {
     let caps = BTreeMap::from([
         cap("codex", true, true, AuthReadiness::Ready, CostTier::Medium),
-        cap("claude-code", true, false, AuthReadiness::NotInstalled, CostTier::High),
-        cap("gemini-cli", true, true, AuthReadiness::NotSignedIn, CostTier::Low),
-        cap("no-headless", false, true, AuthReadiness::Ready, CostTier::Low),
+        cap(
+            "claude-code",
+            true,
+            false,
+            AuthReadiness::NotInstalled,
+            CostTier::High,
+        ),
+        cap(
+            "gemini-cli",
+            true,
+            true,
+            AuthReadiness::NotSignedIn,
+            CostTier::Low,
+        ),
+        cap(
+            "no-headless",
+            false,
+            true,
+            AuthReadiness::Ready,
+            CostTier::Low,
+        ),
     ]);
     assert_eq!(select_reviewer("codex", None, &caps).unwrap(), "codex");
 }
@@ -87,11 +140,41 @@ fn tc_47_16_falls_back_to_worker_when_it_is_the_only_ready_harness() {
 fn tc_47_17_explicit_reviewer_harness_override() {
     let caps = BTreeMap::from([
         cap("codex", true, true, AuthReadiness::Ready, CostTier::Medium),
-        cap("claude-code", true, true, AuthReadiness::Ready, CostTier::High),
-        cap("gemini-cli", true, true, AuthReadiness::Ready, CostTier::Low),
-        cap("down", true, true, AuthReadiness::NotSignedIn, CostTier::Low),
-        cap("missing", true, false, AuthReadiness::NotInstalled, CostTier::Low),
-        cap("no-headless", false, true, AuthReadiness::Ready, CostTier::Low),
+        cap(
+            "claude-code",
+            true,
+            true,
+            AuthReadiness::Ready,
+            CostTier::High,
+        ),
+        cap(
+            "gemini-cli",
+            true,
+            true,
+            AuthReadiness::Ready,
+            CostTier::Low,
+        ),
+        cap(
+            "down",
+            true,
+            true,
+            AuthReadiness::NotSignedIn,
+            CostTier::Low,
+        ),
+        cap(
+            "missing",
+            true,
+            false,
+            AuthReadiness::NotInstalled,
+            CostTier::Low,
+        ),
+        cap(
+            "no-headless",
+            false,
+            true,
+            AuthReadiness::Ready,
+            CostTier::Low,
+        ),
     ]);
     assert_eq!(
         select_reviewer("codex", Some("claude-code"), &caps).unwrap(),
@@ -333,16 +416,20 @@ async fn tc_47_21_sandbox_contains_exactly_spec_and_patch_outside_workspace() {
         .collect();
     entries.sort();
     assert_eq!(entries, vec!["diff-attempt-1.patch", "spec.md"]);
-    assert_eq!(fs::read(sandbox.path().join("spec.md")).unwrap(), inputs.spec);
+    assert_eq!(
+        fs::read(sandbox.path().join("spec.md")).unwrap(),
+        inputs.spec
+    );
     assert_eq!(
         fs::read(sandbox.path().join("diff-attempt-1.patch")).unwrap(),
         inputs.patch
     );
     assert!(!sandbox.path().starts_with(workspace.path()));
     assert!(!sandbox.path().starts_with(artifacts.path()));
-    let inside_err = super::Sandbox::create_in(Some(workspace.path()), &inputs, 1, workspace.path())
-        .err()
-        .expect("sandbox inside workspace must be rejected");
+    let inside_err =
+        super::Sandbox::create_in(Some(workspace.path()), &inputs, 1, workspace.path())
+            .err()
+            .expect("sandbox inside workspace must be rejected");
     assert_eq!(inside_err.kind(), std::io::ErrorKind::InvalidInput);
     #[cfg(unix)]
     {
@@ -398,7 +485,10 @@ async fn tc_47_22_reviewer_process_runs_in_sandbox_with_isolated_env() {
 
     let mut plan = plan_for_script(&script, workspace.path(), Duration::from_secs(10));
     plan.runner.injected_env = vec![
-        (OsString::from("FLEET_TICKET_ID"), OsString::from("T-LEAKED")),
+        (
+            OsString::from("FLEET_TICKET_ID"),
+            OsString::from("T-LEAKED"),
+        ),
         (
             OsString::from("Claude_Session_Id"),
             OsString::from("sess-leaked"),
@@ -564,7 +654,10 @@ async fn tc_47_24_timeout_kills_entire_subtree() {
     let script = write_script(
         bin_dir.path(),
         "hang",
-        &format!("cd > \"{}\"\r\nping -n 30 127.0.0.1 > nul", cwd_file.display()),
+        &format!(
+            "cd > \"{}\"\r\nping -n 30 127.0.0.1 > nul",
+            cwd_file.display()
+        ),
     );
 
     let plan = plan_for_script(&script, workspace.path(), Duration::from_millis(300));
@@ -583,11 +676,18 @@ async fn tc_47_24_timeout_kills_entire_subtree() {
     #[cfg(unix)]
     {
         use rustix::process::{Pid, test_kill_process};
-        let pid_num: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let pid_num: i32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         let pid = Pid::from_raw(pid_num).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while test_kill_process(pid).is_ok() {
-            assert!(Instant::now() < deadline, "grandchild {pid_num} still alive");
+            assert!(
+                Instant::now() < deadline,
+                "grandchild {pid_num} still alive"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -612,7 +712,10 @@ async fn tc_47_25_daemon_shutdown_cancels_review_and_cleans_up() {
     let script = write_script(
         bin_dir.path(),
         "sleep-rev",
-        &format!("cd > \"{}\"\r\nping -n 30 127.0.0.1 > nul", cwd_file.display()),
+        &format!(
+            "cd > \"{}\"\r\nping -n 30 127.0.0.1 > nul",
+            cwd_file.display()
+        ),
     );
 
     let plan = plan_for_script(&script, workspace.path(), Duration::from_secs(30));
@@ -623,7 +726,12 @@ async fn tc_47_25_daemon_shutdown_cancels_review_and_cleans_up() {
     let cwd_wait = cwd_file.clone();
     tokio::spawn(async move {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !cwd_wait.is_file() || fs::read_to_string(&cwd_wait).unwrap_or_default().trim().is_empty() {
+        while !cwd_wait.is_file()
+            || fs::read_to_string(&cwd_wait)
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        {
             if Instant::now() >= deadline {
                 break;
             }
@@ -768,7 +876,10 @@ async fn tc_47_26_exactly_one_bounded_parse_retry_with_fresh_sandbox() {
     let to_script = write_script(
         bin_dir.path(),
         "to-rev",
-        &format!("echo 1 >> \"{}\"\r\nping -n 5 127.0.0.1 > nul", to_count.display()),
+        &format!(
+            "echo 1 >> \"{}\"\r\nping -n 5 127.0.0.1 > nul",
+            to_count.display()
+        ),
     );
     assert!(
         plan_for_script(&to_script, workspace.path(), Duration::from_millis(200))

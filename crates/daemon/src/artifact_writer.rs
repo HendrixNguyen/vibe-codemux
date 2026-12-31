@@ -232,7 +232,8 @@ pub fn read_review_inputs(
     ensure_directory(&ticket_dir)?;
 
     let spec = read_regular_artifact_file(&ticket_dir.join("spec.md"))?;
-    let patch = read_regular_artifact_file(&ticket_dir.join(format!("diff-attempt-{attempt}.patch")))?;
+    let patch =
+        read_regular_artifact_file(&ticket_dir.join(format!("diff-attempt-{attempt}.patch")))?;
     Ok(ReviewInputs { spec, patch })
 }
 
@@ -1134,9 +1135,14 @@ mod tests {
     fn tc_47_28_publish_review_verdict_is_safe_and_immutable() {
         let fixture = tempdir().unwrap();
         assert_eq!(
-            super::publish_review_verdict(fixture.path(), "T-47", 1, b"{\"verdict\":\"APPROVE\"}\n")
-                .unwrap()
-                .path,
+            super::publish_review_verdict(
+                fixture.path(),
+                "T-47",
+                1,
+                b"{\"verdict\":\"APPROVE\"}\n"
+            )
+            .unwrap()
+            .path,
             fixture
                 .path()
                 .join(".fleet/artifacts/T-47/review-attempt-1.json")
@@ -1144,10 +1150,7 @@ mod tests {
         let expected = fixture
             .path()
             .join(".fleet/artifacts/T-47/review-attempt-1.json");
-        assert_eq!(
-            fs::read(&expected).unwrap(),
-            b"{\"verdict\":\"APPROVE\"}\n"
-        );
+        assert_eq!(fs::read(&expected).unwrap(), b"{\"verdict\":\"APPROVE\"}\n");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1157,10 +1160,7 @@ mod tests {
 
         let dup = super::publish_review_verdict(fixture.path(), "T-47", 1, b"{}\n").unwrap_err();
         assert_eq!(dup.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(
-            fs::read(&expected).unwrap(),
-            b"{\"verdict\":\"APPROVE\"}\n"
-        );
+        assert_eq!(fs::read(&expected).unwrap(), b"{\"verdict\":\"APPROVE\"}\n");
 
         assert_eq!(
             super::publish_review_verdict(fixture.path(), "T-47", 0, b"{}")
@@ -1263,7 +1263,11 @@ mod tests {
             fs::write(outside_tdir.path().join("spec.md"), b"spec").unwrap();
             fs::write(outside_tdir.path().join("diff-attempt-1.patch"), b"patch").unwrap();
             fs::create_dir_all(sym_dir.path().join(".fleet/artifacts")).unwrap();
-            symlink(outside_tdir.path(), sym_dir.path().join(".fleet/artifacts/T-47")).unwrap();
+            symlink(
+                outside_tdir.path(),
+                sym_dir.path().join(".fleet/artifacts/T-47"),
+            )
+            .unwrap();
             assert_eq!(
                 super::read_review_inputs(sym_dir.path(), "T-47", 1)
                     .unwrap_err()
@@ -1285,7 +1289,9 @@ mod tests {
             },
         )
         .unwrap();
-        let big_patch = big.path().join(".fleet/artifacts/T-47/diff-attempt-1.patch");
+        let big_patch = big
+            .path()
+            .join(".fleet/artifacts/T-47/diff-attempt-1.patch");
         let f = fs::File::create(&big_patch).unwrap();
         f.set_len(32 * 1024 * 1024 + 1).unwrap();
         assert_eq!(

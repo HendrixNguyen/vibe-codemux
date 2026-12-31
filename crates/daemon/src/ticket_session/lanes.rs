@@ -195,7 +195,9 @@ impl Lanes {
         verify_cmd_override: Option<&str>,
         mode: CreateTicketMode,
         goldfish_review: bool,
-        probed_harnesses: Option<&std::collections::BTreeMap<String, core_protocol::ProjectHarness>>,
+        probed_harnesses: Option<
+            &std::collections::BTreeMap<String, core_protocol::ProjectHarness>,
+        >,
     ) -> io::Result<Option<Self>> {
         let config = ProjectConfig::load_with_reader(
             workspace,

@@ -101,15 +101,17 @@ fn decode_and_validate(value: &serde_json::Value) -> Result<GoldfishVerdict, Gol
         return Err(GoldfishParseError::UnknownVerdict(raw_verdict.to_owned()));
     }
 
-    let verdict: GoldfishVerdict =
-        serde_json::from_value(value.clone()).map_err(|e| GoldfishParseError::Malformed(e.to_string()))?;
+    let verdict: GoldfishVerdict = serde_json::from_value(value.clone())
+        .map_err(|e| GoldfishParseError::Malformed(e.to_string()))?;
 
     if verdict.summary.trim().is_empty() {
         return Err(GoldfishParseError::Invalid("summary must be non-empty"));
     }
     for finding in &verdict.findings {
         if finding.file.trim().is_empty() {
-            return Err(GoldfishParseError::Invalid("finding file must be non-empty"));
+            return Err(GoldfishParseError::Invalid(
+                "finding file must be non-empty",
+            ));
         }
         if finding.line == Some(0) {
             return Err(GoldfishParseError::Invalid("finding line must be >= 1"));
@@ -138,7 +140,10 @@ fn verdict_candidates(cleaned: &str) -> Vec<serde_json::Value> {
                 serde_json::Deserializer::from_str(&cleaned[i..]).into_iter::<serde_json::Value>();
             if let Some(Ok(value)) = stream.next() {
                 let consumed = stream.byte_offset();
-                if value.as_object().is_some_and(|obj| obj.contains_key("verdict")) {
+                if value
+                    .as_object()
+                    .is_some_and(|obj| obj.contains_key("verdict"))
+                {
                     candidates.push(value);
                 }
                 i += consumed.max(1);
@@ -281,7 +286,11 @@ mod tests {
 
     #[test]
     fn tc_47_04_extracts_markdown_fenced_json() {
-        for (open, close) in [("```json\r\n", "\r\n```"), ("```\n", "\n```"), ("~~~\n", "\n~~~")] {
+        for (open, close) in [
+            ("```json\r\n", "\r\n```"),
+            ("```\n", "\n```"),
+            ("~~~\n", "\n~~~"),
+        ] {
             let raw = format!(
                 "Here is my review:\r\n{open}{{\"verdict\":\"APPROVE\",\"summary\":\"fenced\"}}{close}\r\nThanks!"
             );
