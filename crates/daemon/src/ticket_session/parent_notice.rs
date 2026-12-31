@@ -423,7 +423,11 @@ mod tests {
         assert!(text.starts_with(NOTICE_PREFIX));
         assert_eq!(text.matches('\r').count(), 1);
         assert!(text.ends_with('\r'));
-        assert!(!text.chars().any(|value| value.is_control() && value != '\r'));
+        assert!(
+            !text
+                .chars()
+                .any(|value| value.is_control() && value != '\r')
+        );
         let json = payload(&notice);
         assert_eq!(json["title"], "Fix parser now");
         assert_eq!(json["branch"], "feat/afm-49 [31m");

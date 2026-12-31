@@ -143,7 +143,10 @@ impl NoticeHarness {
         write_harness_fixtures(
             repo.path(),
             &[
-                ("lead-fixture", fixture_profile("lead-fixture", LEAD_FIXTURE)),
+                (
+                    "lead-fixture",
+                    fixture_profile("lead-fixture", LEAD_FIXTURE),
+                ),
                 (
                     "worker-fixture",
                     fixture_profile("worker-fixture", WORKER_FIXTURE),
@@ -451,7 +454,13 @@ async fn tc_49_08_no_verifier_and_self_parent_emit_no_notice() {
     let parent_id = harness.start_lead(&log_path).await;
 
     let detached_child = harness
-        .create_ticket("No Verifier", "worker-fixture", "noop", Some(&parent_id), None)
+        .create_ticket(
+            "No Verifier",
+            "worker-fixture",
+            "noop",
+            Some(&parent_id),
+            None,
+        )
         .await;
     harness
         .wait_for_lane(&detached_child, |ticket| ticket.detached)

@@ -1309,9 +1309,9 @@ fn normalize_reply(text: &str) -> Result<String, RequestError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_protocol::TicketLane;
     #[cfg(unix)]
     use crate::local_ipc::IpcServer;
+    use core_protocol::TicketLane;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -1928,7 +1928,10 @@ mod tests {
             ControlReply::Ok { ticket_id: None }
         );
         drop(notice_tx);
-        let (session, result) = timeout(Duration::from_secs(10), pump).await.unwrap().unwrap();
+        let (session, result) = timeout(Duration::from_secs(10), pump)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(result.is_ok());
         session.finish().await.unwrap();
     }
@@ -1975,8 +1978,14 @@ mod tests {
             ControlReply::Ok { ticket_id: None }
         );
         drop(notice_tx);
-        let (session, result) = timeout(Duration::from_secs(10), pump).await.unwrap().unwrap();
-        assert!(result.is_ok(), "pump must not stall or fail on dropped notice");
+        let (session, result) = timeout(Duration::from_secs(10), pump)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            result.is_ok(),
+            "pump must not stall or fail on dropped notice"
+        );
         assert_eq!(
             session
                 .write_calls

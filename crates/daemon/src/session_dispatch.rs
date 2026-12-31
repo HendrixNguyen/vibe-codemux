@@ -21,7 +21,8 @@ use crate::{
     project_state::{PreparedSelection, ProjectState},
     ticket_merge::{self, MergeParams},
     ticket_session::{
-        AdmissionSnapshotError, CreateSessionParams, TicketSession, hooks::ManagedHookFilter,
+        AdmissionSnapshotError, CreateSessionParams, TicketSession,
+        hooks::ManagedHookFilter,
         parent_notice::{PARENT_NOTICE_QUEUE, ParentNotice},
     },
     worktree::valid_ticket_id,
