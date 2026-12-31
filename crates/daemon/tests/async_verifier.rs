@@ -2,8 +2,6 @@
 
 #[path = "support/session_fixture.rs"]
 mod session_fixture;
-#[path = "support/verifier_scripts.rs"]
-mod verifier_scripts;
 
 use std::{
     fs,
@@ -13,9 +11,10 @@ use std::{
 use core_protocol::{ClientRequest, ControlReply, CreateTicketMode, TicketLane};
 use daemon::artifact_writer::DiffSnapshotMetadata;
 use session_fixture::{
-    TestSession, TestSessionOptions, git, private_root, verifier_fixture_cmd, wait_for_lane,
+    TestSession, TestSessionOptions, git, private_root, verifier_fixture_cmd,
+    verifier_scripts::{assert_no_survivors, subtree_wait_cmd},
+    wait_for_lane,
 };
-use verifier_scripts::{assert_no_survivors, subtree_wait_cmd};
 
 #[tokio::test]
 async fn tc_45_28_no_verify_cmd_stays_in_review_without_log() {

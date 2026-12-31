@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 #[path = "verifier_scripts.rs"]
-mod verifier_scripts;
+pub mod verifier_scripts;
 
 use std::{
     ffi::{OsStr, OsString},
