@@ -2,6 +2,7 @@
 
 pub mod hooks;
 mod lanes;
+pub(crate) mod parent_notice;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -30,7 +31,7 @@ use state_engine::TerminalViewport;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
-const INPUT_LIMIT: usize = 4096;
+pub(super) const INPUT_LIMIT: usize = 4096;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 const EXIT_DRAIN: Duration = Duration::from_millis(500);
 const REAP_DEADLINE: Duration = Duration::from_secs(4);
@@ -106,6 +107,7 @@ pub struct TicketSession {
     watched_ticket: Option<TaskTicket>,
     watcher: Option<Watcher>,
     updates: Option<watch::Receiver<Option<DiffStats>>>,
+    notices: parent_notice::ParentNoticeInbox,
     _hook_config: Option<hooks::HookConfigGuard>,
     _lead_context: Option<crate::lead_context::LeadContextGuard>,
     #[cfg(test)]
@@ -248,6 +250,14 @@ impl TicketSession {
 
     pub fn ticket_id(&self) -> &str {
         &self.ticket
+    }
+
+    /// Attaches the dispatcher-owned queue carrying child completion notices.
+    pub(crate) fn set_notice_receiver(
+        &mut self,
+        receiver: mpsc::Receiver<parent_notice::ParentNotice>,
+    ) {
+        self.notices.set_receiver(receiver);
     }
 
     pub fn start(
@@ -558,6 +568,7 @@ impl TicketSession {
             Err(error) => Err(error),
         };
         commands.close();
+        self.notices.close();
         if let Some(pending) = self.pending_stop.take() {
             match pending {
                 PendingStop::Scanning(handle) => handle.abort(),
@@ -696,6 +707,16 @@ impl TicketSession {
             if eof && self.exit.is_some() {
                 return Ok(());
             }
+            // Buffered child notices wait for the human: a notice must never
+            // clear an approval prompt or interleave with an operator answer.
+            if !eof
+                && self.exit.is_none()
+                && !self.awaiting_approval()
+                && let Some(notice) = self.notices.pop_pending()
+                && self.deliver_parent_notice(&notice).await
+            {
+                continue;
+            }
             let prompt_deadline = self
                 .lanes
                 .as_ref()
@@ -724,6 +745,15 @@ impl TicketSession {
                         let stats = *self.updates.as_mut().unwrap().borrow_and_update();
                         if let Some(stats) = stats {
                             self.publish_diff(stats, events)?;
+                        }
+                    }
+                }
+                notice = self.notices.recv(), if self.notices.can_recv() && !eof && self.exit.is_none() => {
+                    if let Some(notice) = notice {
+                        if self.awaiting_approval() {
+                            self.notices.push_pending(notice);
+                        } else {
+                            let _ = self.deliver_parent_notice(&notice).await;
                         }
                     }
                 }
@@ -1022,6 +1052,27 @@ impl TicketSession {
         }
     }
 
+    /// Whether a human must resolve the parent's prompt before new input.
+    fn awaiting_approval(&self) -> bool {
+        self.lanes.as_ref().is_some_and(Lanes::awaiting_approval)
+    }
+
+    /// Writes one child notice; a failure is logged and dropped, never retried.
+    async fn deliver_parent_notice(&self, notice: &parent_notice::ParentNotice) -> bool {
+        let bytes = notice.format_pty_bytes();
+        match self.write(&bytes).await {
+            Ok(()) => true,
+            Err(code) => {
+                eprintln!(
+                    "event=parent_notice_delivery_failed ticket={:?} child={:?} code={code:?}",
+                    self.ticket,
+                    notice.child_id(),
+                );
+                false
+            }
+        }
+    }
+
     async fn write(&self, bytes: &[u8]) -> Result<(), RequestError> {
         #[cfg(test)]
         {
@@ -1133,6 +1184,7 @@ impl PreparedSession {
                 watched_ticket: None,
                 watcher: None,
                 updates: None,
+                notices: parent_notice::ParentNoticeInbox::default(),
                 _hook_config: hook_config,
                 _lead_context: lead_context,
                 #[cfg(test)]
@@ -1257,6 +1309,7 @@ fn normalize_reply(text: &str) -> Result<String, RequestError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_protocol::TicketLane;
     #[cfg(unix)]
     use crate::local_ipc::IpcServer;
     #[cfg(unix)]
@@ -1380,6 +1433,7 @@ mod tests {
             watched_ticket: None,
             watcher: None,
             updates: None,
+            notices: parent_notice::ParentNoticeInbox::default(),
             _hook_config: None,
             _lead_context: None,
             fail_after_prefix: std::sync::atomic::AtomicBool::new(true),
@@ -1481,6 +1535,7 @@ mod tests {
             watched_ticket: None,
             watcher: None,
             updates: None,
+            notices: parent_notice::ParentNoticeInbox::default(),
             _hook_config: None,
             _lead_context: None,
             fail_after_prefix: std::sync::atomic::AtomicBool::new(true),
@@ -1690,5 +1745,250 @@ mod tests {
             command_args(&child_codex),
             [OsStr::new("exec"), OsStr::new("fix bug")]
         );
+    }
+
+    #[test]
+    #[ignore = "PTY notice pump fixture"]
+    fn afm49_pump_fixture() {
+        let log_path = PathBuf::from(std::env::var_os("AFM49_PUMP_LOG").expect("AFM49_PUMP_LOG"));
+        parent_notice::read_delimited_lines(&log_path);
+    }
+
+    fn notice_fixture_session(
+        log_path: &Path,
+        fail_after_prefix: bool,
+    ) -> (
+        tempfile::TempDir,
+        crate::local_ipc::IpcServer,
+        TicketSession,
+        mpsc::Sender<parent_notice::ParentNotice>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = parent_notice::test_endpoint(dir.path());
+        let server = crate::local_ipc::IpcServer::bind(endpoint).unwrap();
+        let registry = ViewportRegistry::default();
+        let viewport = registry.register("T-23", 24, 80).unwrap();
+        let (exit_tx, exits) = mpsc::unbounded_channel();
+        let mut command = PtyCommand::new(std::env::current_exe().unwrap());
+        command.args([
+            "--ignored",
+            "--exact",
+            "ticket_session::tests::afm49_pump_fixture",
+            "--nocapture",
+        ]);
+        command.env("AFM49_PUMP_LOG", log_path);
+        let pty = PtySession::spawn("T-23", command, PtySize::default(), exit_tx).unwrap();
+        let (notice_tx, notice_rx) = mpsc::channel(parent_notice::PARENT_NOTICE_QUEUE);
+        let mut session = TicketSession {
+            ticket: "T-23".into(),
+            pty,
+            registry,
+            viewport,
+            exits,
+            exit: None,
+            reaped: Arc::default(),
+            fail_reap: false,
+            lanes: Some(Lanes::fixture()),
+            pending_stop: None,
+            watched_ticket: None,
+            watcher: None,
+            updates: None,
+            notices: parent_notice::ParentNoticeInbox::default(),
+            _hook_config: None,
+            _lead_context: None,
+            fail_after_prefix: std::sync::atomic::AtomicBool::new(fail_after_prefix),
+            write_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        session.set_notice_receiver(notice_rx);
+        (dir, server, session, notice_tx)
+    }
+
+    fn test_notice(child_id: &str, lane: TicketLane) -> parent_notice::ParentNotice {
+        let ticket = parent_notice::test_ticket(child_id, Some("T-23"), lane);
+        parent_notice::ParentNotice::from_ticket(&ticket).unwrap()
+    }
+
+    async fn send_command(
+        tx: &mpsc::Sender<RoutedRequest>,
+        request: ClientRequest,
+    ) -> ControlReply {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        tx.send(RoutedRequest { request, reply }).await.unwrap();
+        timeout(Duration::from_secs(10), rx).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn tc_49_04_pump_delivers_working_and_buffers_needs_you_fifo() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let log_path = log_dir.path().join("notices.log");
+        let (_dir, server, mut session, notice_tx) = notice_fixture_session(&log_path, false);
+        let events = server.publisher();
+        parent_notice::wait_for_path(&log_path.with_extension("ready")).await;
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let pump_events = events.clone();
+        let pump = tokio::spawn(async move {
+            let result = session.pump(&mut cmd_rx, &pump_events).await;
+            (session, result)
+        });
+
+        notice_tx
+            .send(test_notice("T-work", TicketLane::ReadyToMerge))
+            .await
+            .unwrap();
+        let lines = parent_notice::read_log_lines(&log_path, 1).await;
+        let first = parent_notice::parse_notice(&lines[0]);
+        assert_eq!(first["child_id"], "T-work");
+        assert_eq!(first["status"], "ReadyToMerge");
+        assert_eq!(first["verification"], "passed");
+
+        assert_eq!(
+            send_command(
+                &cmd_tx,
+                ClientRequest::HookNotify {
+                    ticket_id: "T-23".into(),
+                    hook: HookEvent::Notification {
+                        permission_reason: Some("Allow edit?".into()),
+                    },
+                },
+            )
+            .await,
+            ControlReply::Ok { ticket_id: None }
+        );
+        let prompt_id = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some((ticket, _)) = events.ticket_record("T-23")
+                    && let TicketLane::NeedsYou {
+                        prompt_id: Some(prompt_id),
+                        ..
+                    } = ticket.lane
+                {
+                    return prompt_id;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        notice_tx
+            .send(test_notice("T-q1", TicketLane::ReadyToMerge))
+            .await
+            .unwrap();
+        notice_tx
+            .send(test_notice(
+                "T-q2",
+                TicketLane::Failed {
+                    error: "boom".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            parent_notice::current_log_lines(&log_path).len(),
+            1,
+            "notices must not be written to PTY while NeedsYou is active"
+        );
+        assert!(matches!(
+            events.ticket_record("T-23").map(|(ticket, _)| ticket.lane),
+            Some(TicketLane::NeedsYou { .. })
+        ));
+
+        assert_eq!(
+            send_command(
+                &cmd_tx,
+                ClientRequest::TriageAction {
+                    ticket_id: "T-23".into(),
+                    action: TriageAction::DismissHookPrompt(prompt_id),
+                },
+            )
+            .await,
+            ControlReply::Ok { ticket_id: None }
+        );
+        let lines = parent_notice::read_log_lines(&log_path, 3).await;
+        assert_eq!(lines.len(), 3);
+        let second = parent_notice::parse_notice(&lines[1]);
+        let third = parent_notice::parse_notice(&lines[2]);
+        assert_eq!(second["child_id"], "T-q1");
+        assert_eq!(second["status"], "ReadyToMerge");
+        assert_eq!(third["child_id"], "T-q2");
+        assert_eq!(third["status"], "Failed");
+        assert_eq!(third["error"], "boom");
+
+        assert_eq!(
+            send_command(
+                &cmd_tx,
+                ClientRequest::TriageAction {
+                    ticket_id: "T-23".into(),
+                    action: TriageAction::AbortTicket,
+                },
+            )
+            .await,
+            ControlReply::Ok { ticket_id: None }
+        );
+        drop(notice_tx);
+        let (session, result) = timeout(Duration::from_secs(10), pump).await.unwrap().unwrap();
+        assert!(result.is_ok());
+        session.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tc_49_05_pump_drops_failed_notice_write_and_exits_cleanly() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let log_path = log_dir.path().join("notices.log");
+        let (_dir, server, mut session, notice_tx) = notice_fixture_session(&log_path, true);
+        let events = server.publisher();
+        parent_notice::wait_for_path(&log_path.with_extension("ready")).await;
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let pump_events = events.clone();
+        let pump = tokio::spawn(async move {
+            let result = session.pump(&mut cmd_rx, &pump_events).await;
+            (session, result)
+        });
+
+        notice_tx
+            .send(test_notice("T-fail-1", TicketLane::ReadyToMerge))
+            .await
+            .unwrap();
+        notice_tx
+            .send(test_notice(
+                "T-fail-2",
+                TicketLane::Failed {
+                    error: "boom".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            send_command(
+                &cmd_tx,
+                ClientRequest::TriageAction {
+                    ticket_id: "T-23".into(),
+                    action: TriageAction::AbortTicket,
+                },
+            )
+            .await,
+            ControlReply::Ok { ticket_id: None }
+        );
+        drop(notice_tx);
+        let (session, result) = timeout(Duration::from_secs(10), pump).await.unwrap().unwrap();
+        assert!(result.is_ok(), "pump must not stall or fail on dropped notice");
+        assert_eq!(
+            session
+                .write_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "each failed notice is attempted once and never retried"
+        );
+        let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            !text.contains(parent_notice::NOTICE_PREFIX),
+            "partial 1-byte failure must not deliver a complete notice"
+        );
+        session.finish().await.unwrap();
     }
 }

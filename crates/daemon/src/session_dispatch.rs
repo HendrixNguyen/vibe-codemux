@@ -22,6 +22,7 @@ use crate::{
     ticket_merge::{self, MergeParams},
     ticket_session::{
         AdmissionSnapshotError, CreateSessionParams, TicketSession, hooks::ManagedHookFilter,
+        parent_notice::{PARENT_NOTICE_QUEUE, ParentNotice},
     },
     worktree::valid_ticket_id,
     worktree_cleanup::{self, CleanupConfirmation, InspectParams, Inspection},
@@ -148,6 +149,7 @@ type Receipt = ([u8; 32], Option<ControlReply>);
 
 struct WorkerHandle {
     route: mpsc::Sender<RoutedRequest>,
+    notices: mpsc::Sender<ParentNotice>,
     cancel: Option<oneshot::Sender<()>>,
     hook_filter: Option<ManagedHookFilter>,
     reaped: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1226,20 +1228,53 @@ impl Dispatcher {
         } else {
             self.events.detach_ticket(&id)?;
         }
-        self.events.complete_ticket(&id)
+        self.events.complete_ticket(&id)?;
+        if !shutting_down && !*self.stop.borrow() {
+            self.notify_parent(&id);
+        }
+        Ok(())
     }
 
-    fn add_worker(&mut self, session: TicketSession) {
+    /// Pushes the finished child's summary into its parent's PTY queue.
+    /// Never blocks: a missing, full, or closing parent queue drops the notice.
+    fn notify_parent(&self, child_id: &str) {
+        let Some((ticket, _)) = self.events.ticket_record(child_id) else {
+            return;
+        };
+        let Some(parent_id) = ticket.parent_id.as_deref() else {
+            return;
+        };
+        if parent_id == ticket.id || self.pending_removals.contains_key(parent_id) {
+            return;
+        }
+        let Some(notice) = ParentNotice::from_ticket(&ticket) else {
+            return;
+        };
+        let Some(parent) = self.routes.get(parent_id) else {
+            return;
+        };
+        if let Err(error) = parent.notices.try_send(notice) {
+            eprintln!(
+                "event=parent_notice_dropped parent={parent_id:?} child={child_id:?} reason={:?}",
+                error.to_string(),
+            );
+        }
+    }
+
+    fn add_worker(&mut self, mut session: TicketSession) {
         let id = session.ticket_id().to_owned();
         if let Some(reg) = session.diff_registration() {
             self.diff_registrations.insert(id.clone(), reg);
         }
         let (sender, receiver) = mpsc::channel(8);
+        let (notices, notice_queue) = mpsc::channel(PARENT_NOTICE_QUEUE);
+        session.set_notice_receiver(notice_queue);
         let (cancel, cancelled) = oneshot::channel();
         self.routes.insert(
             id.clone(),
             WorkerHandle {
                 route: sender,
+                notices,
                 cancel: Some(cancel),
                 hook_filter: session.hook_filter(),
                 reaped: session.reap_confirmation(),
@@ -1747,5 +1782,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod parent_notice_tests;
 #[cfg(test)]
 mod project_tests;

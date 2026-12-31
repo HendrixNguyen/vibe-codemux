@@ -13,9 +13,9 @@ use tokio::{sync::oneshot, time::timeout};
 use super::*;
 use crate::{auth_probe::AuthProbe, local_ipc::IpcServer, vendor_profiles};
 
-const DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const DEADLINE: Duration = Duration::from_secs(10);
 
-fn route(
+pub(super) fn route(
     queue: &mpsc::Sender<RoutedRequest>,
     request: ClientRequest,
 ) -> oneshot::Receiver<ControlReply> {
@@ -24,7 +24,7 @@ fn route(
     response
 }
 
-async fn reply(response: oneshot::Receiver<ControlReply>) -> ControlReply {
+pub(super) async fn reply(response: oneshot::Receiver<ControlReply>) -> ControlReply {
     timeout(DEADLINE, response).await.unwrap().unwrap()
 }
 
@@ -34,22 +34,8 @@ fn held_project_switch_worker() {
     std::thread::sleep(DEADLINE * 2);
 }
 
-fn private_endpoint(root: &Path) -> OsString {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        root.join("ipc.sock").into_os_string()
-    }
-    #[cfg(windows)]
-    {
-        format!(
-            r"\\.\pipe\afm102-{}-{}",
-            std::process::id(),
-            root.file_name().unwrap().to_string_lossy(),
-        )
-        .into()
-    }
+pub(super) fn private_endpoint(root: &Path) -> OsString {
+    crate::ticket_session::parent_notice::test_endpoint(root)
 }
 
 async fn connect(endpoint: &OsStr) -> BufReader<TestClient> {
@@ -132,14 +118,19 @@ async fn wait_for_client_count(events: &EventPublisher, expected: usize) {
     .unwrap();
 }
 
-fn harness_profile(id: &str, binary: &Path, interactive: &str, headless: &str) -> String {
+pub(super) fn harness_profile(
+    id: &str,
+    binary: &Path,
+    interactive: &str,
+    headless: &str,
+) -> String {
     format!(
         "[harnesses.{id}]\nbinary = {}\ninteractive_args = {interactive}\nheadless_args = {headless}\nstrengths = []\ncost_tier = 'low'\n",
         json!(binary),
     )
 }
 
-fn write_harness_fixtures(workspace: &Path, overrides: &[(&str, String)]) {
+pub(super) fn write_harness_fixtures(workspace: &Path, overrides: &[(&str, String)]) {
     let fleet = workspace.join(".fleet");
     std::fs::create_dir_all(&fleet).unwrap();
     let excluded: Vec<_> = overrides.iter().map(|(id, _)| *id).collect();
@@ -873,7 +864,7 @@ async fn exercise_auth_deadline(stage: DelayedProbeStage, blocked: std::sync::mp
     fixture.finish().await;
 }
 
-fn commit_worker_repo(repo_path: &Path) -> git2::Repository {
+pub(super) fn commit_worker_repo(repo_path: &Path) -> git2::Repository {
     let repo = git2::Repository::init(repo_path).unwrap();
     repo.set_head("refs/heads/main").unwrap();
     let mut index = repo.index().unwrap();

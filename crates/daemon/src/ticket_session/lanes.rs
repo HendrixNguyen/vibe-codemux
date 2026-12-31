@@ -115,7 +115,7 @@ impl StopPublishPlan {
 }
 
 impl Lanes {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn fixture() -> Self {
         let ticket = initial_ticket("T-23", "fixture", "ticket".into(), "T-23", None);
         let lifecycle = Lifecycle::from_state(ticket.lane.clone(), 0);
