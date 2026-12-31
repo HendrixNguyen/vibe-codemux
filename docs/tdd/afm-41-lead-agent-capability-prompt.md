@@ -23,6 +23,7 @@
   1. `.fleet/LEAD_CONTEXT.md` materialized in Lead worktrees only.
   2. `FLEET_LEAD_CONTEXT_PATH=.fleet/LEAD_CONTEXT.md` and `FLEET_LEAD_SYSTEM_PROMPT` set on Lead sessions and explicitly `env_remove`d on Child sessions.
   3. `--append-system-prompt` appended for `claude-code` Lead sessions when `template_args` before `--` does not already specify a `--system-prompt*` or `--append-system-prompt*` flag.
+- **Child Completion Notifications:** When a child ticket (`parent_id.is_some()`) finishes in `ReadyToMerge` or `Failed`, the daemon automatically pushes a structured `[fleet-notice]` summary into the live parent Lead Agent's PTY (buffering FIFO while the parent is in `NeedsYou`; see `afm-49-parent-lead-notification.md`).
 - **Unmodified Invariants:** `CreateSessionParams`, `interactive_args`, `{prompt}`, `FLEET_CREATE_PROMPT`, and `spec.md` remain untouched.
 
 ## 4. Verification & AC-1 Evidence
