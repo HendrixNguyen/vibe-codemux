@@ -19,6 +19,10 @@ pub struct ProjectConfig {
     pub max_concurrent_workers: u32,
     /// Seconds before `verify_cmd` and its subtree are killed. The daemon rejects 0.
     pub verify_timeout_secs: u64,
+    /// Run a zero-context Goldfish reviewer after `verify_cmd` passes.
+    pub goldfish_review: bool,
+    /// Optional explicit reviewer harness override (defaults to a different ready harness).
+    pub reviewer_harness: Option<String>,
 }
 
 impl Default for ProjectConfig {
@@ -30,6 +34,8 @@ impl Default for ProjectConfig {
             max_depth: 1,
             max_concurrent_workers: 5,
             verify_timeout_secs: 300,
+            goldfish_review: false,
+            reviewer_harness: None,
         }
     }
 }

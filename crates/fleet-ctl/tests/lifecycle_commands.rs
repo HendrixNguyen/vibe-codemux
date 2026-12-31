@@ -352,6 +352,7 @@ fn tc_39_11_spawn_flags_and_prompt_file_validation() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: Some("cargo test --locked".into()),
+            goldfish_review: false,
         }
     );
 
@@ -710,4 +711,97 @@ fn tc_39_14_help_lists_all_commands() {
             assert!(String::from_utf8_lossy(&sub.stdout).contains(cmd));
         }
     }
+}
+
+#[test]
+fn tc_47_12_spawn_goldfish_review_flag() {
+    let server = MockServer::start(2, |_| ControlReply::Ok {
+        ticket_id: Some("T-47".into()),
+    });
+
+    let help = run_str(server.endpoint(), &[], &["spawn", "--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--goldfish-review"));
+
+    let with_flag = run_str(
+        server.endpoint(),
+        &[],
+        &[
+            "spawn",
+            "--harness",
+            "codex",
+            "--title",
+            "Goldfish",
+            "--goldfish-review",
+            "--json",
+        ],
+    );
+    assert!(
+        with_flag.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&with_flag.stderr)
+    );
+    let out_with: Value = serde_json::from_slice(&with_flag.stdout).unwrap();
+    assert_eq!(out_with["goldfish_review"], true);
+
+    let without_flag = run_str(
+        server.endpoint(),
+        &[],
+        &[
+            "spawn",
+            "--harness",
+            "codex",
+            "--title",
+            "No goldfish",
+            "--json",
+        ],
+    );
+    assert!(without_flag.status.success());
+    let out_without: Value = serde_json::from_slice(&without_flag.stdout).unwrap();
+    assert!(out_without.get("goldfish_review").is_none());
+
+    for bad_args in [
+        vec![
+            "spawn",
+            "--harness",
+            "codex",
+            "--title",
+            "Dup",
+            "--goldfish-review",
+            "--goldfish-review",
+            "--json",
+        ],
+        vec![
+            "spawn",
+            "--harness",
+            "codex",
+            "--title",
+            "Val",
+            "--goldfish-review=true",
+            "--json",
+        ],
+    ] {
+        let bad = run_str(server.endpoint(), &[], &bad_args);
+        assert!(!bad.status.success());
+        assert!(bad.stdout.is_empty());
+        let err: Value = serde_json::from_slice(&bad.stderr).unwrap();
+        assert_eq!(err["error"], "invalid_args");
+    }
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(matches!(
+        &reqs[0],
+        ClientRequest::CreateTicket {
+            goldfish_review: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &reqs[1],
+        ClientRequest::CreateTicket {
+            goldfish_review: false,
+            ..
+        }
+    ));
 }

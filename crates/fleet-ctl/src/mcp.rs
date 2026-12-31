@@ -284,6 +284,10 @@ fn handle_tools_list(id: Value, params: Option<Value>) -> Value {
                             "parent_id": {
                                 "type": "string",
                                 "description": "Optional explicit parent ticket ID; overrides $FLEET_TICKET_ID."
+                            },
+                            "goldfish_review": {
+                                "type": "boolean",
+                                "description": "Run a zero-context Goldfish reviewer after verify_cmd passes."
                             }
                         },
                         "required": ["harness", "title"],
@@ -404,6 +408,8 @@ struct SpawnWorkerArgs {
     base_branch: Option<String>,
     mode: Option<ToolMode>,
     parent_id: Option<String>,
+    #[serde(default)]
+    goldfish_review: bool,
 }
 
 #[derive(Deserialize)]
@@ -508,6 +514,7 @@ fn handle_tools_call(
                     .map(Into::into)
                     .unwrap_or(CreateTicketMode::Interactive),
                 parent_id: args.parent_id,
+                goldfish_review: args.goldfish_review,
             };
             let res = runtime.block_on(commands::exec_spawn(
                 endpoint,

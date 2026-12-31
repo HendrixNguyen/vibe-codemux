@@ -775,6 +775,7 @@ impl SessionFixture {
                 root: Some(root.path()),
                 parent_id: None,
                 verify_cmd: None,
+                goldfish_review: false,
             },
             (viewport.registry(), &publisher, &endpoint),
         )

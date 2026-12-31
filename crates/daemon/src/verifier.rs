@@ -143,6 +143,7 @@ pub(crate) struct PostCheck {
 pub(crate) struct VerifyReport {
     pub outcome: VerifyOutcome,
     pub post: Option<PostCheck>,
+    pub review_rejection: Option<String>,
 }
 
 pub(crate) async fn run(req: VerifyRequest, cancel: impl Future<Output = ()>) -> VerifyOutcome {

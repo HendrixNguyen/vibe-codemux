@@ -1001,6 +1001,7 @@ async fn start_worker(running: &Running) -> (String, ProvisionedWorktree) {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: None,
+            goldfish_review: false,
         })
         .await;
     let ControlReply::Ok {
@@ -1588,6 +1589,7 @@ wait
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: None,
+            goldfish_review: false,
         })
         .await;
     let ControlReply::Ok {

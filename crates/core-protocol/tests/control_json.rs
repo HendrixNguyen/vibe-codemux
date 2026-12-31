@@ -48,6 +48,7 @@ fn create_ticket_preserves_parent_and_accepts_a_root_ticket() {
                 client_request_key: None,
                 expected_project_revision: None,
                 verify_cmd: None,
+                goldfish_review: false,
             },
             wire.clone(),
         );
@@ -768,6 +769,7 @@ fn tc_39_01_create_ticket_verify_cmd_and_triage_actions() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: None,
+            goldfish_review: false,
         }
     );
     assert_eq!(
@@ -786,6 +788,7 @@ fn tc_39_01_create_ticket_verify_cmd_and_triage_actions() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: Some("cargo test --locked".into()),
+            goldfish_review: false,
         },
         json!({
             "protocol_version": 1,
@@ -838,4 +841,42 @@ fn tc_39_01_create_ticket_verify_cmd_and_triage_actions() {
             "action": {"type": "abort_ticket"}
         }),
     );
+}
+
+#[test]
+fn tc_47_11_create_ticket_goldfish_review_is_wire_v1_compatible() {
+    let legacy_wire = json!({
+        "protocol_version": 1,
+        "request": "create_ticket",
+        "title": "Review me",
+        "harness_id": "codex",
+        "base_branch": "main",
+        "prompt": "Do work."
+    });
+    let decoded: ControlMessage<ClientRequest> = serde_json::from_value(legacy_wire.clone()).unwrap();
+    assert!(matches!(
+        decoded.payload,
+        ClientRequest::CreateTicket {
+            goldfish_review: false,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy_wire);
+
+    let mut enabled_wire = legacy_wire.clone();
+    enabled_wire["goldfish_review"] = json!(true);
+    let enabled: ControlMessage<ClientRequest> =
+        serde_json::from_value(enabled_wire.clone()).unwrap();
+    assert!(matches!(
+        enabled.payload,
+        ClientRequest::CreateTicket {
+            goldfish_review: true,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(&enabled).unwrap(), enabled_wire);
+
+    let mut bad_wire = legacy_wire;
+    bad_wire["goldfish_review"] = json!("yes");
+    assert!(serde_json::from_value::<ControlMessage<ClientRequest>>(bad_wire).is_err());
 }

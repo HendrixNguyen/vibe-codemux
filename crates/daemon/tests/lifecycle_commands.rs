@@ -356,6 +356,7 @@ async fn tc_39_03_parent_id_and_default_base_branch_propagation() {
                 client_request_key: None,
                 expected_project_revision: None,
                 verify_cmd: None,
+                goldfish_review: false,
             })
             .await;
         assert_eq!(
@@ -379,6 +380,7 @@ async fn tc_39_03_parent_id_and_default_base_branch_propagation() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: None,
+            goldfish_review: false,
         })
         .await;
     let ControlReply::Ok {
@@ -443,6 +445,7 @@ async fn tc_39_04_verify_cmd_override_no_shell_expansion_and_lanes() {
                 client_request_key: None,
                 expected_project_revision: None,
                 verify_cmd: Some("echo \"unterminated".into()),
+                goldfish_review: false,
             })
             .await;
         assert_eq!(
@@ -471,6 +474,7 @@ async fn tc_39_04_verify_cmd_override_no_shell_expansion_and_lanes() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: Some(pass_cmd),
+            goldfish_review: false,
         })
         .await;
     let ControlReply::Ok {
@@ -507,6 +511,7 @@ async fn tc_39_04_verify_cmd_override_no_shell_expansion_and_lanes() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: Some(fail_cmd),
+            goldfish_review: false,
         })
         .await;
     let ControlReply::Ok {
@@ -541,6 +546,7 @@ async fn tc_39_05_send_reply_on_working_ticket_and_validation() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: None,
+            goldfish_review: false,
         })
         .await;
     let ControlReply::Ok {
@@ -635,6 +641,7 @@ async fn tc_39_06_send_reply_on_needs_you_and_not_found() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: Some(verifier_cmd_str(&[])),
+            goldfish_review: false,
         })
         .await;
     let ControlReply::Ok {
@@ -707,6 +714,7 @@ async fn tc_39_07_trigger_merge_happy_path_and_alternate_head() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: Some(verify_cmd.clone()),
+            goldfish_review: false,
         })
         .await;
     let ControlReply::Ok {
@@ -762,6 +770,7 @@ async fn tc_39_07_trigger_merge_happy_path_and_alternate_head() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: Some(verify_cmd),
+            goldfish_review: false,
         })
         .await;
     let ControlReply::Ok {
@@ -845,6 +854,7 @@ async fn tc_39_08_trigger_merge_safety_refusals() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: None,
+            goldfish_review: false,
         })
         .await
     else {
@@ -882,6 +892,7 @@ async fn tc_39_08_trigger_merge_safety_refusals() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: Some(verify_cmd),
+            goldfish_review: false,
         })
         .await
     else {
@@ -982,6 +993,7 @@ async fn tc_39_09_abort_ticket_reaps_pty_and_returns_not_found_after_exit() {
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: None,
+            goldfish_review: false,
         })
         .await
     else {

@@ -187,6 +187,7 @@ fn create_request(
         client_request_key: None,
         expected_project_revision: None,
         verify_cmd: verify_cmd.map(str::to_owned),
+        goldfish_review: false,
     }
 }
 

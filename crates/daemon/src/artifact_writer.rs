@@ -177,6 +177,91 @@ pub struct PublishedDiffSnapshot {
     pub cleanup_warnings: Vec<CleanupWarning>,
 }
 
+const MAX_REVIEW_INPUT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Verified review input files read from `<artifact_root>/.fleet/artifacts/<ticket-id>/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewInputs {
+    pub spec: Vec<u8>,
+    pub patch: Vec<u8>,
+}
+
+/// Publishes `<artifact_root>/.fleet/artifacts/<ticket-id>/review-attempt-<n>.json`.
+///
+/// Uses `0o600` temp file + fsync + `hard_link` publish, never overwrites an existing
+/// review artifact, and rejects symlinks/reparse points on every path component.
+pub fn publish_review_verdict(
+    artifact_root: &Path,
+    ticket_id: &str,
+    attempt: u8,
+    json: &[u8],
+) -> io::Result<PublishedSpec> {
+    validate_ticket_id(ticket_id)?;
+    if attempt == 0 {
+        return Err(invalid("review attempt must be >= 1"));
+    }
+    let ticket = ensure_ticket_directory(artifact_root, ticket_id)?;
+    publish_bytes_with_cleanup(
+        &ticket,
+        &format!("review-attempt-{attempt}.json"),
+        ".review-json",
+        json,
+        |path| fs::remove_file(path),
+    )
+}
+
+/// Reads `spec.md` and `diff-attempt-<n>.patch` without creating directories.
+///
+/// Rejects symlinks/reparse points on every path component and fails with
+/// `InvalidData` if either file exceeds 32 MiB.
+pub fn read_review_inputs(
+    artifact_root: &Path,
+    ticket_id: &str,
+    attempt: u8,
+) -> io::Result<ReviewInputs> {
+    validate_ticket_id(ticket_id)?;
+    if attempt == 0 {
+        return Err(invalid("review attempt must be >= 1"));
+    }
+    ensure_directory(artifact_root)?;
+    let fleet = artifact_root.join(".fleet");
+    ensure_directory(&fleet)?;
+    let artifacts = fleet.join("artifacts");
+    ensure_directory(&artifacts)?;
+    let ticket_dir = artifacts.join(ticket_id);
+    ensure_directory(&ticket_dir)?;
+
+    let spec = read_regular_artifact_file(&ticket_dir.join("spec.md"))?;
+    let patch = read_regular_artifact_file(&ticket_dir.join(format!("diff-attempt-{attempt}.patch")))?;
+    Ok(ReviewInputs { spec, patch })
+}
+
+fn read_regular_artifact_file(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let metadata = fs::symlink_metadata(path)?;
+    if is_link_or_reparse(&metadata) || !metadata.is_file() {
+        return Err(invalid("review input must be an ordinary regular file"));
+    }
+    if metadata.len() > MAX_REVIEW_INPUT_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "review input exceeds 32 MiB limit",
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(metadata.len() as usize);
+    file.take((MAX_REVIEW_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_REVIEW_INPUT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "review input exceeds 32 MiB limit",
+        ));
+    }
+    Ok(buf)
+}
+
 /// Publishes one complete, previously absent `spec.md` below `artifact_root`.
 ///
 /// `artifact_root` is a trusted, daemon-selected root outside the tracked
@@ -1044,5 +1129,170 @@ mod tests {
                 Some(std::io::ErrorKind::InvalidInput)
             );
         }
+    }
+    #[test]
+    fn tc_47_28_publish_review_verdict_is_safe_and_immutable() {
+        let fixture = tempdir().unwrap();
+        assert_eq!(
+            super::publish_review_verdict(fixture.path(), "T-47", 1, b"{\"verdict\":\"APPROVE\"}\n")
+                .unwrap()
+                .path,
+            fixture
+                .path()
+                .join(".fleet/artifacts/T-47/review-attempt-1.json")
+        );
+        let expected = fixture
+            .path()
+            .join(".fleet/artifacts/T-47/review-attempt-1.json");
+        assert_eq!(
+            fs::read(&expected).unwrap(),
+            b"{\"verdict\":\"APPROVE\"}\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&expected).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let dup = super::publish_review_verdict(fixture.path(), "T-47", 1, b"{}\n").unwrap_err();
+        assert_eq!(dup.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&expected).unwrap(),
+            b"{\"verdict\":\"APPROVE\"}\n"
+        );
+
+        assert_eq!(
+            super::publish_review_verdict(fixture.path(), "T-47", 0, b"{}")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            super::publish_review_verdict(fixture.path(), "../T-47", 1, b"{}")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_root = tempdir().unwrap();
+            let outside = tempdir().unwrap();
+            fs::create_dir(sym_root.path().join(".fleet")).unwrap();
+            symlink(outside.path(), sym_root.path().join(".fleet/artifacts")).unwrap();
+            assert_eq!(
+                super::publish_review_verdict(sym_root.path(), "T-47", 1, b"{}")
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert!(!outside.path().join("T-47/review-attempt-1.json").exists());
+        }
+    }
+
+    #[test]
+    fn tc_47_29_read_review_inputs_rejects_links_missing_and_oversized() {
+        let fixture = tempdir().unwrap();
+        assert_eq!(
+            super::read_review_inputs(fixture.path(), "T-47", 1)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(!fixture.path().join(".fleet").exists());
+
+        publish_spec(
+            fixture.path(),
+            &ArtifactSpec {
+                ticket_id: "T-47",
+                prompt: "Spec body",
+                harness_id: "codex",
+                base_branch: "main",
+                constraints: "None",
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            super::read_review_inputs(fixture.path(), "T-47", 1)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        publish_diff_snapshot(fixture.path(), "T-47", b"diff --git", &sample_metadata(1)).unwrap();
+        let inputs = super::read_review_inputs(fixture.path(), "T-47", 1).unwrap();
+        assert!(String::from_utf8_lossy(&inputs.spec).contains("Spec body"));
+        assert_eq!(inputs.patch, b"diff --git");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym = tempdir().unwrap();
+            let outside = tempdir().unwrap();
+            let secret = outside.path().join("secret.txt");
+            fs::write(&secret, b"secret").unwrap();
+            let tdir = sym.path().join(".fleet/artifacts/T-47");
+            fs::create_dir_all(&tdir).unwrap();
+            symlink(&secret, tdir.join("spec.md")).unwrap();
+            fs::write(tdir.join("diff-attempt-1.patch"), b"patch").unwrap();
+            assert_eq!(
+                super::read_review_inputs(sym.path(), "T-47", 1)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+
+            // Symlinked patch file
+            let sym_patch = tempdir().unwrap();
+            let tdir2 = sym_patch.path().join(".fleet/artifacts/T-47");
+            fs::create_dir_all(&tdir2).unwrap();
+            fs::write(tdir2.join("spec.md"), b"spec").unwrap();
+            symlink(&secret, tdir2.join("diff-attempt-1.patch")).unwrap();
+            assert_eq!(
+                super::read_review_inputs(sym_patch.path(), "T-47", 1)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+
+            // Symlinked ticket directory
+            let sym_dir = tempdir().unwrap();
+            let outside_tdir = tempdir().unwrap();
+            fs::write(outside_tdir.path().join("spec.md"), b"spec").unwrap();
+            fs::write(outside_tdir.path().join("diff-attempt-1.patch"), b"patch").unwrap();
+            fs::create_dir_all(sym_dir.path().join(".fleet/artifacts")).unwrap();
+            symlink(outside_tdir.path(), sym_dir.path().join(".fleet/artifacts/T-47")).unwrap();
+            assert_eq!(
+                super::read_review_inputs(sym_dir.path(), "T-47", 1)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+
+        // Oversized > 32 MiB
+        let big = tempdir().unwrap();
+        publish_spec(
+            big.path(),
+            &ArtifactSpec {
+                ticket_id: "T-47",
+                prompt: "Spec",
+                harness_id: "codex",
+                base_branch: "main",
+                constraints: "None",
+            },
+        )
+        .unwrap();
+        let big_patch = big.path().join(".fleet/artifacts/T-47/diff-attempt-1.patch");
+        let f = fs::File::create(&big_patch).unwrap();
+        f.set_len(32 * 1024 * 1024 + 1).unwrap();
+        assert_eq!(
+            super::read_review_inputs(big.path(), "T-47", 1)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 }

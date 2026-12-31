@@ -11,6 +11,8 @@ pub mod auth_terminal;
 pub mod dependency_reuse;
 pub mod diff_watcher;
 #[cfg(any(unix, windows))]
+mod goldfish_review;
+#[cfg(any(unix, windows))]
 pub mod lead_context;
 mod lifecycle;
 #[cfg(any(unix, windows))]

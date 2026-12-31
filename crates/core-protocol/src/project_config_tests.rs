@@ -129,6 +129,29 @@ max_concurrent_workers = 3
     ] {
         let bad = tempfile::tempdir().unwrap();
         write_config(bad.path(), &format!("{invalid}\n"));
+fn tc_47_10_project_config_goldfish_fields_default_and_reject_typos() {
+    let defaults = ProjectConfig::default();
+    assert!(!defaults.goldfish_review);
+    assert_eq!(defaults.reviewer_harness, None);
+
+    let repo = tempfile::tempdir().unwrap();
+    write_config(
+        repo.path(),
+        "goldfish_review = true\nreviewer_harness = \"codex\"\n",
+    );
+    let loaded = ProjectConfig::load(repo.path()).unwrap();
+    assert!(loaded.goldfish_review);
+    assert_eq!(loaded.reviewer_harness.as_deref(), Some("codex"));
+
+    let omitted = tempfile::tempdir().unwrap();
+    write_config(omitted.path(), "base_branch = \"main\"\n");
+    let loaded_omitted = ProjectConfig::load(omitted.path()).unwrap();
+    assert!(!loaded_omitted.goldfish_review);
+    assert_eq!(loaded_omitted.reviewer_harness, None);
+
+    for invalid in ["goldfish_reveiw = true", "reviewer_harness = 3"] {
+        let bad = tempfile::tempdir().unwrap();
+        write_config(bad.path(), invalid);
         assert!(matches!(
             ProjectConfig::load(bad.path()),
             Err(ProjectConfigError::Toml { .. })

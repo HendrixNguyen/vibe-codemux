@@ -73,6 +73,7 @@ pub struct CreateSessionParams<'a> {
     pub root: Option<&'a Path>,
     pub parent_id: Option<&'a str>,
     pub verify_cmd: Option<&'a str>,
+    pub goldfish_review: bool,
 }
 
 enum PendingStop {
@@ -145,6 +146,7 @@ impl TicketSession {
             root,
             parent_id,
             verify_cmd,
+            goldfish_review,
         } = params;
         let is_lead = parent_id.is_none();
         let admission = project.provision_and_start(
@@ -167,6 +169,7 @@ impl TicketSession {
                     mode,
                     verify_cmd,
                     is_lead,
+                    goldfish_review,
                     probed_harnesses,
                 )?;
                 // Attach and scan before launching: a registration failure is still
@@ -288,6 +291,7 @@ impl TicketSession {
             None,
             CreateTicketMode::Interactive,
             None,
+            false,
             false,
             None,
         )?
@@ -447,6 +451,7 @@ impl TicketSession {
             CreateTicketMode::Interactive,
             None,
             ticket.parent_id.is_none(),
+            false,
             probed_harnesses,
         )
         .map_err(|_| RequestError::SessionIo)?;
@@ -935,6 +940,7 @@ impl TicketSession {
                                         elapsed: std::time::Duration::ZERO,
                                     },
                                     post: None,
+                                    review_rejection: None,
                                 };
                                 lanes.finish_verification(report, events)?;
                             }
@@ -1177,6 +1183,7 @@ impl PreparedSession {
         mode: CreateTicketMode,
         verify_cmd: Option<&str>,
         is_lead: bool,
+        goldfish_review: bool,
         probed_harnesses: Option<&BTreeMap<String, ProjectHarness>>,
     ) -> io::Result<Self> {
         let mut lanes = Lanes::load(
@@ -1186,6 +1193,8 @@ impl PreparedSession {
             harness.profile.prompt_patterns.as_deref(),
             verify_cmd,
             mode,
+            goldfish_review,
+            probed_harnesses,
         )?;
         let (command, hook_config, lead_context) = prepare_command(
             options,
@@ -1271,7 +1280,7 @@ fn check_shutdown(event: PtyExitEvent) -> io::Result<()> {
     Ok(())
 }
 
-fn resolve_launch_args<'a>(
+pub(crate) fn resolve_launch_args<'a>(
     profile: &'a HarnessProfile,
     mode: CreateTicketMode,
     prompt: Option<&str>,

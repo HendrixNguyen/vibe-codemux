@@ -297,6 +297,7 @@ impl HarnessRepo {
                 client_request_key: None,
                 expected_project_revision: None,
                 verify_cmd: None,
+                goldfish_review: false,
             },
         )
         .await;
