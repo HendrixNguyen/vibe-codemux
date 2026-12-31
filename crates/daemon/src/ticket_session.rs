@@ -652,15 +652,13 @@ impl TicketSession {
                 Ok(())
             }
             Ok(false) => check_shutdown(reaped?),
-            Err(error) => {
-                match reaped.and_then(check_shutdown) {
-                    Ok(()) => Err(error),
-                    Err(cleanup) => Err(io::Error::new(
-                        error.kind(),
-                        format!("{error}; session cleanup: {cleanup}"),
-                    )),
-                }
-            }
+            Err(error) => match reaped.and_then(check_shutdown) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(io::Error::new(
+                    error.kind(),
+                    format!("{error}; session cleanup: {cleanup}"),
+                )),
+            },
         }
     }
 

@@ -247,7 +247,10 @@ async fn tc_45_07_non_zero_exit_records_code_and_tail() {
     assert_eq!(outcome.status, VerifyStatus::Failed { exit_code: Some(7) });
     assert!(outcome.tail.bytes().len() <= TAIL_CAP);
     let tail = outcome.tail.text();
-    assert!(tail.contains("unit fixture failed with code 7"), "tail={tail}");
+    assert!(
+        tail.contains("unit fixture failed with code 7"),
+        "tail={tail}"
+    );
     let log_bytes = fs::read(outcome.log_path.unwrap()).unwrap();
     let after_header = log_bytes
         .strip_prefix(b"=== Attempt 1 ===\n")
@@ -623,7 +626,12 @@ async fn tc_45_26_blank_command_or_zero_timeout_never_spawns() {
     zero.timeout = Duration::ZERO;
     let outcome = run_bounded(zero).await;
     assert!(matches!(outcome.status, VerifyStatus::SpawnFailed(_)));
-    assert!(!root.path().join(".fleet/artifacts/T-45/verification.log").exists());
+    assert!(
+        !root
+            .path()
+            .join(".fleet/artifacts/T-45/verification.log")
+            .exists()
+    );
 }
 
 #[tokio::test]
@@ -635,7 +643,12 @@ async fn tc_45_27_missing_cwd_is_spawn_failure_without_log() {
     let outcome = run_bounded(base_req(&missing, Some(root.path()), "echo ok".into())).await;
     assert!(matches!(outcome.status, VerifyStatus::SpawnFailed(_)));
     assert!(start.elapsed() < Duration::from_secs(1));
-    assert!(!root.path().join(".fleet/artifacts/T-45/verification.log").exists());
+    assert!(
+        !root
+            .path()
+            .join(".fleet/artifacts/T-45/verification.log")
+            .exists()
+    );
 }
 
 #[test]
@@ -679,23 +692,53 @@ fn tc_45_32_gate_rejects_each_drift_dimension_and_post_errors() {
 
     let mut head_moved = before.clone();
     head_moved.head_oid = "3333333333333333333333333333333333333333".into();
-    assert!(gate(&before, &sample_report(VerifyStatus::Passed, Some(head_moved))).is_err());
+    assert!(
+        gate(
+            &before,
+            &sample_report(VerifyStatus::Passed, Some(head_moved))
+        )
+        .is_err()
+    );
 
     let mut base_moved = before.clone();
     base_moved.base_oid = "4444444444444444444444444444444444444444".into();
-    assert!(gate(&before, &sample_report(VerifyStatus::Passed, Some(base_moved))).is_err());
+    assert!(
+        gate(
+            &before,
+            &sample_report(VerifyStatus::Passed, Some(base_moved))
+        )
+        .is_err()
+    );
 
     let mut became_dirty = before.clone();
     became_dirty.dirty = true;
-    assert!(gate(&before, &sample_report(VerifyStatus::Passed, Some(became_dirty))).is_err());
+    assert!(
+        gate(
+            &before,
+            &sample_report(VerifyStatus::Passed, Some(became_dirty))
+        )
+        .is_err()
+    );
 
     let mut stats_changed = before.clone();
     stats_changed.stats.added += 1;
-    assert!(gate(&before, &sample_report(VerifyStatus::Passed, Some(stats_changed))).is_err());
+    assert!(
+        gate(
+            &before,
+            &sample_report(VerifyStatus::Passed, Some(stats_changed))
+        )
+        .is_err()
+    );
 
     let mut patch_changed = before.clone();
     patch_changed.patch = b"diff --git a/b.txt b/b.txt\n".to_vec();
-    assert!(gate(&before, &sample_report(VerifyStatus::Passed, Some(patch_changed))).is_err());
+    assert!(
+        gate(
+            &before,
+            &sample_report(VerifyStatus::Passed, Some(patch_changed))
+        )
+        .is_err()
+    );
 
     let after_err = VerifyReport {
         outcome: VerifyOutcome {

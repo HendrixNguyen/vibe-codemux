@@ -817,8 +817,8 @@ mod tests {
         log2.append(b"second output\n").unwrap();
         drop(log2);
 
-        let content = fs::read_to_string(root.path().join(".fleet/artifacts/T-45/verification.log"))
-            .unwrap();
+        let content =
+            fs::read_to_string(root.path().join(".fleet/artifacts/T-45/verification.log")).unwrap();
         assert_eq!(
             content,
             "=== Attempt 1 ===\nfirst output\n\n=== Attempt 2 ===\nsecond output\n"
@@ -833,7 +833,8 @@ mod tests {
         {
             let root = tempdir().unwrap();
             let cap = marker_len + 32;
-            let mut log = super::open_verification_log_with_cap(root.path(), "T-45", 1, cap).unwrap();
+            let mut log =
+                super::open_verification_log_with_cap(root.path(), "T-45", 1, cap).unwrap();
             assert!(!log.truncated());
             // Header is "=== Attempt 1 ===\n" (18 bytes); remaining budget = 14 bytes.
             log.append(b"0123456789ABCDEFGH").unwrap();
@@ -854,7 +855,8 @@ mod tests {
         {
             let root = tempdir().unwrap();
             let cap = marker_len + 18;
-            let mut log = super::open_verification_log_with_cap(root.path(), "T-45", 1, cap).unwrap();
+            let mut log =
+                super::open_verification_log_with_cap(root.path(), "T-45", 1, cap).unwrap();
             assert!(!log.truncated());
             log.append(b"x").unwrap();
             assert!(log.truncated());

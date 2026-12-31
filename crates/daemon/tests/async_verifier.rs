@@ -29,7 +29,10 @@ async fn tc_45_28_no_verify_cmd_stays_in_review_without_log() {
         matches!(lane, TicketLane::InReview { attempt: 1, .. })
     })
     .await;
-    assert!(matches!(updated.lane, TicketLane::InReview { attempt: 1, .. }));
+    assert!(matches!(
+        updated.lane,
+        TicketLane::InReview { attempt: 1, .. }
+    ));
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!session.verification_log().exists());

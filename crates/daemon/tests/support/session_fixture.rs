@@ -282,7 +282,10 @@ pub async fn read_event(events: &mut BufReader<SessionClient>) -> ServerEvent {
         .payload
 }
 
-pub async fn next_ticket_update(events: &mut BufReader<SessionClient>, ticket_id: &str) -> TaskTicket {
+pub async fn next_ticket_update(
+    events: &mut BufReader<SessionClient>,
+    ticket_id: &str,
+) -> TaskTicket {
     let deadline = tokio::time::Instant::now() + SESSION_DEADLINE;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -412,8 +415,11 @@ impl TestSession {
             }));
             (Some(tx), handle)
         } else {
-            let handle =
-                tokio::spawn(admission.session.run(requests, publisher, std::future::pending()));
+            let handle = tokio::spawn(admission.session.run(
+                requests,
+                publisher,
+                std::future::pending(),
+            ));
             (None, handle)
         };
         let initial = next_ticket_update(&mut events, &ticket).await;
@@ -513,10 +519,7 @@ impl TestSession {
                 ServerEvent::TicketUpdated { ticket } if ticket.id == self.ticket => {
                     last_ticket = Some(ticket);
                 }
-                ServerEvent::PtyExited {
-                    ticket_id,
-                    outcome,
-                } if ticket_id == self.ticket => {
+                ServerEvent::PtyExited { ticket_id, outcome } if ticket_id == self.ticket => {
                     if let Some(code) = expected_code {
                         assert_eq!(outcome, PtyExitOutcome::Exited { code });
                     }

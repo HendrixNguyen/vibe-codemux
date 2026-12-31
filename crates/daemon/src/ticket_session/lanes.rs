@@ -662,7 +662,10 @@ impl Lanes {
         self.publish(events)
     }
 
-    pub(super) fn start_verification(&mut self, artifact_root: Option<PathBuf>) -> Option<PendingVerify> {
+    pub(super) fn start_verification(
+        &mut self,
+        artifact_root: Option<PathBuf>,
+    ) -> Option<PendingVerify> {
         let TicketLane::InReview { attempt, .. } = self.ticket.lane else {
             return None;
         };

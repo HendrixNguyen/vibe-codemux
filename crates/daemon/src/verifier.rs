@@ -439,7 +439,11 @@ mod process_tree {
             Err(io::Error::other("leader exited"))
         }
 
-        pub(super) async fn stop(&mut self, child: &mut Child, graceful: bool) -> io::Result<ExitStatus> {
+        pub(super) async fn stop(
+            &mut self,
+            child: &mut Child,
+            graceful: bool,
+        ) -> io::Result<ExitStatus> {
             if let Some(pgid) = self.pgid.take() {
                 if graceful {
                     let _ = kill_process_group(pgid, Signal::TERM);
@@ -495,7 +499,11 @@ mod process_tree {
             child.wait().await
         }
 
-        pub(super) async fn stop(&mut self, child: &mut Child, _graceful: bool) -> io::Result<ExitStatus> {
+        pub(super) async fn stop(
+            &mut self,
+            child: &mut Child,
+            _graceful: bool,
+        ) -> io::Result<ExitStatus> {
             if let Some(job) = self.job.take() {
                 let _ = tokio::task::spawn_blocking(move || {
                     crate::pty::stop_job(job, crate::pty::JOB_DRAIN_DEADLINE)
