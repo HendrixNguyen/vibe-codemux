@@ -638,6 +638,7 @@ async fn tc_47_24_timeout_kills_entire_subtree() {
     let pid_dir = tempfile::tempdir().unwrap();
     seed_artifacts(artifacts.path(), "T-47", 1, b"patch\n");
 
+    #[cfg(unix)]
     let pid_file = pid_dir.path().join("grandchild.pid");
     let cwd_file = pid_dir.path().join("cwd.txt");
     #[cfg(unix)]
