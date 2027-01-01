@@ -88,3 +88,50 @@ fn an_unreadable_config_is_not_treated_as_absent() {
     assert!(matches!(&error, ProjectConfigError::Read { path: actual, .. } if actual == &path));
     assert!(error.to_string().contains(&path.display().to_string()));
 }
+
+#[test]
+fn tc_45_01_verify_timeout_defaults_to_300() {
+    let missing = tempfile::tempdir().unwrap();
+    let config = ProjectConfig::load(missing.path()).unwrap();
+    assert_eq!(config.verify_timeout_secs, 300);
+
+    let partial = tempfile::tempdir().unwrap();
+    write_config(partial.path(), "base_branch = 'main'\n");
+    let config = ProjectConfig::load(partial.path()).unwrap();
+    assert_eq!(config.verify_timeout_secs, 300);
+}
+
+#[test]
+fn tc_45_02_verify_timeout_explicit_and_backward_compatible() {
+    let repo = tempfile::tempdir().unwrap();
+    write_config(repo.path(), "verify_timeout_secs = 45\n");
+    let config = ProjectConfig::load(repo.path()).unwrap();
+    assert_eq!(config.verify_timeout_secs, 45);
+
+    let five_field = tempfile::tempdir().unwrap();
+    write_config(
+        five_field.path(),
+        r#"
+base_branch = "release/stable"
+verify_cmd = "pnpm test"
+junction_paths = ["node_modules", ".venv"]
+max_depth = 2
+max_concurrent_workers = 3
+"#,
+    );
+    let config = ProjectConfig::load(five_field.path()).unwrap();
+    assert_eq!(config.verify_timeout_secs, 300);
+
+    for invalid in [
+        "verify_timeout_secs = -1",
+        "verify_timeout_secs = \"10\"",
+        "verify_timeout_sec = 30",
+    ] {
+        let bad = tempfile::tempdir().unwrap();
+        write_config(bad.path(), &format!("{invalid}\n"));
+        assert!(matches!(
+            ProjectConfig::load(bad.path()),
+            Err(ProjectConfigError::Toml { .. })
+        ));
+    }
+}

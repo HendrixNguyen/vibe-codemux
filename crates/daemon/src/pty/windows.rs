@@ -28,6 +28,8 @@ use super::{PtyCommand, PtyExitEvent, PtyExitOutcome, PtySize, PtySpawnOptions, 
 #[path = "windows/contained.rs"]
 mod contained;
 
+pub(crate) use contained::{JOB_DRAIN_DEADLINE, stop_job};
+
 const CHUNK: usize = 4096;
 const OUTPUT_QUEUE: usize = 16;
 const EXIT_POLL: Duration = Duration::from_millis(25);

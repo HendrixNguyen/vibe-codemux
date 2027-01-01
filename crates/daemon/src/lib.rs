@@ -27,6 +27,8 @@ pub(crate) mod ticket_merge;
 pub mod ticket_session;
 #[cfg(any(unix, windows))]
 mod ticket_state;
+#[cfg(any(unix, windows))]
+pub(crate) mod verifier;
 pub mod worktree;
 #[cfg(any(unix, windows))]
 pub(crate) mod worktree_cleanup;

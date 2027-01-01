@@ -797,12 +797,12 @@ mod process_tree {
 }
 
 #[cfg(windows)]
-pub(crate) use process_tree::{create_kill_on_close_job, resume_initial_thread};
+pub(crate) use process_tree::{contain_suspended, create_kill_on_close_job, resume_initial_thread};
 
 #[cfg(windows)]
 mod process_tree {
     use std::os::windows::{
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
         process::CommandExt,
     };
     use std::{mem::size_of, ptr};
@@ -828,20 +828,25 @@ mod process_tree {
 
     pub(super) struct ProbeTree(Option<OwnedHandle>);
 
+    pub(crate) fn contain_suspended(
+        job: &OwnedHandle,
+        process: RawHandle,
+        pid: u32,
+    ) -> io::Result<()> {
+        // SAFETY: both handles are live and owned for the duration of the call.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        initial_thread(pid).and_then(|thread| resume_initial_thread(&thread))
+    }
+
     pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, ProbeTree)> {
         let job = create_kill_on_close_job()?;
         // Suspend the first thread so a shim cannot spawn a descendant before assignment.
         let mut child = command
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .spawn()?;
-        // SAFETY: both handles are live and owned for the duration of the call.
-        let result =
-            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0
-            {
-                Err(io::Error::last_os_error())
-            } else {
-                initial_thread(child.id()).and_then(|thread| resume_initial_thread(&thread))
-            };
+        let result = contain_suspended(&job, child.as_raw_handle(), child.id());
         if let Err(error) = result {
             drop(job);
             let _ = child.kill();

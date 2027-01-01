@@ -3,32 +3,84 @@
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::artifact_writer::{self, DiffSnapshotMetadata, PublishedDiffSnapshot};
 use crate::diff_watcher::{self, DiffSnapshot, ManagedHookFilter, Registration};
 use crate::local_ipc::EventPublisher;
+use crate::verifier::{self, PostCheck, VerifyReport, VerifyRequest, VerifyStatus};
 use core_protocol::{
     CreateTicketMode, ProjectConfig, PtyExitOutcome, RequestError, TaskTicket, TicketDiff,
     TicketLane, TicketTelemetry,
 };
-use git2::{BranchType, Oid, Repository, StatusOptions};
+use git2::{BranchType, Oid, Repository};
 use state_engine::{Event, Lifecycle, PtyPromptDetector, Transition, transition};
-use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::sync::oneshot;
 
 static PROMPT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-const VERIFY_DEADLINE: Duration = Duration::from_secs(300);
 const IDLE_NO_CHANGES: &str = "Idle — no changes to verify";
 const EMPTY_EXIT_REASON: &str = "No changes detected — verification skipped";
+
+pub(super) struct PendingVerify {
+    pub(super) attempt: u8,
+    cancel: Option<oneshot::Sender<()>>,
+    pub(super) handle: tokio::task::JoinHandle<VerifyReport>,
+}
+
+async fn await_or_cancel(
+    mut pending: PendingVerify,
+    shutdown: impl Future<Output = ()>,
+) -> Option<VerifyReport> {
+    let mut handle = pending.handle;
+    tokio::select! {
+        biased;
+        () = shutdown => {
+            drop(pending.cancel.take());
+            handle.await.ok()
+        }
+        res = &mut handle => res.ok(),
+    }
+}
+
+impl PendingVerify {
+    pub(super) async fn cancel(mut self) -> Option<VerifyReport> {
+        drop(self.cancel.take());
+        self.handle.await.ok()
+    }
+}
+
+#[derive(Clone)]
+struct SnapshotSource {
+    workspace: PathBuf,
+    base: String,
+    branch: String,
+    registration: Option<Registration>,
+    managed_hook: Option<ManagedHookFilter>,
+}
+
+impl SnapshotSource {
+    fn capture(&self) -> io::Result<DiffSnapshot> {
+        match &self.registration {
+            Some(registration) => registration.capture_snapshot(),
+            None => diff_watcher::capture_standalone_snapshot(
+                &self.workspace,
+                &self.base,
+                &self.branch,
+                self.managed_hook.as_ref(),
+            ),
+        }
+    }
+}
 
 pub(super) struct Lanes {
     workspace: PathBuf,
     base: String,
-    verifier: Vec<String>,
+    verify_cmd: Option<String>,
+    verify_timeout: Duration,
+    review_snapshot: Option<DiffSnapshot>,
+    verification_attempt: Option<u8>,
     passive_detection: bool,
     mode: CreateTicketMode,
     lifecycle: Lifecycle,
@@ -44,25 +96,13 @@ pub(super) struct Lanes {
 
 pub(super) struct StopScanInput {
     ticket_id: String,
-    workspace: PathBuf,
-    base: String,
-    branch: String,
-    registration: Option<Registration>,
-    managed_hook: Option<ManagedHookFilter>,
+    source: SnapshotSource,
     artifact_root: Option<PathBuf>,
 }
 
 impl StopScanInput {
     pub(super) fn scan(self) -> io::Result<StopScanResult> {
-        let snapshot = match self.registration {
-            Some(registration) => registration.capture_snapshot()?,
-            None => diff_watcher::capture_standalone_snapshot(
-                &self.workspace,
-                &self.base,
-                &self.branch,
-                self.managed_hook.as_ref(),
-            )?,
-        };
+        let snapshot = self.source.capture()?;
         let existing_max_attempt = match self.artifact_root.as_deref() {
             Some(root) => artifact_writer::highest_diff_attempt(root, &self.ticket_id)?,
             None => 0,
@@ -122,7 +162,10 @@ impl Lanes {
         Self {
             workspace: PathBuf::new(),
             base: String::new(),
-            verifier: vec![],
+            verify_cmd: None,
+            verify_timeout: Duration::from_secs(300),
+            review_snapshot: None,
+            verification_attempt: None,
             passive_detection: true,
             mode: CreateTicketMode::Interactive,
             lifecycle,
@@ -150,17 +193,15 @@ impl Lanes {
             crate::project_state::read_regular_config_file,
         )
         .map_err(io::Error::other)?;
-        let effective_verify_cmd = verify_cmd_override.or(config.verify_cmd.as_deref());
-        let verifier = effective_verify_cmd
-            .map(shell_words::split)
-            .transpose()
-            .map_err(io::Error::other)?
-            .unwrap_or_default();
-        if effective_verify_cmd.is_some() && verifier.first().is_none_or(|binary| binary.is_empty())
-        {
-            return Err(invalid("verify_cmd must name an executable"));
+        if config.verify_timeout_secs == 0 {
+            return Err(invalid("verify_timeout_secs must be at least 1"));
         }
-        let branch_name = if verifier.is_empty() {
+        let effective_verify_cmd = verify_cmd_override.or(config.verify_cmd.as_deref());
+        if effective_verify_cmd.is_some_and(|cmd| cmd.trim().is_empty()) {
+            return Err(invalid("verify_cmd must not be blank"));
+        }
+        let verify_cmd = effective_verify_cmd.map(str::to_owned);
+        let branch_name = if verify_cmd.is_none() {
             ticket.to_owned()
         } else {
             let repo = Repository::open(workspace).map_err(io::Error::other)?;
@@ -177,8 +218,11 @@ impl Lanes {
         Ok(Some(Self {
             workspace: workspace.to_owned(),
             base: config.base_branch,
-            verifier,
-            passive_detection: effective_verify_cmd.is_some(),
+            verify_cmd: verify_cmd.clone(),
+            verify_timeout: Duration::from_secs(config.verify_timeout_secs),
+            review_snapshot: None,
+            verification_attempt: None,
+            passive_detection: verify_cmd.is_some(),
             mode,
             lifecycle,
             registration: None,
@@ -461,10 +505,20 @@ impl Lanes {
     }
 
     fn verifier_label(&self) -> String {
-        if self.verifier.is_empty() {
+        if self.verify_cmd.is_none() {
             "pending verifier".into()
         } else {
             "project verify_cmd".into()
+        }
+    }
+
+    fn snapshot_source(&self) -> SnapshotSource {
+        SnapshotSource {
+            workspace: self.workspace.clone(),
+            base: self.base.clone(),
+            branch: self.ticket.branch_name.clone(),
+            registration: self.registration.clone(),
+            managed_hook: self.managed_hook.clone(),
         }
     }
 
@@ -481,11 +535,7 @@ impl Lanes {
     fn stop_scan_input(&self, artifact_root: Option<PathBuf>) -> StopScanInput {
         StopScanInput {
             ticket_id: self.ticket.id.clone(),
-            workspace: self.workspace.clone(),
-            base: self.base.clone(),
-            branch: self.ticket.branch_name.clone(),
-            registration: self.registration.clone(),
-            managed_hook: self.managed_hook.clone(),
+            source: self.snapshot_source(),
             artifact_root,
         }
     }
@@ -525,6 +575,7 @@ impl Lanes {
         let TicketLane::InReview { attempt, .. } = decision.lane else {
             unreachable!("AgentFinished always produces InReview");
         };
+        self.review_snapshot = Some(scan.snapshot.clone());
 
         if let Some(root) = artifact_root {
             Ok(Some(StopPublishPlan {
@@ -611,33 +662,165 @@ impl Lanes {
         self.publish(events)
     }
 
+    pub(super) fn start_verification(
+        &mut self,
+        artifact_root: Option<PathBuf>,
+    ) -> Option<PendingVerify> {
+        let TicketLane::InReview { attempt, .. } = self.ticket.lane else {
+            return None;
+        };
+        let command = self.verify_cmd.clone()?;
+        self.review_snapshot.as_ref()?;
+        if self.verification_attempt == Some(attempt) {
+            return None;
+        }
+        self.verification_attempt = Some(attempt);
+        let req = VerifyRequest {
+            command,
+            cwd: self.workspace.clone(),
+            ticket_id: self.ticket.id.clone(),
+            attempt,
+            timeout: self.verify_timeout,
+            artifact_root,
+        };
+        let source = self.snapshot_source();
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let outcome = verifier::run(req, async move {
+                let _ = rx.await;
+            })
+            .await;
+            let post = if outcome.status == VerifyStatus::Passed {
+                let post_source = source.clone();
+                let post_res = tokio::task::spawn_blocking(move || {
+                    let after = post_source.capture().map_err(|e| e.to_string());
+                    let candidate = inspect(
+                        &post_source.workspace,
+                        &post_source.base,
+                        &post_source.branch,
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                    PostCheck { after, candidate }
+                })
+                .await;
+                Some(match post_res {
+                    Ok(post) => post,
+                    Err(err) => PostCheck {
+                        after: Err(err.to_string()),
+                        candidate: Err(err.to_string()),
+                    },
+                })
+            } else {
+                None
+            };
+            VerifyReport { outcome, post }
+        });
+        Some(PendingVerify {
+            attempt,
+            cancel: Some(tx),
+            handle,
+        })
+    }
+
+    pub(super) fn finish_verification(
+        &mut self,
+        report: VerifyReport,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        if !matches!(self.ticket.lane, TicketLane::InReview { .. }) {
+            return Ok(());
+        }
+        let (status_label, exit_code) = match &report.outcome.status {
+            VerifyStatus::Passed => ("passed", None),
+            VerifyStatus::Failed { exit_code } => ("failed", *exit_code),
+            VerifyStatus::TimedOut => ("timed_out", None),
+            VerifyStatus::Cancelled => ("cancelled", None),
+            VerifyStatus::SpawnFailed(_) => ("spawn_failed", None),
+            VerifyStatus::LogFailed(_) => ("log_failed", None),
+        };
+        eprintln!(
+            "event=verification_finished ticket={} attempt={} status={} exit_code={:?} truncated={} tail_bytes={} elapsed_ms={}",
+            self.ticket.id,
+            report.outcome.attempt,
+            status_label,
+            exit_code,
+            report.outcome.log_truncated,
+            report.outcome.tail.bytes().len(),
+            report.outcome.elapsed.as_millis()
+        );
+        let Some(before) = self.review_snapshot.as_ref() else {
+            return self.fail("missing review snapshot", events);
+        };
+        match verifier::gate(before, &report) {
+            Ok(()) => {
+                let event = Event::VerificationPassed {
+                    clean: true,
+                    non_empty: true,
+                };
+                let decision = self
+                    .lifecycle
+                    .plan(&event)
+                    .ok_or_else(|| io::Error::other("invalid lane after verification"))?;
+                self.apply_lifecycle_transition(&event, decision, events)
+            }
+            Err(reason) => self.fail(&reason, events),
+        }
+    }
+
     pub(super) async fn complete(
         mut self,
         exit: &PtyExitOutcome,
+        pending: Option<PendingVerify>,
         events: &EventPublisher,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
+        if matches!(
+            self.ticket.lane,
+            TicketLane::ReadyToMerge | TicketLane::Failed { .. }
+        ) {
+            return Ok(());
+        }
         if exit != &(PtyExitOutcome::Exited { code: 0 }) {
-            if self.verifier.is_empty() {
+            if let Some(pending) = pending
+                && let Some(report) = pending.cancel().await
+            {
+                let _ = self.finish_verification(report, events);
+            }
+            if self.verify_cmd.is_none()
+                || matches!(
+                    self.ticket.lane,
+                    TicketLane::ReadyToMerge | TicketLane::Failed { .. }
+                )
+            {
                 return Ok(());
             }
             return self.fail("worker did not exit successfully", events);
         }
         if self.awaiting_approval() {
-            if self.verifier.is_empty() {
+            if let Some(pending) = pending {
+                let _ = pending.cancel().await;
+            }
+            if self.verify_cmd.is_none() {
                 return Ok(());
             }
             return self.fail("worker exited with an unanswered approval", events);
         }
         tokio::pin!(shutdown);
+        if let Some(pending) = pending {
+            return match await_or_cancel(pending, &mut shutdown).await {
+                Some(report) => self.finish_verification(report, events),
+                None => self.fail("verification cancelled by daemon shutdown", events),
+            };
+        }
         let artifact_root = events.artifact_root();
-        let (before_base_oid, before_head_oid) = match self.ticket.lane {
+        match self.ticket.lane {
             TicketLane::Working { .. } => {
                 let scan_input = self.stop_scan_input(artifact_root.clone());
                 let scan = tokio::select! {
                     biased;
                     () = &mut shutdown => {
-                        if self.verifier.is_empty() {
+                        if self.verify_cmd.is_none() {
                             return Ok(());
                         }
                         return self.fail("verification cancelled by daemon shutdown", events);
@@ -675,14 +858,13 @@ impl Lanes {
                 let TicketLane::InReview { attempt, .. } = decision.lane else {
                     unreachable!("AgentFinished always produces InReview");
                 };
-                let base_oid = scan.snapshot.base_oid.clone();
-                let head_oid = scan.snapshot.head_oid.clone();
+                self.review_snapshot = Some(scan.snapshot.clone());
                 if let Some(root) = artifact_root {
                     let ticket_id = self.ticket.id.clone();
                     let patch = scan.snapshot.patch;
                     let metadata = DiffSnapshotMetadata {
-                        base_oid: base_oid.clone(),
-                        head_oid: head_oid.clone(),
+                        base_oid: scan.snapshot.base_oid,
+                        head_oid: scan.snapshot.head_oid,
                         dirty: scan.snapshot.dirty,
                         stats: self.ticket.diff,
                         attempt,
@@ -690,7 +872,7 @@ impl Lanes {
                     let published = tokio::select! {
                         biased;
                         () = &mut shutdown => {
-                            if self.verifier.is_empty() {
+                            if self.verify_cmd.is_none() {
                                 return Ok(());
                             }
                             return self.fail("verification cancelled by daemon shutdown", events);
@@ -712,99 +894,27 @@ impl Lanes {
                     }
                 }
                 self.apply_lifecycle_transition(&event, decision, events)?;
-                (base_oid, head_oid)
             }
             TicketLane::InReview { .. } => {
-                if self.verifier.is_empty() {
+                if self.verify_cmd.is_none() {
                     return Ok(());
                 }
-                (String::new(), String::new())
             }
             _ => return Ok(()),
-        };
-        if self.verifier.is_empty() {
+        }
+        if self.verify_cmd.is_none() {
             return Ok(());
         }
-        let before = tokio::select! {
-            biased;
-            () = &mut shutdown => return self.fail("verification cancelled by daemon shutdown", events),
-            inspection = self.inspect_async() => match inspection {
-                Ok(diff) => diff,
-                Err(error) => return self.fail(&error.to_string(), events),
-            },
+        let Some(pending) = self.start_verification(events.artifact_root()) else {
+            return Ok(());
         };
-        let _ = (before_base_oid, before_head_oid);
-        let mut child = match Command::new(&self.verifier[0])
-            .args(&self.verifier[1..])
-            .current_dir(&self.workspace)
-            .env("FLEET_TICKET_ID", &self.ticket.id)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(error) => return self.fail(&format!("cannot start verifier: {error}"), events),
-        };
-        let outcome = tokio::select! {
-            biased;
-            () = &mut shutdown => None,
-            status = timeout(VERIFY_DEADLINE, child.wait()) => Some(status),
-        };
-        match outcome {
-            None => {
-                child.kill().await?;
-                return self.fail("verification cancelled by daemon shutdown", events);
-            }
-            Some(Err(_)) => {
-                child.kill().await?;
-                return self.fail("verification timed out", events);
-            }
-            Some(Ok(Err(error))) => {
-                return self.fail(&format!("cannot wait for verifier: {error}"), events);
-            }
-            Some(Ok(Ok(status))) if !status.success() => {
-                return self.fail(&format!("verification failed: {status}"), events);
-            }
-            Some(Ok(Ok(_))) => (),
+        match await_or_cancel(pending, &mut shutdown).await {
+            Some(report) => self.finish_verification(report, events),
+            None => self.fail("verification cancelled by daemon shutdown", events),
         }
-        let after = tokio::select! {
-            biased;
-            () = &mut shutdown => return self.fail("verification cancelled by daemon shutdown", events),
-            inspection = self.inspect_async() => match inspection {
-                Ok(diff) => diff,
-                Err(error) => return self.fail(&error.to_string(), events),
-            },
-        };
-        if before.head != after.head || before.base != after.base {
-            return self.fail("branch or base changed during verification", events);
-        }
-        // Both inspections establish a clean, non-empty candidate; the head
-        // and base equality check above ensures verification covered that candidate.
-        let event = Event::VerificationPassed {
-            clean: true,
-            non_empty: true,
-        };
-        let decision = self
-            .lifecycle
-            .plan(&event)
-            .ok_or_else(|| io::Error::other("invalid lane after verification"))?;
-        self.apply_lifecycle_transition(&event, decision, events)
     }
 
-    async fn inspect_async(&self) -> io::Result<Candidate> {
-        let (workspace, base, branch) = (
-            self.workspace.clone(),
-            self.base.clone(),
-            self.ticket.branch_name.clone(),
-        );
-        tokio::task::spawn_blocking(move || inspect(&workspace, &base, &branch))
-            .await
-            .map_err(io::Error::other)?
-    }
-
-    fn fail(mut self, message: &str, events: &EventPublisher) -> io::Result<()> {
+    fn fail(&mut self, message: &str, events: &EventPublisher) -> io::Result<()> {
         let error: String = message.chars().take(512).collect();
         self.lifecycle.fail(error.clone());
         self.ticket.lane = TicketLane::Failed { error };
@@ -854,22 +964,11 @@ fn local_head(repo: &Repository) -> io::Result<(String, Oid)> {
     ))
 }
 
-struct Candidate {
-    head: Oid,
-    base: Oid,
-}
-
-fn inspect(workspace: &Path, base: &str, expected_branch: &str) -> io::Result<Candidate> {
+fn inspect(workspace: &Path, base: &str, expected_branch: &str) -> io::Result<()> {
     let repo = Repository::open(workspace).map_err(io::Error::other)?;
     let (branch, head) = local_head(&repo)?;
     if branch != expected_branch || branch == base {
         return Err(invalid("the ticket must remain on its own local branch"));
-    }
-    let statuses = repo
-        .statuses(Some(StatusOptions::new().include_untracked(true)))
-        .map_err(io::Error::other)?;
-    if !statuses.is_empty() {
-        return Err(invalid("ticket worktree is not clean"));
     }
     let base = repo
         .find_branch(base, BranchType::Local)
@@ -896,9 +995,79 @@ fn inspect(workspace: &Path, base: &str, expected_branch: &str) -> io::Result<Ca
     if stats.files_changed() == 0 {
         return Err(invalid("ticket branch has no changes to merge"));
     }
-    Ok(Candidate { head, base })
+    Ok(())
 }
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tc_45_03_load_rejects_zero_timeout_and_blank_verify_cmd() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.invalid").unwrap();
+        let tree_id = repo.index().unwrap().write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+
+        let fleet = dir.path().join(".fleet");
+        std::fs::create_dir_all(&fleet).unwrap();
+
+        std::fs::write(
+            fleet.join("config.toml"),
+            "verify_timeout_secs = 0\nverify_cmd = \"echo ok\"\n",
+        )
+        .unwrap();
+        let err = Lanes::load(
+            dir.path(),
+            "T-45",
+            "codex",
+            None,
+            None,
+            CreateTicketMode::Interactive,
+        )
+        .err()
+        .expect("zero verify_timeout_secs must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        std::fs::write(
+            fleet.join("config.toml"),
+            "verify_timeout_secs = 45\nverify_cmd = \"   \"\n",
+        )
+        .unwrap();
+        let err = Lanes::load(
+            dir.path(),
+            "T-45",
+            "codex",
+            None,
+            None,
+            CreateTicketMode::Interactive,
+        )
+        .err()
+        .expect("blank verify_cmd must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        std::fs::write(
+            fleet.join("config.toml"),
+            "verify_timeout_secs = 45\nverify_cmd = \"echo ok\"\n",
+        )
+        .unwrap();
+        let lanes = Lanes::load(
+            dir.path(),
+            "T-45",
+            "codex",
+            None,
+            None,
+            CreateTicketMode::Interactive,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(lanes.verify_timeout, Duration::from_secs(45));
+    }
 }
