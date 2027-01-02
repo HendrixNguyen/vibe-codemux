@@ -141,19 +141,19 @@ pub(super) struct LoopbackPlan {
 }
 
 pub(super) enum LoopbackDecision {
-    Retry(LoopbackPlan),
+    Retry(Box<LoopbackPlan>),
     Exhausted,
 }
 
 pub(super) enum VerificationOutcome {
     Passed,
     Failed,
-    Retry(LoopbackPlan),
+    Retry(Box<LoopbackPlan>),
 }
 
 pub(super) enum CompleteOutcome {
     Done,
-    Retry(LoopbackPlan),
+    Retry(Box<LoopbackPlan>),
 }
 
 pub(super) struct StopScanInput {
@@ -897,13 +897,13 @@ impl Lanes {
             };
             if let Some(decision) = self.lifecycle.plan(&event) {
                 let pty_frame = frame_bracketed_paste(&req.prompt);
-                return Ok(LoopbackDecision::Retry(LoopbackPlan {
+                return Ok(LoopbackDecision::Retry(Box::new(LoopbackPlan {
                     event,
                     decision,
                     pty_frame,
                     prompt: req.prompt,
                     exhaustion_error: req.exhaustion_error,
-                }));
+                })));
             }
         }
         let exhausted = Event::VerificationExhausted {
@@ -1455,7 +1455,7 @@ mod tests {
         };
         assert!(plan.pty_frame.starts_with(b"\x1b[200~"));
         assert!(plan.pty_frame.ends_with(b"\x1b[201~\r"));
-        lanes.commit_loopback(plan, &events).unwrap();
+        lanes.commit_loopback(*plan, &events).unwrap();
         assert!(matches!(lanes.ticket.lane, TicketLane::Working { .. }));
         assert_eq!(lanes.verification_attempt, None);
         assert!(lanes.review_snapshot.is_none());

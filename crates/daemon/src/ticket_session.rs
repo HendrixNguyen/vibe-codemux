@@ -729,7 +729,7 @@ impl TicketSession {
                                 terminal_event = Some(event);
                                 break;
                             }
-                            let respawned = self.try_respawn_headless(&mut lanes, plan, &events)?;
+                            let respawned = self.try_respawn_headless(&mut lanes, *plan, &events)?;
                             self.lanes = Some(lanes);
                             if respawned {
                                 continue;
@@ -1207,7 +1207,7 @@ impl TicketSession {
                         } else if self.exit.is_none() && !eof && !lanes.awaiting_approval() {
                             match self.write(&plan.pty_frame).await {
                                 Ok(()) => {
-                                    self.lanes.as_mut().unwrap().commit_loopback(plan, events)?;
+                                    self.lanes.as_mut().unwrap().commit_loopback(*plan, events)?;
                                 }
                                 Err(err) => {
                                     let msg = format!(
@@ -1221,7 +1221,7 @@ impl TicketSession {
                                 }
                             }
                         } else if lanes.mode() == CreateTicketMode::Headless {
-                            self.pending_loopback = Some(plan);
+                            self.pending_loopback = Some(*plan);
                         } else {
                             let msg = format!(
                                 "{} (interactive PTY exited before auto-fix delivery)",
