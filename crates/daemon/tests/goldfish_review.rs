@@ -435,13 +435,9 @@ impl TestSession {
         .unwrap();
         let (commands, requests) = mpsc::channel(16);
         let (session_shutdown, session_shutdown_rx) = oneshot::channel::<()>();
-        let session = tokio::spawn(admission.session.run(
-            requests,
-            publisher,
-            async move {
-                let _ = session_shutdown_rx.await;
-            },
-        ));
+        let session = tokio::spawn(admission.session.run(requests, publisher, async move {
+            let _ = session_shutdown_rx.await;
+        }));
         let started = wait_for_lane(&mut events, &ticket, |lane| {
             matches!(lane, TicketLane::Working { .. })
         })

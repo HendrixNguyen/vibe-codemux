@@ -34,13 +34,8 @@ impl SeverityRank {
 }
 
 enum EntryKind {
-    Anchored {
-        line: u32,
-        snippet: String,
-    },
-    General {
-        reason: String,
-    },
+    Anchored { line: u32, snippet: String },
+    General { reason: String },
 }
 
 struct PreparedEntry {

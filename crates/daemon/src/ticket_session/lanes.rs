@@ -1597,10 +1597,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(outcome, VerificationOutcome::Failed));
-        assert_eq!(
-            lanes.ticket.lane,
-            TicketLane::Failed { error: timeout_err }
-        );
+        assert_eq!(lanes.ticket.lane, TicketLane::Failed { error: timeout_err });
         assert_eq!(lanes.lifecycle.attempts(), 1);
     }
 }
