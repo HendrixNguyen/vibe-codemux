@@ -147,6 +147,31 @@ diff --git a/a.rs b/a.rs
 }
 
 #[test]
+fn tc_48_12b_truncated_hunk_missing_line_goes_to_general() {
+    let patch = "\
+diff --git a/t.rs b/t.rs
+--- a/t.rs
++++ b/t.rs
+@@ -1,5 +1,5 @@
++only_one
+";
+    let v = verdict(
+        "truncated",
+        vec![
+            finding("t.rs", Some(1), "major", "present", None),
+            finding("t.rs", Some(4), "major", "missing 4", None),
+            finding("t.rs", Some(5), "major", "missing 5", None),
+        ],
+    );
+    let out = format_critique(&v, patch, 1, CRITIQUE_MAX_BYTES);
+    assert!(out.contains("### [MAJOR] t.rs:L1"));
+    assert!(out.contains("line 4 is outside the diff hunks"));
+    assert!(out.contains("line 5 is outside the diff hunks"));
+    assert!(!out.contains(":L4"));
+    assert!(!out.contains(":L5"));
+}
+
+#[test]
 fn tc_48_13_missing_line_goes_to_general() {
     let v = verdict(
         "nit",

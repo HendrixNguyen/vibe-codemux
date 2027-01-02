@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::goldfish::GoldfishVerdict;
-use crate::text::strip_terminal_noise;
+use crate::text::{strip_terminal_noise, truncate_utf8_prefix};
 use crate::unified_diff::{DiffIndex, Hunk, PathLookup, normalize_path};
 
 pub const CRITIQUE_MAX_BYTES: usize = 4096;
@@ -255,6 +255,7 @@ fn find_hunk(hunks: &[Hunk], line: u32) -> Option<&Hunk> {
         h.new_len > 0
             && line >= h.new_start
             && u64::from(line) < u64::from(h.new_start) + u64::from(h.new_len)
+            && h.lines.iter().any(|dl| dl.new_line == line)
     })
 }
 
@@ -266,8 +267,7 @@ fn format_snippet(hunk: &Hunk, target: u32, line_cap: usize) -> String {
         if dl.new_line >= lo && dl.new_line <= hi {
             let marker = if dl.new_line == target { ">" } else { " " };
             let prefix = if dl.added { '+' } else { ' ' };
-            let cleaned = strip_terminal_noise(&dl.text)
-                .replace(['\r', '\n', '\t'], " ");
+            let cleaned = strip_terminal_noise(&dl.text).replace(['\r', '\n', '\t'], " ");
             let text = truncate_utf8(&cleaned, line_cap);
             out.push_str(&format!("{marker:>3}{:>6} {prefix}{text}\n", dl.new_line));
         }
@@ -287,18 +287,11 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     }
     const ELLIPSIS: &str = "…";
     if max_bytes < ELLIPSIS.len() {
-        let mut end = max_bytes;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        return s[..end].to_owned();
+        return truncate_utf8_prefix(s, max_bytes).to_owned();
     }
-    let mut end = max_bytes - ELLIPSIS.len();
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = String::with_capacity(end + ELLIPSIS.len());
-    out.push_str(&s[..end]);
+    let prefix = truncate_utf8_prefix(s, max_bytes - ELLIPSIS.len());
+    let mut out = String::with_capacity(prefix.len() + ELLIPSIS.len());
+    out.push_str(prefix);
     out.push_str(ELLIPSIS);
     out
 }
