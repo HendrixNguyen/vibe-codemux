@@ -845,7 +845,7 @@ impl Lanes {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn arm_pending_verify_for_test(
         &mut self,
         ticket_id: &str,
@@ -867,7 +867,7 @@ impl Lanes {
         self.start_verification(None)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn set_in_review_for_test(&mut self, verifier: &str, attempt: u8) {
         self.ticket.lane = TicketLane::InReview {
             verifier: verifier.to_owned(),
@@ -1424,12 +1424,13 @@ mod tests {
         lanes.lifecycle = Lifecycle::from_state(lanes.ticket.lane.clone(), 1);
         lanes.verification_attempt = Some(1);
 
-        let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
-        {
+        let dir = {
             use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+            dir
+        };
         #[cfg(unix)]
         let endpoint = dir.path().join("lanes-test.sock").into_os_string();
         #[cfg(windows)]
