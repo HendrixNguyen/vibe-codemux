@@ -18,6 +18,7 @@ use crate::{
     diff_watcher::DiffSnapshot,
 };
 
+pub(crate) const HEAD_CAP: usize = 8 * 1024;
 pub(crate) const TAIL_CAP: usize = 64 * 1024;
 const STREAM_CHUNK: usize = 8 * 1024;
 const STREAM_QUEUE: usize = 32;
@@ -48,14 +49,24 @@ pub(crate) enum VerifyStatus {
 pub(crate) struct VerifyOutcome {
     pub status: VerifyStatus,
     pub attempt: u8,
-    #[allow(dead_code)]
     pub log_path: Option<PathBuf>,
     pub log_truncated: bool,
+    pub head: HeadBuffer,
     pub tail: TailBuffer,
+    pub total_output_bytes: usize,
     pub elapsed: Duration,
 }
 
 impl VerifyOutcome {
+    pub(crate) fn last_nonempty_line(&self) -> Option<String> {
+        let tail_text = self.tail.text();
+        tail_text
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_owned())
+    }
+
     pub(crate) fn summary(&self) -> String {
         let base = match &self.status {
             VerifyStatus::Passed => "verification passed".to_owned(),
@@ -70,12 +81,7 @@ impl VerifyOutcome {
             VerifyStatus::SpawnFailed(msg) => format!("verification failed to start: {msg}"),
             VerifyStatus::LogFailed(msg) => format!("verification log error: {msg}"),
         };
-        let tail_text = self.tail.text();
-        let last_line = tail_text
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .map(str::trim);
+        let last_line = self.last_nonempty_line();
         let full = match last_line {
             Some(line) if !matches!(self.status, VerifyStatus::Passed) => {
                 format!("{base}: {line}")
@@ -95,6 +101,52 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     s[..end].to_owned()
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HeadBuffer(Vec<u8>);
+
+impl HeadBuffer {
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() || self.0.len() >= HEAD_CAP {
+            return;
+        }
+        let take = chunk.len().min(HEAD_CAP - self.0.len());
+        self.0.extend_from_slice(&chunk[..take]);
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let len = self.0.len();
+        if len == 0 {
+            return String::new();
+        }
+        // Trim a trailing incomplete UTF-8 char if HEAD_CAP split a multi-byte sequence.
+        let mut lead_idx = len - 1;
+        let mut back = 0;
+        while back < 3 && lead_idx > 0 && (self.0[lead_idx] & 0xC0) == 0x80 {
+            lead_idx -= 1;
+            back += 1;
+        }
+        let b = self.0[lead_idx];
+        let expected = if b < 0x80 {
+            1
+        } else if (b & 0xE0) == 0xC0 {
+            2
+        } else if (b & 0xF0) == 0xE0 {
+            3
+        } else if (b & 0xF8) == 0xF0 {
+            4
+        } else {
+            // Orphaned continuation byte; drop it.
+            return String::from_utf8_lossy(&self.0[..lead_idx]).into_owned();
+        };
+        let end = if lead_idx + expected > len {
+            lead_idx
+        } else {
+            len
+        };
+        String::from_utf8_lossy(&self.0[..end]).into_owned()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -154,7 +206,9 @@ pub(crate) async fn run(req: VerifyRequest, cancel: impl Future<Output = ()>) ->
             attempt: req.attempt,
             log_path: None,
             log_truncated: false,
+            head: HeadBuffer::default(),
             tail: TailBuffer::default(),
+            total_output_bytes: 0,
             elapsed: start.elapsed(),
         };
     }
@@ -167,7 +221,9 @@ pub(crate) async fn run(req: VerifyRequest, cancel: impl Future<Output = ()>) ->
             attempt: req.attempt,
             log_path: None,
             log_truncated: false,
+            head: HeadBuffer::default(),
             tail: TailBuffer::default(),
+            total_output_bytes: 0,
             elapsed: start.elapsed(),
         };
     }
@@ -185,7 +241,9 @@ pub(crate) async fn run(req: VerifyRequest, cancel: impl Future<Output = ()>) ->
                     attempt: req.attempt,
                     log_path: None,
                     log_truncated: false,
+                    head: HeadBuffer::default(),
                     tail: TailBuffer::default(),
+                    total_output_bytes: 0,
                     elapsed: start.elapsed(),
                 };
             }
@@ -195,7 +253,9 @@ pub(crate) async fn run(req: VerifyRequest, cancel: impl Future<Output = ()>) ->
                     attempt: req.attempt,
                     log_path: None,
                     log_truncated: false,
+                    head: HeadBuffer::default(),
                     tail: TailBuffer::default(),
+                    total_output_bytes: 0,
                     elapsed: start.elapsed(),
                 };
             }
@@ -214,7 +274,9 @@ pub(crate) async fn run(req: VerifyRequest, cancel: impl Future<Output = ()>) ->
                 attempt: req.attempt,
                 log_path,
                 log_truncated: log.as_ref().is_some_and(VerificationLog::truncated),
+                head: HeadBuffer::default(),
                 tail: TailBuffer::default(),
+                total_output_bytes: 0,
                 elapsed: start.elapsed(),
             };
         }
@@ -268,9 +330,15 @@ pub(crate) async fn run(req: VerifyRequest, cancel: impl Future<Output = ()>) ->
         }
     }
 
-    let (tail, log_truncated, log_err) = match sink_task.await {
-        Ok((tail, truncated, err)) => (tail, truncated, err),
-        Err(err) => (TailBuffer::default(), false, Some(err.to_string())),
+    let (head, tail, total_output_bytes, log_truncated, log_err) = match sink_task.await {
+        Ok((head, tail, total, truncated, err)) => (head, tail, total, truncated, err),
+        Err(err) => (
+            HeadBuffer::default(),
+            TailBuffer::default(),
+            0,
+            false,
+            Some(err.to_string()),
+        ),
     };
 
     let status = match wait_result {
@@ -299,7 +367,9 @@ pub(crate) async fn run(req: VerifyRequest, cancel: impl Future<Output = ()>) ->
         attempt: req.attempt,
         log_path,
         log_truncated,
+        head,
         tail,
+        total_output_bytes,
         elapsed: start.elapsed(),
     }
 }
@@ -321,10 +391,14 @@ async fn pump_stream<R: AsyncRead + Unpin>(mut reader: R, tx: mpsc::Sender<Vec<u
 fn run_sink(
     mut rx: mpsc::Receiver<Vec<u8>>,
     mut log: Option<VerificationLog>,
-) -> (TailBuffer, bool, Option<String>) {
+) -> (HeadBuffer, TailBuffer, usize, bool, Option<String>) {
+    let mut head = HeadBuffer::default();
     let mut tail = TailBuffer::default();
+    let mut total_output_bytes = 0usize;
     let mut log_err = None;
     while let Some(chunk) = rx.blocking_recv() {
+        total_output_bytes = total_output_bytes.saturating_add(chunk.len());
+        head.push(&chunk);
         tail.push(&chunk);
         if let Some(ref mut writer) = log
             && log_err.is_none()
@@ -334,29 +408,87 @@ fn run_sink(
         }
     }
     let truncated = log.as_ref().is_some_and(VerificationLog::truncated);
-    (tail, truncated, log_err)
+    (head, tail, total_output_bytes, truncated, log_err)
 }
 
-pub(crate) fn gate(before: &DiffSnapshot, report: &VerifyReport) -> Result<(), String> {
-    if report.outcome.status != VerifyStatus::Passed {
-        return Err(report.outcome.summary());
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GateFailure {
+    CommandFailed { exit_code: Option<i32> },
+    TimedOut,
+    DirtyWorktree,
+    PostSnapshotDrift,
+    BranchNotReady(String),
+    Cancelled,
+    InfraError(String),
+}
+
+impl GateFailure {
+    pub(crate) fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::CommandFailed { .. }
+                | Self::TimedOut
+                | Self::DirtyWorktree
+                | Self::PostSnapshotDrift
+                | Self::BranchNotReady(_)
+        )
+    }
+
+    pub(crate) fn to_failure_kind(&self, timeout_secs: u64) -> Option<state_engine::FailureKind> {
+        match self {
+            Self::CommandFailed { exit_code } => Some(state_engine::FailureKind::CommandFailed {
+                exit_code: *exit_code,
+            }),
+            Self::TimedOut => Some(state_engine::FailureKind::TimedOut { timeout_secs }),
+            Self::DirtyWorktree => Some(state_engine::FailureKind::DirtyWorktree),
+            Self::PostSnapshotDrift => Some(state_engine::FailureKind::PostSnapshotDrift),
+            Self::BranchNotReady(detail) => Some(state_engine::FailureKind::BranchNotReady {
+                detail: detail.clone(),
+            }),
+            Self::Cancelled | Self::InfraError(_) => None,
+        }
+    }
+
+    pub(crate) fn infra_message(&self, outcome: &VerifyOutcome) -> String {
+        match self {
+            Self::Cancelled => "verification cancelled".into(),
+            Self::InfraError(msg) => msg.clone(),
+            _ => outcome.summary(),
+        }
+    }
+}
+
+pub(crate) fn gate(before: &DiffSnapshot, report: &VerifyReport) -> Result<(), GateFailure> {
+    match &report.outcome.status {
+        VerifyStatus::Passed => {}
+        VerifyStatus::Failed { exit_code } => {
+            return Err(GateFailure::CommandFailed {
+                exit_code: *exit_code,
+            });
+        }
+        VerifyStatus::TimedOut => return Err(GateFailure::TimedOut),
+        VerifyStatus::Cancelled => return Err(GateFailure::Cancelled),
+        VerifyStatus::SpawnFailed(_) | VerifyStatus::LogFailed(_) => {
+            return Err(GateFailure::InfraError(report.outcome.summary()));
+        }
     }
     if before.dirty {
-        return Err("ticket worktree has uncommitted changes".into());
+        return Err(GateFailure::DirtyWorktree);
     }
     let Some(post) = &report.post else {
-        return Err("post-verification worktree check did not run".into());
+        return Err(GateFailure::InfraError(
+            "post-verification worktree check did not run".into(),
+        ));
     };
-    let after = post
-        .after
-        .as_ref()
-        .map_err(|err| format!("post-verification snapshot failed: {err}"))?;
+    let after = post.after.as_ref().map_err(|err| {
+        GateFailure::InfraError(format!("post-verification snapshot failed: {err}"))
+    })?;
     if after != before {
-        return Err("ticket worktree changed during verification".into());
+        return Err(GateFailure::PostSnapshotDrift);
     }
-    post.candidate
-        .as_ref()
-        .map_err(|err| format!("ticket branch is not ready to merge: {err}"))?;
+    post.candidate.as_ref().map_err(|err| {
+        GateFailure::BranchNotReady(format!("ticket branch is not ready to merge: {err}"))
+    })?;
     Ok(())
 }
 

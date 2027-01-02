@@ -837,6 +837,7 @@ impl Dispatcher {
             client_request_key,
             expected_project_revision,
             verify_cmd,
+            max_retries,
             ..
         } = request
         else {
@@ -869,6 +870,7 @@ impl Dispatcher {
             || verify_cmd
                 .as_deref()
                 .is_some_and(|cmd| !valid_verify_cmd(cmd))
+            || max_retries.is_some_and(|retries| retries > u32::from(u8::MAX))
             || prompt.len() > 8192
             || prompt.contains('\0')
             || (*mode == CreateTicketMode::Headless && prompt.trim().is_empty())
@@ -925,6 +927,7 @@ impl Dispatcher {
             client_request_key: key,
             verify_cmd,
             goldfish_review,
+            max_retries,
             ..
         } = request
         else {
@@ -968,6 +971,7 @@ impl Dispatcher {
                         parent_id: parent_id.as_deref(),
                         verify_cmd: verify_cmd.as_deref(),
                         goldfish_review,
+                        max_retries,
                     },
                     (registry, &events, &endpoint),
                     Some(&probed_harnesses),

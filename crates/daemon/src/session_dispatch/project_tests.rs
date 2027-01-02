@@ -254,6 +254,7 @@ async fn exercise_selection_barrier(shutdown_before_release: bool) {
         expected_project_revision: Some(0),
         verify_cmd: None,
         goldfish_review: false,
+        max_retries: None,
     };
     assert_eq!(reply(route(&queue, create)).await, busy);
     assert_eq!(
@@ -513,6 +514,7 @@ async fn assert_overlapping_requests_are_busy(endpoint: &OsStr, select: &Value, 
         expected_project_revision: Some(revision),
         verify_cmd: None,
         goldfish_review: false,
+        max_retries: None,
     }));
     let (refresh_busy, select_busy, create_busy) = tokio::join!(
         request(endpoint, &refresh),
@@ -1067,6 +1069,7 @@ async fn check_active_removal_failure(fail_reap: bool) {
             parent_id: None,
             verify_cmd: None,
             goldfish_review: false,
+            max_retries: None,
         },
         (registry.clone(), &events, &endpoint),
     )
@@ -1217,6 +1220,7 @@ async fn tc_114_07_auth_reprobe_waits_for_all_removal_phases() {
             parent_id: None,
             verify_cmd: None,
             goldfish_review: false,
+            max_retries: None,
         },
         (registry.clone(), &events, &endpoint),
     )
@@ -1457,6 +1461,7 @@ async fn tc_47_40_create_ticket_goldfish_review_plumbs_and_changes_fingerprint()
         expected_project_revision: Some(revision),
         verify_cmd: None,
         goldfish_review: true,
+        max_retries: None,
     }));
     let first = request(&endpoint, &create_true).await;
     assert_eq!(first["response"], "ok", "first reply: {first:?}");

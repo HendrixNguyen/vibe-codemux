@@ -26,6 +26,10 @@ pub enum Event {
         feedback: String,
         max_retries: u8,
     },
+    VerificationExhausted {
+        error: String,
+        max_retries: u8,
+    },
     VerificationPassed {
         clean: bool,
         non_empty: bool,
@@ -189,6 +193,15 @@ pub fn transition(lane: Option<&TicketLane>, event: &Event) -> Option<Transition
                 max_retries,
             },
         ) if attempt < max_retries => (working(), Effect::WritePty(feedback.as_bytes().to_vec())),
+        (
+            Some(L::InReview { attempt, .. }),
+            Event::VerificationExhausted { error, max_retries },
+        ) if attempt >= max_retries => (
+            L::Failed {
+                error: error.clone(),
+            },
+            Effect::None,
+        ),
         (
             Some(L::InReview { .. }),
             Event::VerificationPassed {

@@ -336,6 +336,7 @@ pub async fn wait_for_lane(
 pub struct TestSessionOptions {
     pub project_config: Option<String>,
     pub external_shutdown: bool,
+    pub max_retries: Option<u32>,
 }
 
 pub struct TestSession {
@@ -398,6 +399,7 @@ impl TestSession {
                 parent_id: None,
                 verify_cmd,
                 goldfish_review: false,
+                max_retries: options.max_retries,
             },
             (viewport.registry(), &publisher, &endpoint),
         )

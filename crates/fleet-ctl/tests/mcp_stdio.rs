@@ -767,3 +767,52 @@ fn tc_47_13_mcp_spawn_worker_goldfish_review() {
         }
     ));
 }
+
+#[test]
+fn tc_46_08_mcp_spawn_worker_max_retries() {
+    let server = MockServer::start(2, |_| ControlReply::Ok {
+        ticket_id: Some("T-460".into()),
+    });
+    let stdin = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_worker\",\"arguments\":{\"harness\":\"codex\",\"title\":\"Zero\",\"prompt\":\"Work\",\"max_retries\":0}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_worker\",\"arguments\":{\"harness\":\"codex\",\"title\":\"Default\",\"prompt\":\"Work\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_worker\",\"arguments\":{\"harness\":\"codex\",\"title\":\"TooHigh\",\"prompt\":\"Work\",\"max_retries\":256}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_worker\",\"arguments\":{\"harness\":\"codex\",\"title\":\"Negative\",\"prompt\":\"Work\",\"max_retries\":-1}}}\n",
+    );
+    let (out, frames) = run_mcp_session(server.endpoint(), &[], None, stdin);
+    assert!(out.status.success());
+    assert_eq!(frames.len(), 5);
+
+    let tools = frames[0]["result"]["tools"].as_array().unwrap();
+    let spawn_tool = tools
+        .iter()
+        .find(|t| t["name"] == "spawn_worker")
+        .expect("spawn_worker tool");
+    assert_eq!(
+        spawn_tool["inputSchema"]["properties"]["max_retries"]["type"],
+        "integer"
+    );
+
+    assert_eq!(frames[1]["result"]["isError"], false);
+    assert_eq!(frames[2]["result"]["isError"], false);
+    assert_eq!(frames[3]["error"]["code"], -32602);
+    assert_eq!(frames[4]["error"]["code"], -32602);
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(matches!(
+        &reqs[0],
+        ClientRequest::CreateTicket {
+            max_retries: Some(0),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &reqs[1],
+        ClientRequest::CreateTicket {
+            max_retries: None,
+            ..
+        }
+    ));
+}

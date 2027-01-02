@@ -45,6 +45,7 @@ impl fmt::Display for HarnessUnavailableError {
 impl Error for HarnessUnavailableError {}
 
 /// The profile and absolute executable path selected by preflight.
+#[derive(Clone)]
 pub struct ResolvedHarness {
     pub profile: HarnessProfile,
     pub executable: PathBuf,

@@ -154,6 +154,7 @@ impl Fixture {
             expected_project_revision: None,
             verify_cmd: None,
             goldfish_review: false,
+            max_retries: None,
         };
         let reply = ipc::send_command(&self.endpoint, &request, WORKTREE_READY_DEADLINE)
             .await

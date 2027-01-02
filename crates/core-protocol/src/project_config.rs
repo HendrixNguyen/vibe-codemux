@@ -6,6 +6,9 @@ use std::{
 
 use serde::Deserialize;
 
+/// Default auto-fix retry budget when neither project config nor ticket specifies one.
+pub const DEFAULT_MAX_RETRIES: u32 = 3;
+
 /// Settings from a project's `.fleet/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -23,6 +26,8 @@ pub struct ProjectConfig {
     pub goldfish_review: bool,
     /// Optional explicit reviewer harness override (defaults to a different ready harness).
     pub reviewer_harness: Option<String>,
+    /// Auto-fix retry budget (`0` disables auto-fix; `None` uses [`DEFAULT_MAX_RETRIES`]).
+    pub max_retries: Option<u32>,
 }
 
 impl Default for ProjectConfig {
@@ -36,11 +41,17 @@ impl Default for ProjectConfig {
             verify_timeout_secs: 300,
             goldfish_review: false,
             reviewer_harness: None,
+            max_retries: None,
         }
     }
 }
 
 impl ProjectConfig {
+    /// Returns the configured auto-fix retry budget or [`DEFAULT_MAX_RETRIES`].
+    pub fn effective_max_retries(&self) -> u32 {
+        self.max_retries.unwrap_or(DEFAULT_MAX_RETRIES)
+    }
+
     /// Loads settings from the given repository root. A missing file or field
     /// uses the default; a malformed or unreadable file returns an error.
     /// This does not run commands, touch junction targets, or enforce limits.

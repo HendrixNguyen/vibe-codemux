@@ -223,8 +223,9 @@ async fn tc_45_38_config_timeout_kills_verifier_tree() {
         CreateTicketMode::Interactive,
         Some(&verify_cmd),
         TestSessionOptions {
-            project_config: Some("verify_timeout_secs = 1\n".into()),
+            project_config: Some("verify_timeout_secs = 1\nmax_retries = 0\n".into()),
             external_shutdown: false,
+            max_retries: None,
         },
     )
     .await;
@@ -310,6 +311,7 @@ async fn tc_45_40_daemon_shutdown_mid_verify_kills_subtree() {
         TestSessionOptions {
             project_config: None,
             external_shutdown: true,
+            max_retries: None,
         },
     )
     .await;

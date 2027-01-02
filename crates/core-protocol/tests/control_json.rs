@@ -49,6 +49,7 @@ fn create_ticket_preserves_parent_and_accepts_a_root_ticket() {
                 expected_project_revision: None,
                 verify_cmd: None,
                 goldfish_review: false,
+                max_retries: None,
             },
             wire.clone(),
         );
@@ -770,6 +771,7 @@ fn tc_39_01_create_ticket_verify_cmd_and_triage_actions() {
             expected_project_revision: None,
             verify_cmd: None,
             goldfish_review: false,
+            max_retries: None,
         }
     );
     assert_eq!(
@@ -789,6 +791,7 @@ fn tc_39_01_create_ticket_verify_cmd_and_triage_actions() {
             expected_project_revision: None,
             verify_cmd: Some("cargo test --locked".into()),
             goldfish_review: false,
+            max_retries: None,
         },
         json!({
             "protocol_version": 1,
@@ -879,5 +882,66 @@ fn tc_47_11_create_ticket_goldfish_review_is_wire_v1_compatible() {
 
     let mut bad_wire = legacy_wire;
     bad_wire["goldfish_review"] = json!("yes");
+    assert!(serde_json::from_value::<ControlMessage<ClientRequest>>(bad_wire).is_err());
+}
+
+#[test]
+fn tc_46_07_max_retries_wire_v1_and_project_config_compat() {
+    use core_protocol::{DEFAULT_MAX_RETRIES, ProjectConfig};
+
+    assert_eq!(DEFAULT_MAX_RETRIES, 3);
+    let default_cfg = ProjectConfig::default();
+    assert_eq!(default_cfg.max_retries, None);
+    assert_eq!(default_cfg.effective_max_retries(), 3);
+
+    let cfg_zero = ProjectConfig::load_with_reader(std::path::Path::new("/tmp/repo"), |_| {
+        Ok(Some("max_retries = 0\n".into()))
+    })
+    .unwrap();
+    assert_eq!(cfg_zero.max_retries, Some(0));
+    assert_eq!(cfg_zero.effective_max_retries(), 0);
+
+    let cfg_five = ProjectConfig::load_with_reader(std::path::Path::new("/tmp/repo"), |_| {
+        Ok(Some("max_retries = 5\n".into()))
+    })
+    .unwrap();
+    assert_eq!(cfg_five.max_retries, Some(5));
+    assert_eq!(cfg_five.effective_max_retries(), 5);
+
+    let legacy_wire = json!({
+        "protocol_version": 1,
+        "request": "create_ticket",
+        "title": "Retry me",
+        "harness_id": "codex",
+        "base_branch": "main",
+        "prompt": "Do work."
+    });
+    let decoded: ControlMessage<ClientRequest> =
+        serde_json::from_value(legacy_wire.clone()).unwrap();
+    assert!(matches!(
+        decoded.payload,
+        ClientRequest::CreateTicket {
+            max_retries: None,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy_wire);
+
+    for retries in [0_u32, 2_u32] {
+        let mut wire = legacy_wire.clone();
+        wire["max_retries"] = json!(retries);
+        let msg: ControlMessage<ClientRequest> = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            msg.payload,
+            ClientRequest::CreateTicket {
+                max_retries: Some(r),
+                ..
+            } if r == retries
+        ));
+        assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
+    }
+
+    let mut bad_wire = legacy_wire;
+    bad_wire["max_retries"] = json!(-1);
     assert!(serde_json::from_value::<ControlMessage<ClientRequest>>(bad_wire).is_err());
 }

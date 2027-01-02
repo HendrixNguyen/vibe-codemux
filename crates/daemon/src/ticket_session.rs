@@ -5,7 +5,7 @@ mod lanes;
 pub(crate) mod parent_notice;
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -58,6 +58,7 @@ impl std::error::Error for AdmissionSnapshotError {
     }
 }
 
+#[derive(Clone)]
 pub struct SessionOptions {
     pub workspace: PathBuf,
     pub ticket: String,
@@ -74,6 +75,16 @@ pub struct CreateSessionParams<'a> {
     pub parent_id: Option<&'a str>,
     pub verify_cmd: Option<&'a str>,
     pub goldfish_review: bool,
+    pub max_retries: Option<u32>,
+}
+
+struct RespawnSpec {
+    options: SessionOptions,
+    workspace: PathBuf,
+    harness: ResolvedHarness,
+    ipc_endpoint: OsString,
+    is_lead: bool,
+    probed_harnesses: Option<BTreeMap<String, ProjectHarness>>,
 }
 
 enum PendingStop {
@@ -95,7 +106,8 @@ enum PendingStopOutcome {
 
 pub struct TicketSession {
     ticket: String,
-    pty: PtySession,
+    pty: Option<PtySession>,
+    pty_size: PtySize,
     registry: ViewportRegistry,
     viewport: ViewportInput,
     exits: mpsc::UnboundedReceiver<PtyExitEvent>,
@@ -106,6 +118,8 @@ pub struct TicketSession {
     lanes: Option<Lanes>,
     pending_stop: Option<PendingStop>,
     pending_verify: Option<lanes::PendingVerify>,
+    pending_loopback: Option<lanes::LoopbackPlan>,
+    respawn_spec: Option<RespawnSpec>,
     abort_requested: bool,
     watched_ticket: Option<TaskTicket>,
     watcher: Option<Watcher>,
@@ -147,6 +161,7 @@ impl TicketSession {
             parent_id,
             verify_cmd,
             goldfish_review,
+            max_retries,
         } = params;
         let is_lead = parent_id.is_none();
         let admission = project.provision_and_start(
@@ -170,6 +185,7 @@ impl TicketSession {
                     verify_cmd,
                     is_lead,
                     goldfish_review,
+                    max_retries,
                     probed_harnesses,
                 )?;
                 // Attach and scan before launching: a registration failure is still
@@ -293,6 +309,7 @@ impl TicketSession {
             None,
             false,
             false,
+            None,
             None,
         )?
         .spawn(registry)
@@ -452,6 +469,7 @@ impl TicketSession {
             None,
             ticket.parent_id.is_none(),
             false,
+            None,
             probed_harnesses,
         )
         .map_err(|_| RequestError::SessionIo)?;
@@ -566,64 +584,195 @@ impl TicketSession {
         } else {
             Ok(())
         };
-        let result = match published {
-            Ok(()) => tokio::select! {
-                biased;
-                () = &mut shutdown => Ok(false),
-                result = self.pump(&mut commands, &events) => result.map(|()| true),
-            },
+
+        let mut terminal_event: Option<PtyExitEvent> = None;
+        let mut pty_exited_published = false;
+        let mut run_result: io::Result<bool> = match published {
+            Ok(()) => Ok(true),
             Err(error) => Err(error),
         };
-        commands.close();
-        self.notices.close();
-        if let Some(pending) = self.pending_stop.take() {
-            match pending {
-                PendingStop::Scanning(handle) => handle.abort(),
-                PendingStop::Publishing {
-                    handle,
-                    event,
-                    decision,
-                    diff,
-                } => {
-                    if let Ok(Ok(published)) = handle.await {
-                        for warning in published.cleanup_warnings {
-                            eprintln!(
-                                "event=artifact_temp_cleanup_failed path={:?} message={:?}",
-                                warning.temporary,
-                                warning.error.to_string()
-                            );
-                        }
-                        if let Some(lanes) = &mut self.lanes {
-                            lanes.commit_stop_publish(event, decision, diff, &events)?;
+
+        if matches!(run_result, Ok(true)) {
+            loop {
+                run_result = tokio::select! {
+                    biased;
+                    () = &mut shutdown => Ok(false),
+                    result = self.pump(&mut commands, &events) => result.map(|()| true),
+                };
+
+                if let Some(pending) = self.pending_stop.take() {
+                    match pending {
+                        PendingStop::Scanning(handle) => handle.abort(),
+                        PendingStop::Publishing {
+                            handle,
+                            event,
+                            decision,
+                            diff,
+                        } => {
+                            if let Ok(Ok(published)) = handle.await {
+                                for warning in published.cleanup_warnings {
+                                    eprintln!(
+                                        "event=artifact_temp_cleanup_failed path={:?} message={:?}",
+                                        warning.temporary,
+                                        warning.error.to_string()
+                                    );
+                                }
+                                if let Some(lanes) = &mut self.lanes {
+                                    lanes.commit_stop_publish(event, decision, diff, &events)?;
+                                }
+                            }
                         }
                     }
                 }
+
+                if self.abort_requested || !matches!(&run_result, Ok(true)) {
+                    break;
+                }
+
+                let event = match self.reap_current_pty().await {
+                    Ok(event) => event,
+                    Err(err) => {
+                        run_result = Err(err);
+                        break;
+                    }
+                };
+
+                let can_respawn = self
+                    .lanes
+                    .as_ref()
+                    .is_some_and(|l| l.mode() == CreateTicketMode::Headless && l.has_verify_cmd());
+
+                if !can_respawn
+                    || event.outcome != (core_protocol::PtyExitOutcome::Exited { code: 0 })
+                {
+                    self.stop_watcher_and_scan_final(&events).await?;
+                    self.retire_and_publish_exit(&event, &events)?;
+                    pty_exited_published = true;
+
+                    let pending_verify = self.pending_verify.take();
+                    if let Some(lanes) = &mut self.lanes {
+                        let _ = lanes
+                            .complete_step(&event.outcome, pending_verify, false, &events, async {
+                                (&mut shutdown).await;
+                                lanes::PostExitCancel::Shutdown
+                            })
+                            .await?;
+                    }
+                    terminal_event = Some(event);
+                    break;
+                }
+
+                // Keep the live diff watcher running across headless respawns; only
+                // publish the latest pre-verification diff scan before `complete_step`.
+                self.scan_final_diff(&events).await?;
+
+                if let Some(plan) = self.pending_loopback.take() {
+                    if let Some(mut lanes) = self.lanes.take() {
+                        let respawned = lanes.mode() == CreateTicketMode::Headless
+                            && self.try_respawn_headless(&mut lanes, plan, &events)?;
+                        self.lanes = Some(lanes);
+                        if respawned {
+                            continue;
+                        }
+                    }
+                    terminal_event = Some(event);
+                    break;
+                }
+
+                let pending_verify = self.pending_verify.take();
+                if let Some(mut lanes) = self.lanes.take() {
+                    let ticket_id = self.ticket.clone();
+                    let aborted = Arc::new(AtomicBool::new(false));
+                    let aborted_flag = Arc::clone(&aborted);
+                    let cancel_fut = async {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                () = &mut shutdown => return lanes::PostExitCancel::Shutdown,
+                                cmd = commands.recv() => {
+                                    match cmd {
+                                        Some(cmd) => {
+                                            let is_abort = matches!(
+                                                &cmd.request,
+                                                ClientRequest::TriageAction {
+                                                    ticket_id: id,
+                                                    action: TriageAction::AbortTicket,
+                                                } if id == &ticket_id
+                                            );
+                                            if is_abort {
+                                                aborted_flag.store(true, Ordering::Release);
+                                                let _ = cmd.reply.send(ControlReply::Ok { ticket_id: None });
+                                                return lanes::PostExitCancel::Abort;
+                                            }
+                                            let _ = cmd.reply.send(ControlReply::Error {
+                                                code: RequestError::NotFound,
+                                            });
+                                        }
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let step_res = lanes
+                        .complete_step(&event.outcome, pending_verify, false, &events, cancel_fut)
+                        .await;
+                    if aborted.load(Ordering::Acquire) {
+                        self.abort_requested = true;
+                    }
+                    match step_res {
+                        Ok(lanes::CompleteOutcome::Retry(plan)) => {
+                            if self.abort_requested {
+                                let _ =
+                                    lanes.fail_loopback_delivery("verification cancelled", &events);
+                                self.lanes = Some(lanes);
+                                terminal_event = Some(event);
+                                break;
+                            }
+                            let respawned =
+                                self.try_respawn_headless(&mut lanes, *plan, &events)?;
+                            self.lanes = Some(lanes);
+                            if respawned {
+                                continue;
+                            }
+                            terminal_event = Some(event);
+                            break;
+                        }
+                        Ok(lanes::CompleteOutcome::Done) => {
+                            self.lanes = Some(lanes);
+                            self.stop_watcher().await?;
+                            self.retire_and_publish_exit(&event, &events)?;
+                            pty_exited_published = true;
+                            terminal_event = Some(event);
+                            break;
+                        }
+                        Err(err) => {
+                            self.lanes = Some(lanes);
+                            run_result = Err(err);
+                            terminal_event = Some(event);
+                            break;
+                        }
+                    }
+                } else {
+                    terminal_event = Some(event);
+                    break;
+                }
             }
         }
-        let final_registration = if matches!(&result, Ok(true)) {
-            // A successful pump has already received the worker exit. The
-            // last edit can precede it by less than the watcher's debounce.
-            self.watcher
-                .as_ref()
-                .and_then(|watcher| watcher.registration(&self.ticket).cloned())
+
+        commands.close();
+        self.notices.close();
+
+        let final_scan = if matches!(&run_result, Ok(true)) && !pty_exited_published {
+            self.stop_watcher_and_scan_final(&events).await
         } else {
-            None
+            self.stop_watcher().await
         };
-        let watcher_stopped = self.stop_watcher().await;
-        let final_update = if let Some(registration) = final_registration {
-            match tokio::task::spawn_blocking(move || registration.scan()).await {
-                Ok(Ok(stats)) => self.publish_diff(stats, &events),
-                // Like the watcher, preserve the last valid diff on a scan error.
-                Ok(Err(_)) => Ok(()),
-                Err(error) => Err(io::Error::other(error)),
-            }
-        } else {
-            Ok(())
-        };
+
         let mut lanes = self.lanes.take();
         let mut pending_verify = self.pending_verify.take();
         let abort_requested = self.abort_requested;
-        if (abort_requested || !matches!(&result, Ok(true)))
+        if (abort_requested || !matches!(&run_result, Ok(true)))
             && let Some(pending) = pending_verify.take()
             && let Some(report) = pending.cancel().await
             && abort_requested
@@ -631,29 +780,32 @@ impl TicketSession {
         {
             let _ = lanes.finish_verification(report, &events);
         }
-        let reaped = self.finish().await;
-        watcher_stopped?;
-        final_update?;
-        match result {
-            Ok(true) if !abort_requested => {
-                let event = reaped?;
-                events.publish(ServerEvent::PtyExited {
-                    ticket_id: event.ticket_id,
-                    outcome: event.outcome.clone(),
-                })?;
-                if let Some(lanes) = lanes {
-                    lanes
-                        .complete(&event.outcome, pending_verify, &events, &mut shutdown)
-                        .await?;
+
+        let reaped = match terminal_event {
+            Some(event) => {
+                self._hook_config = None;
+                self._lead_context = None;
+                if pty_exited_published {
+                    Ok(event)
+                } else {
+                    self.registry
+                        .retire(&self.ticket, &self.viewport)
+                        .map(|_| event)
                 }
-                Ok(())
             }
+            None => self.finish().await,
+        };
+        final_scan?;
+
+        match run_result {
             Ok(true) => {
                 let event = reaped?;
-                events.publish(ServerEvent::PtyExited {
-                    ticket_id: event.ticket_id,
-                    outcome: event.outcome,
-                })?;
+                if !pty_exited_published {
+                    events.publish(ServerEvent::PtyExited {
+                        ticket_id: event.ticket_id,
+                        outcome: event.outcome,
+                    })?;
+                }
                 Ok(())
             }
             Ok(false) => check_shutdown(reaped?),
@@ -665,6 +817,120 @@ impl TicketSession {
                 )),
             },
         }
+    }
+
+    async fn scan_final_diff(&mut self, events: &EventPublisher) -> io::Result<()> {
+        let registration = self
+            .watcher
+            .as_ref()
+            .and_then(|watcher| watcher.registration(&self.ticket).cloned());
+        if let Some(registration) = registration {
+            match tokio::task::spawn_blocking(move || registration.scan()).await {
+                Ok(Ok(stats)) => self.publish_diff(stats, events)?,
+                Ok(Err(_)) => {}
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
+        Ok(())
+    }
+
+    async fn stop_watcher_and_scan_final(&mut self, events: &EventPublisher) -> io::Result<()> {
+        let registration = self
+            .watcher
+            .as_ref()
+            .and_then(|watcher| watcher.registration(&self.ticket).cloned());
+        let stopped = self.stop_watcher().await;
+        let scanned = if let Some(registration) = registration {
+            match tokio::task::spawn_blocking(move || registration.scan()).await {
+                Ok(Ok(stats)) => self.publish_diff(stats, events),
+                Ok(Err(_)) => Ok(()),
+                Err(error) => Err(io::Error::other(error)),
+            }
+        } else {
+            Ok(())
+        };
+        stopped?;
+        scanned
+    }
+
+    fn try_respawn_headless(
+        &mut self,
+        lanes: &mut Lanes,
+        plan: lanes::LoopbackPlan,
+        events: &EventPublisher,
+    ) -> io::Result<bool> {
+        match self.respawn_headless(&plan.prompt) {
+            Ok(()) => {
+                lanes.commit_loopback(plan, events)?;
+                Ok(true)
+            }
+            Err(err) => {
+                let msg = format!("{}: headless respawn failed: {err}", plan.exhaustion_error);
+                lanes.fail_loopback_delivery(&msg, events)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn retire_and_publish_exit(
+        &mut self,
+        event: &PtyExitEvent,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        self.registry.retire(&self.ticket, &self.viewport)?;
+        events
+            .publish(ServerEvent::PtyExited {
+                ticket_id: event.ticket_id.clone(),
+                outcome: event.outcome.clone(),
+            })
+            .map(|_| ())
+    }
+
+    async fn reap_current_pty(&mut self) -> io::Result<PtyExitEvent> {
+        let event = reap_pty_parts(
+            self.pty.take(),
+            &mut self.exits,
+            self.exit.take(),
+            &self.reaped,
+            #[cfg(test)]
+            self.fail_reap,
+        )
+        .await?;
+        self._hook_config = None;
+        self._lead_context = None;
+        Ok(event)
+    }
+
+    fn respawn_headless(&mut self, prompt: &str) -> io::Result<()> {
+        let Some(spec) = self.respawn_spec.as_ref() else {
+            return Err(io::Error::other("missing headless respawn spec"));
+        };
+        let (command, hook_config, lead_context) = prepare_command(
+            &spec.options,
+            &spec.workspace,
+            &spec.harness,
+            &spec.ipc_endpoint,
+            CreateTicketMode::Headless,
+            Some(prompt),
+            spec.is_lead,
+            spec.probed_harnesses.as_ref(),
+        )?;
+        let (exit, exits) = mpsc::unbounded_channel();
+        let pty = PtySession::spawn(&self.ticket, command, self.pty_size, exit)?;
+        if let Some(lanes) = &mut self.lanes {
+            lanes.set_managed_hook(
+                hook_config
+                    .as_ref()
+                    .map(hooks::HookConfigGuard::diff_filter),
+            );
+        }
+        self._hook_config = hook_config;
+        self._lead_context = lead_context;
+        self.pty = Some(pty);
+        self.exits = exits;
+        self.exit = None;
+        self.reaped.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Also used if daemon initialization fails after starting this session.
@@ -689,34 +955,19 @@ impl TicketSession {
             fail_reap,
             ..
         } = self;
-        // Native backends request termination on drop but reap on a thread.
-        // Wait for the direct child's status while the daemon is still alive.
-        drop(pty);
         let retirement = registry.retire(&ticket, &viewport);
-        let event = match exit {
-            Some(event) => event,
-            None => timeout(REAP_DEADLINE, exits.recv())
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PTY child did not reap"))?
-                .ok_or_else(|| io::Error::other("PTY reaper ended without child status"))?,
-        };
+        let reaped = reap_pty_parts(
+            pty,
+            &mut exits,
+            exit,
+            &reaped,
+            #[cfg(test)]
+            fail_reap,
+        )
+        .await;
         drop(_hook_config);
-        #[cfg(test)]
-        if fail_reap {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "injected PTY reap timeout",
-            ));
-        }
-        reaped.store(
-            !matches!(
-                event.outcome,
-                core_protocol::PtyExitOutcome::WaitFailed { .. }
-            ),
-            Ordering::Release,
-        );
         retirement?;
-        Ok(event)
+        reaped
     }
 
     async fn pump(
@@ -816,7 +1067,12 @@ impl TicketSession {
                         }
                     }
                 }
-                read = self.pty.read(&mut buffer), if !eof => {
+                read = async {
+                    match self.pty.as_mut() {
+                        Some(pty) => pty.read(&mut buffer).await,
+                        None => std::future::pending().await,
+                    }
+                }, if !eof && self.pty.is_some() => {
                     let count = read?;
                     eof = count == 0;
                     if !eof {
@@ -924,26 +1180,55 @@ impl TicketSession {
                 }, if self.pending_verify.is_some() => {
                     let attempt = self.pending_verify.as_ref().map_or(1, |p| p.attempt);
                     self.pending_verify = None;
-                    if let Some(lanes) = &mut self.lanes {
-                        match report {
-                            Ok(report) => lanes.finish_verification(report, events)?,
-                            Err(err) => {
-                                let report = crate::verifier::VerifyReport {
-                                    outcome: crate::verifier::VerifyOutcome {
-                                        status: crate::verifier::VerifyStatus::SpawnFailed(format!(
-                                            "verification task failed: {err}"
-                                        )),
-                                        attempt,
-                                        log_path: None,
-                                        log_truncated: false,
-                                        tail: crate::verifier::TailBuffer::default(),
-                                        elapsed: std::time::Duration::ZERO,
-                                    },
-                                    post: None,
-                                    review_rejection: None,
-                                };
-                                lanes.finish_verification(report, events)?;
+                    let report = match report {
+                        Ok(report) => report,
+                        Err(err) => crate::verifier::VerifyReport {
+                            outcome: crate::verifier::VerifyOutcome {
+                                status: crate::verifier::VerifyStatus::SpawnFailed(format!(
+                                    "verification task failed: {err}"
+                                )),
+                                attempt,
+                                log_path: None,
+                                log_truncated: false,
+                                head: crate::verifier::HeadBuffer::default(),
+                                tail: crate::verifier::TailBuffer::default(),
+                                total_output_bytes: 0,
+                                elapsed: std::time::Duration::ZERO,
+                            },
+                            post: None,
+                            review_rejection: None,
+                        },
+                    };
+                    if let Some(lanes) = &mut self.lanes
+                        && let lanes::VerificationOutcome::Retry(plan) =
+                            lanes.finish_verification(report, events)?
+                    {
+                        if self.abort_requested {
+                            lanes.fail_loopback_delivery("verification cancelled", events)?;
+                        } else if self.exit.is_none() && !eof && !lanes.awaiting_approval() {
+                            match self.write(&plan.pty_frame).await {
+                                Ok(()) => {
+                                    self.lanes.as_mut().unwrap().commit_loopback(*plan, events)?;
+                                }
+                                Err(err) => {
+                                    let msg = format!(
+                                        "{}: auto-fix PTY delivery failed ({err:?})",
+                                        plan.exhaustion_error
+                                    );
+                                    self.lanes
+                                        .as_mut()
+                                        .unwrap()
+                                        .fail_loopback_delivery(&msg, events)?;
+                                }
                             }
+                        } else if lanes.mode() == CreateTicketMode::Headless {
+                            self.pending_loopback = Some(*plan);
+                        } else {
+                            let msg = format!(
+                                "{} (interactive PTY exited before auto-fix delivery)",
+                                plan.exhaustion_error
+                            );
+                            lanes.fail_loopback_delivery(&msg, events)?;
                         }
                     }
                 }
@@ -1019,9 +1304,13 @@ impl TicketSession {
                 TerminalViewport::validate_size(*rows, *cols)
                     .map_err(|_| RequestError::InvalidRequest)?;
                 self.pty
+                    .as_mut()
+                    .ok_or(RequestError::SessionIo)?
                     .apply_resize(&request)
                     .await
                     .map_err(|_| RequestError::SessionIo)?;
+                self.pty_size.rows = *rows;
+                self.pty_size.cols = *cols;
                 self.viewport
                     .resize(*rows, *cols)
                     .map_err(|_| RequestError::SessionIo)
@@ -1142,6 +1431,7 @@ impl TicketSession {
     }
 
     async fn write(&self, bytes: &[u8]) -> Result<(), RequestError> {
+        let pty = self.pty.as_ref().ok_or(RequestError::SessionIo)?;
         #[cfg(test)]
         {
             self.write_calls
@@ -1150,14 +1440,13 @@ impl TicketSession {
                 .fail_after_prefix
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                self.pty
-                    .write_all(&bytes[..1])
+                pty.write_all(&bytes[..1])
                     .await
                     .map_err(|_| RequestError::SessionIo)?;
                 return Err(RequestError::SessionIo);
             }
         }
-        timeout(COMMAND_TIMEOUT, self.pty.write_all(bytes))
+        timeout(COMMAND_TIMEOUT, pty.write_all(bytes))
             .await
             .map_err(|_| RequestError::SessionIo)?
             .map_err(|_| RequestError::SessionIo)
@@ -1170,6 +1459,7 @@ struct PreparedSession {
     lanes: Option<Lanes>,
     hook_config: Option<hooks::HookConfigGuard>,
     lead_context: Option<crate::lead_context::LeadContextGuard>,
+    respawn_spec: Option<RespawnSpec>,
 }
 
 impl PreparedSession {
@@ -1184,6 +1474,7 @@ impl PreparedSession {
         verify_cmd: Option<&str>,
         is_lead: bool,
         goldfish_review: bool,
+        max_retries: Option<u32>,
         probed_harnesses: Option<&BTreeMap<String, ProjectHarness>>,
     ) -> io::Result<Self> {
         let mut lanes = Lanes::load(
@@ -1194,6 +1485,7 @@ impl PreparedSession {
             verify_cmd,
             mode,
             goldfish_review,
+            max_retries,
             probed_harnesses,
         )?;
         let (command, hook_config, lead_context) = prepare_command(
@@ -1213,12 +1505,21 @@ impl PreparedSession {
                     .map(hooks::HookConfigGuard::diff_filter),
             );
         }
+        let respawn_spec = (mode == CreateTicketMode::Headless).then(|| RespawnSpec {
+            options: options.clone(),
+            workspace: workspace.to_owned(),
+            harness: harness.clone(),
+            ipc_endpoint: ipc_endpoint.to_os_string(),
+            is_lead,
+            probed_harnesses: probed_harnesses.cloned(),
+        });
         Ok(Self {
             ticket: options.ticket.clone(),
             command,
             lanes,
             hook_config,
             lead_context,
+            respawn_spec,
         })
     }
 
@@ -1235,6 +1536,7 @@ impl PreparedSession {
             lanes,
             hook_config,
             lead_context,
+            respawn_spec,
         } = self;
         let size = PtySize::default();
         let viewport = registry.register(&ticket, size.rows, size.cols)?;
@@ -1242,7 +1544,8 @@ impl PreparedSession {
         match PtySession::spawn(&ticket, command, size, exit) {
             Ok(pty) => Ok(TicketSession {
                 ticket,
-                pty,
+                pty: Some(pty),
+                pty_size: size,
                 registry,
                 viewport,
                 exits,
@@ -1253,6 +1556,8 @@ impl PreparedSession {
                 lanes,
                 pending_stop: None,
                 pending_verify: None,
+                pending_loopback: None,
+                respawn_spec,
                 abort_requested: false,
                 watched_ticket: None,
                 watcher: None,
@@ -1271,6 +1576,38 @@ impl PreparedSession {
             }
         }
     }
+}
+
+async fn reap_pty_parts(
+    pty: Option<PtySession>,
+    exits: &mut mpsc::UnboundedReceiver<PtyExitEvent>,
+    exit: Option<PtyExitEvent>,
+    reaped: &AtomicBool,
+    #[cfg(test)] fail_reap: bool,
+) -> io::Result<PtyExitEvent> {
+    drop(pty);
+    let event = match exit {
+        Some(event) => event,
+        None => timeout(REAP_DEADLINE, exits.recv())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PTY child did not reap"))?
+            .ok_or_else(|| io::Error::other("PTY reaper ended without child status"))?,
+    };
+    #[cfg(test)]
+    if fail_reap {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "injected PTY reap timeout",
+        ));
+    }
+    reaped.store(
+        !matches!(
+            event.outcome,
+            core_protocol::PtyExitOutcome::WaitFailed { .. }
+        ),
+        Ordering::Release,
+    );
+    Ok(event)
 }
 
 fn check_shutdown(event: PtyExitEvent) -> io::Result<()> {
@@ -1494,7 +1831,8 @@ mod tests {
         let first_prompt = lanes.prompt_id().unwrap().to_owned();
         let mut session = TicketSession {
             ticket: "T-23".into(),
-            pty,
+            pty: Some(pty),
+            pty_size: PtySize::default(),
             registry,
             viewport,
             exits,
@@ -1504,6 +1842,8 @@ mod tests {
             lanes: Some(lanes),
             pending_stop: None,
             pending_verify: None,
+            pending_loopback: None,
+            respawn_spec: None,
             abort_requested: false,
             watched_ticket: None,
             watcher: None,
@@ -1577,6 +1917,109 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn tc_46_17_live_pty_write_failure_does_not_commit_working() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let endpoint = dir.path().join("ipc.sock");
+        let server = IpcServer::bind(&endpoint).unwrap();
+        let events = server.publisher();
+        let server_task = tokio::spawn(server.run(std::future::pending()));
+        let stream = tokio::net::UnixStream::connect(&endpoint).await.unwrap();
+        let mut reader = tokio::io::BufReader::new(stream);
+        let registry = ViewportRegistry::default();
+        let viewport = registry.register("T-46-17", 24, 80).unwrap();
+        let mut command = PtyCommand::new("/bin/sh");
+        command.args(["-c", "sleep 30"]);
+        let (exit_tx, exits) = mpsc::unbounded_channel();
+        let pty = PtySession::spawn("T-46-17", command, PtySize::default(), exit_tx).unwrap();
+        let mut lanes = Lanes::fixture();
+        let pending = lanes.arm_pending_verify_for_test("T-46-17", dir.path(), "exit 7", 1);
+        assert!(pending.is_some());
+        let mut session = TicketSession {
+            ticket: "T-46-17".into(),
+            pty: Some(pty),
+            pty_size: PtySize::default(),
+            registry,
+            viewport,
+            exits,
+            exit: None,
+            reaped: Arc::default(),
+            fail_reap: false,
+            lanes: Some(lanes),
+            pending_stop: None,
+            pending_verify: pending,
+            pending_loopback: None,
+            respawn_spec: None,
+            abort_requested: false,
+            watched_ticket: None,
+            watcher: None,
+            updates: None,
+            notices: parent_notice::ParentNoticeInbox::default(),
+            _hook_config: None,
+            _lead_context: None,
+            fail_after_prefix: std::sync::atomic::AtomicBool::new(true),
+            write_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        session.pty_size = PtySize::default();
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let handle = tokio::spawn(session.run(cmd_rx, events, std::future::pending()));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_failed = None;
+        let mut line = String::new();
+        while tokio::time::Instant::now() < deadline {
+            line.clear();
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let n = tokio::time::timeout(
+                remaining,
+                tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line),
+            )
+            .await
+            .expect("timed out waiting for Failed event")
+            .unwrap();
+            assert_ne!(n, 0, "IPC stream closed before Failed");
+            let msg: core_protocol::ControlMessage<ServerEvent> =
+                serde_json::from_str(&line).unwrap();
+            if let ServerEvent::TicketUpdated { ticket } = msg.payload
+                && ticket.id == "T-46-17"
+            {
+                assert!(
+                    !matches!(ticket.lane, TicketLane::Working { .. }),
+                    "failed PTY write must not commit Working: {:?}",
+                    ticket.lane
+                );
+                if let TicketLane::Failed { error } = ticket.lane {
+                    saw_failed = Some(error);
+                    break;
+                }
+            }
+        }
+        let error = saw_failed.expect("expected TicketLane::Failed");
+        assert!(error.contains("exit code 7"), "error: {error}");
+        assert!(
+            error.contains("auto-fix PTY delivery failed"),
+            "error: {error}"
+        );
+
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let _ = cmd_tx
+            .send(RoutedRequest {
+                request: ClientRequest::TriageAction {
+                    ticket_id: "T-46-17".into(),
+                    action: TriageAction::AbortTicket,
+                },
+                reply: reply_tx,
+            })
+            .await;
+        let _ = reply_rx.await;
+        handle.await.unwrap().unwrap();
+        server_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn tc_39_06_send_reply_failure_does_not_leave_needs_you() {
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -1598,7 +2041,8 @@ mod tests {
         assert!(lanes.awaiting_approval());
         let mut session = TicketSession {
             ticket: "T-23".into(),
-            pty,
+            pty: Some(pty),
+            pty_size: PtySize::default(),
             registry,
             viewport,
             exits,
@@ -1608,6 +2052,8 @@ mod tests {
             lanes: Some(lanes),
             pending_stop: None,
             pending_verify: None,
+            pending_loopback: None,
+            respawn_spec: None,
             abort_requested: false,
             watched_ticket: None,
             watcher: None,
@@ -1858,7 +2304,8 @@ mod tests {
         let (notice_tx, notice_rx) = mpsc::channel(parent_notice::PARENT_NOTICE_QUEUE);
         let mut session = TicketSession {
             ticket: "T-23".into(),
-            pty,
+            pty: Some(pty),
+            pty_size: PtySize::default(),
             registry,
             viewport,
             exits,
@@ -1868,6 +2315,8 @@ mod tests {
             lanes: Some(Lanes::fixture()),
             pending_stop: None,
             pending_verify: None,
+            pending_loopback: None,
+            respawn_spec: None,
             abort_requested: false,
             watched_ticket: None,
             watcher: None,

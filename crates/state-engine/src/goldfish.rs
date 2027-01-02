@@ -155,57 +155,7 @@ fn verdict_candidates(cleaned: &str) -> Vec<serde_json::Value> {
     candidates
 }
 
-fn strip_terminal_noise(raw: &str) -> String {
-    let mut no_ansi = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            }
-            continue;
-        }
-        no_ansi.push(ch);
-    }
-
-    let normalized = no_ansi.replace("\r\n", "\n");
-    let mut out = String::with_capacity(normalized.len());
-    for (idx, line) in normalized.split('\n').enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let visible = line.rsplit('\r').next().unwrap_or("");
-        for ch in visible.chars() {
-            if !ch.is_control() || ch == '\t' {
-                out.push(ch);
-            }
-        }
-    }
-    out
-}
+use crate::text::strip_terminal_noise;
 
 #[cfg(test)]
 mod tests {

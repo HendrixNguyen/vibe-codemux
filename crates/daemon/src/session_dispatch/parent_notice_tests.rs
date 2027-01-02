@@ -110,6 +110,9 @@ fn afm49_worker_fixture() {
             std::process::exit(1);
         }
         "noop" => {}
+        other if other.starts_with("[fleet auto-fix attempt") => {
+            commit_change(&env::current_dir().unwrap());
+        }
         other => panic!("unexpected afm49 worker prompt: {other}"),
     }
 }
@@ -204,6 +207,29 @@ impl NoticeHarness {
         parent_id: Option<&str>,
         verify_cmd: Option<String>,
     ) -> String {
+        self.create_ticket_with(
+            title,
+            harness_id,
+            prompt,
+            CreateTicketMode::Interactive,
+            parent_id,
+            verify_cmd,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_ticket_with(
+        &self,
+        title: &str,
+        harness_id: &str,
+        prompt: &str,
+        mode: CreateTicketMode,
+        parent_id: Option<&str>,
+        verify_cmd: Option<String>,
+        max_retries: Option<u32>,
+    ) -> String {
         let response = reply(route(
             &self.queue,
             ClientRequest::CreateTicket {
@@ -211,12 +237,13 @@ impl NoticeHarness {
                 harness_id: harness_id.into(),
                 base_branch: "main".into(),
                 prompt: prompt.into(),
-                mode: CreateTicketMode::Interactive,
+                mode,
                 parent_id: parent_id.map(str::to_owned),
                 client_request_key: None,
                 expected_project_revision: None,
                 verify_cmd,
                 goldfish_review: false,
+                max_retries,
             },
         ))
         .await;
@@ -615,4 +642,53 @@ async fn tc_49_10_shutdown_and_operator_removal_emit_no_notice() {
         parent_rx.try_recv().is_err(),
         "stop=true finish_worker must not send parent notice"
     );
+}
+
+#[tokio::test]
+async fn tc_46_22_parent_receives_single_failed_notice_after_retry_exhaustion() {
+    let log_dir = tempfile::tempdir().unwrap();
+    let log_path = log_dir.path().join("lead-exhaust.log");
+    let harness = NoticeHarness::start();
+    let parent_id = harness.start_lead(&log_path).await;
+
+    let fail_child = harness
+        .create_ticket_with(
+            "Exhaust Child",
+            "worker-fixture",
+            "commit",
+            CreateTicketMode::Headless,
+            Some(&parent_id),
+            Some(verify_cmd(VERIFY_FAIL_FIXTURE)),
+            Some(2),
+        )
+        .await;
+
+    let lines = read_log_lines(&log_path, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        current_log_lines(&log_path).len(),
+        1,
+        "parent must receive exactly one notice after retry exhaustion"
+    );
+
+    let fail_ticket = harness
+        .wait_for_lane(&fail_child, |ticket| {
+            matches!(ticket.lane, TicketLane::Failed { .. })
+        })
+        .await;
+    let TicketLane::Failed { error } = fail_ticket.lane else {
+        unreachable!();
+    };
+    assert!(error.contains("exit code 1"), "error: {error}");
+    assert!(error.contains("attempt 2/2"), "error: {error}");
+
+    let notice = parse_notice(&lines[0]);
+    assert_eq!(notice["child_id"], fail_child);
+    assert_eq!(notice["status"], "Failed");
+    assert_eq!(notice["verification"], "failed");
+    let notice_err = notice["error"].as_str().unwrap();
+    assert!(notice_err.contains("exit code 1"), "notice: {notice_err}");
+    assert!(notice_err.contains("attempt 2/2"), "notice: {notice_err}");
+
+    harness.finish().await;
 }

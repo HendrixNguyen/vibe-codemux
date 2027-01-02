@@ -15,7 +15,10 @@ use core_protocol::{
     TicketLane, TicketTelemetry,
 };
 use git2::{BranchType, Oid, Repository};
-use state_engine::{Event, Lifecycle, PtyPromptDetector, Transition, transition};
+use state_engine::{
+    AutoFixInput, Event, Lifecycle, PtyPromptDetector, Transition, format_autofix_prompt,
+    format_exhaustion_error, frame_bracketed_paste, transition,
+};
 use tokio::sync::watch;
 
 static PROMPT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -29,20 +32,42 @@ pub(super) struct PendingVerify {
     pub(super) handle: tokio::task::JoinHandle<VerifyReport>,
 }
 
+pub(super) enum PostExitCancel {
+    Shutdown,
+    Abort,
+}
+
 async fn await_or_cancel(
     mut pending: PendingVerify,
-    shutdown: impl Future<Output = ()>,
-) -> Option<VerifyReport> {
+    cancel: impl Future<Output = PostExitCancel>,
+) -> Result<VerifyReport, PostExitCancel> {
     let mut handle = pending.handle;
     tokio::select! {
         biased;
-        () = shutdown => {
+        reason = cancel => {
             if let Some(tx) = pending.cancel.take() {
                 let _ = tx.send(true);
             }
-            handle.await.ok()
+            let _ = handle.await;
+            Err(reason)
         }
-        res = &mut handle => res.ok(),
+        res = &mut handle => match res {
+            Ok(report) => Ok(report),
+            Err(err) => Ok(VerifyReport {
+                outcome: crate::verifier::VerifyOutcome {
+                    status: VerifyStatus::SpawnFailed(format!("verification task failed: {err}")),
+                    attempt: pending.attempt,
+                    log_path: None,
+                    log_truncated: false,
+                    head: crate::verifier::HeadBuffer::default(),
+                    tail: crate::verifier::TailBuffer::default(),
+                    total_output_bytes: 0,
+                    elapsed: Duration::ZERO,
+                },
+                post: None,
+                review_rejection: None,
+            }),
+        },
     }
 }
 
@@ -83,6 +108,7 @@ pub(super) struct Lanes {
     base: String,
     verify_cmd: Option<String>,
     verify_timeout: Duration,
+    max_retries: u8,
     review_snapshot: Option<DiffSnapshot>,
     verification_attempt: Option<u8>,
     passive_detection: bool,
@@ -97,6 +123,37 @@ pub(super) struct Lanes {
     hook_pending: bool,
     hook_prompt: Option<(usize, String)>,
     goldfish: Option<crate::goldfish_review::ReviewPlan>,
+}
+
+pub(super) struct LoopbackRequest {
+    pub(super) attempt: u8,
+    pub(super) retryable: bool,
+    pub(super) prompt: String,
+    pub(super) exhaustion_error: String,
+}
+
+pub(super) struct LoopbackPlan {
+    pub(super) event: Event,
+    pub(super) decision: Transition,
+    pub(super) pty_frame: Vec<u8>,
+    pub(super) prompt: String,
+    pub(super) exhaustion_error: String,
+}
+
+pub(super) enum LoopbackDecision {
+    Retry(Box<LoopbackPlan>),
+    Exhausted,
+}
+
+pub(super) enum VerificationOutcome {
+    Passed,
+    Failed,
+    Retry(Box<LoopbackPlan>),
+}
+
+pub(super) enum CompleteOutcome {
+    Done,
+    Retry(Box<LoopbackPlan>),
 }
 
 pub(super) struct StopScanInput {
@@ -169,6 +226,7 @@ impl Lanes {
             base: String::new(),
             verify_cmd: None,
             verify_timeout: Duration::from_secs(300),
+            max_retries: core_protocol::DEFAULT_MAX_RETRIES as u8,
             review_snapshot: None,
             verification_attempt: None,
             passive_detection: true,
@@ -195,6 +253,7 @@ impl Lanes {
         verify_cmd_override: Option<&str>,
         mode: CreateTicketMode,
         goldfish_review: bool,
+        max_retries_override: Option<u32>,
         probed_harnesses: Option<
             &std::collections::BTreeMap<String, core_protocol::ProjectHarness>,
         >,
@@ -207,6 +266,10 @@ impl Lanes {
         if config.verify_timeout_secs == 0 {
             return Err(invalid("verify_timeout_secs must be at least 1"));
         }
+        let effective_max_retries =
+            max_retries_override.unwrap_or_else(|| config.effective_max_retries());
+        let max_retries = u8::try_from(effective_max_retries)
+            .map_err(|_| invalid("max_retries must be at most 255"))?;
         let effective_verify_cmd = verify_cmd_override.or(config.verify_cmd.as_deref());
         if effective_verify_cmd.is_some_and(|cmd| cmd.trim().is_empty()) {
             return Err(invalid("verify_cmd must not be blank"));
@@ -241,6 +304,7 @@ impl Lanes {
             base: config.base_branch,
             verify_cmd: verify_cmd.clone(),
             verify_timeout: Duration::from_secs(config.verify_timeout_secs),
+            max_retries,
             review_snapshot: None,
             verification_attempt: None,
             passive_detection: verify_cmd.is_some(),
@@ -707,7 +771,7 @@ impl Lanes {
             artifact_root,
         };
         let before = self.review_snapshot.clone();
-        let goldfish = self.goldfish.take();
+        let goldfish = self.goldfish.clone();
         let ticket_id = self.ticket.id.clone();
         let source = self.snapshot_source();
         let (tx, mut rx) = watch::channel(false);
@@ -781,13 +845,108 @@ impl Lanes {
         })
     }
 
+    #[cfg(all(test, unix))]
+    pub(super) fn arm_pending_verify_for_test(
+        &mut self,
+        ticket_id: &str,
+        workspace: &Path,
+        verify_cmd: &str,
+        attempt: u8,
+    ) -> Option<PendingVerify> {
+        self.ticket.id = ticket_id.to_owned();
+        self.workspace = workspace.to_owned();
+        self.verify_cmd = Some(verify_cmd.to_owned());
+        self.set_in_review_for_test("verify_cmd", attempt);
+        self.review_snapshot = Some(DiffSnapshot {
+            base_oid: "1111111111111111111111111111111111111111".into(),
+            head_oid: "2222222222222222222222222222222222222222".into(),
+            dirty: false,
+            stats: Default::default(),
+            patch: Vec::new(),
+        });
+        self.start_verification(None)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn set_in_review_for_test(&mut self, verifier: &str, attempt: u8) {
+        self.ticket.lane = TicketLane::InReview {
+            verifier: verifier.to_owned(),
+            attempt,
+        };
+        self.lifecycle = Lifecycle::from_state(self.ticket.lane.clone(), attempt);
+    }
+
+    pub(super) fn mode(&self) -> CreateTicketMode {
+        self.mode
+    }
+
+    pub(super) fn has_verify_cmd(&self) -> bool {
+        self.verify_cmd.is_some()
+    }
+
+    /// Shared loopback decision entry point for verifier failures and AFM-48 Goldfish critiques.
+    pub(super) fn plan_loopback_or_fail(
+        &mut self,
+        req: LoopbackRequest,
+        events: &EventPublisher,
+    ) -> io::Result<LoopbackDecision> {
+        if req.retryable && req.attempt < self.max_retries {
+            let event = Event::VerificationFailed {
+                feedback: req.prompt.clone(),
+                max_retries: self.max_retries,
+            };
+            if let Some(decision) = self.lifecycle.plan(&event) {
+                let pty_frame = frame_bracketed_paste(&req.prompt);
+                return Ok(LoopbackDecision::Retry(Box::new(LoopbackPlan {
+                    event,
+                    decision,
+                    pty_frame,
+                    prompt: req.prompt,
+                    exhaustion_error: req.exhaustion_error,
+                })));
+            }
+        }
+        let exhausted = Event::VerificationExhausted {
+            error: req.exhaustion_error.clone(),
+            max_retries: self.max_retries,
+        };
+        if let Some(decision) = self.lifecycle.plan(&exhausted) {
+            self.apply_lifecycle_transition(&exhausted, decision, events)?;
+        } else {
+            self.fail(&req.exhaustion_error, events)?;
+        }
+        Ok(LoopbackDecision::Exhausted)
+    }
+
+    pub(super) fn commit_loopback(
+        &mut self,
+        plan: LoopbackPlan,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        self.review_snapshot = None;
+        self.verification_attempt = None;
+        self.hook_pending = false;
+        self.hook_prompt = None;
+        self.attempted_prompt = None;
+        self.delivered_row = None;
+        self.apply_lifecycle_transition(&plan.event, plan.decision, events)
+    }
+
+    pub(super) fn fail_loopback_delivery(
+        &mut self,
+        reason: &str,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        self.fail(reason, events)
+    }
+
     pub(super) fn finish_verification(
         &mut self,
         report: VerifyReport,
         events: &EventPublisher,
-    ) -> io::Result<()> {
+    ) -> io::Result<VerificationOutcome> {
         if !matches!(self.ticket.lane, TicketLane::InReview { .. }) {
-            return Ok(());
+            return Ok(VerificationOutcome::Failed);
         }
         let (status_label, exit_code) = match &report.outcome.status {
             VerifyStatus::Passed => ("passed", None),
@@ -808,12 +967,15 @@ impl Lanes {
             report.outcome.elapsed.as_millis()
         );
         let Some(before) = self.review_snapshot.as_ref() else {
-            return self.fail("missing review snapshot", events);
+            self.fail("missing review snapshot", events)?;
+            return Ok(VerificationOutcome::Failed);
         };
         match verifier::gate(before, &report) {
             Ok(()) => {
                 if let Some(rejection) = report.review_rejection.as_deref() {
-                    return self.fail(rejection, events);
+                    // AFM-48 will route Goldfish REQUEST_CHANGES through `plan_loopback_or_fail`.
+                    self.fail(rejection, events)?;
+                    return Ok(VerificationOutcome::Failed);
                 }
                 let event = Event::VerificationPassed {
                     clean: true,
@@ -823,24 +985,99 @@ impl Lanes {
                     .lifecycle
                     .plan(&event)
                     .ok_or_else(|| io::Error::other("invalid lane after verification"))?;
-                self.apply_lifecycle_transition(&event, decision, events)
+                self.apply_lifecycle_transition(&event, decision, events)?;
+                Ok(VerificationOutcome::Passed)
             }
-            Err(reason) => self.fail(&reason, events),
+            Err(gate_failure) => {
+                let req = if let Some(kind) =
+                    gate_failure.to_failure_kind(self.verify_timeout.as_secs())
+                {
+                    let head_output = report.outcome.head.text();
+                    let tail_output = report.outcome.tail.text();
+                    let log_path_str = report
+                        .outcome
+                        .log_path
+                        .as_ref()
+                        .map(|p| p.display().to_string());
+                    let prompt = format_autofix_prompt(&AutoFixInput {
+                        kind: kind.clone(),
+                        attempt: report.outcome.attempt,
+                        max_retries: self.max_retries,
+                        verify_cmd: self.verify_cmd.as_deref(),
+                        log_path: log_path_str.as_deref(),
+                        head_output: &head_output,
+                        tail_output: &tail_output,
+                        total_output_bytes: report.outcome.total_output_bytes,
+                    });
+                    let tail_line = report.outcome.last_nonempty_line();
+                    let exhaustion_error = format_exhaustion_error(
+                        &kind,
+                        report.outcome.attempt,
+                        self.max_retries,
+                        log_path_str.as_deref(),
+                        tail_line.as_deref(),
+                    );
+                    LoopbackRequest {
+                        attempt: report.outcome.attempt,
+                        retryable: gate_failure.is_retryable(),
+                        prompt,
+                        exhaustion_error,
+                    }
+                } else {
+                    LoopbackRequest {
+                        attempt: report.outcome.attempt,
+                        retryable: false,
+                        prompt: String::new(),
+                        exhaustion_error: gate_failure.infra_message(&report.outcome),
+                    }
+                };
+                match self.plan_loopback_or_fail(req, events)? {
+                    LoopbackDecision::Retry(plan) => Ok(VerificationOutcome::Retry(plan)),
+                    LoopbackDecision::Exhausted => Ok(VerificationOutcome::Failed),
+                }
+            }
         }
     }
 
-    pub(super) async fn complete(
-        mut self,
+    fn handle_complete_report(
+        &mut self,
+        report: VerifyReport,
+        abort_requested: bool,
+        events: &EventPublisher,
+    ) -> io::Result<CompleteOutcome> {
+        match self.finish_verification(report, events)? {
+            VerificationOutcome::Retry(plan) => {
+                if abort_requested {
+                    self.fail_loopback_delivery("verification cancelled", events)?;
+                    Ok(CompleteOutcome::Done)
+                } else if self.mode == CreateTicketMode::Headless {
+                    Ok(CompleteOutcome::Retry(plan))
+                } else {
+                    let msg = format!(
+                        "{} (interactive PTY exited before auto-fix delivery)",
+                        plan.exhaustion_error
+                    );
+                    self.fail_loopback_delivery(&msg, events)?;
+                    Ok(CompleteOutcome::Done)
+                }
+            }
+            VerificationOutcome::Passed | VerificationOutcome::Failed => Ok(CompleteOutcome::Done),
+        }
+    }
+
+    pub(super) async fn complete_step(
+        &mut self,
         exit: &PtyExitOutcome,
         pending: Option<PendingVerify>,
+        abort_requested: bool,
         events: &EventPublisher,
-        shutdown: impl Future<Output = ()>,
-    ) -> io::Result<()> {
+        cancel: impl Future<Output = PostExitCancel>,
+    ) -> io::Result<CompleteOutcome> {
         if matches!(
             self.ticket.lane,
             TicketLane::ReadyToMerge | TicketLane::Failed { .. }
         ) {
-            return Ok(());
+            return Ok(CompleteOutcome::Done);
         }
         if exit != &(PtyExitOutcome::Exited { code: 0 }) {
             if let Some(pending) = pending
@@ -854,24 +1091,29 @@ impl Lanes {
                     TicketLane::ReadyToMerge | TicketLane::Failed { .. }
                 )
             {
-                return Ok(());
+                return Ok(CompleteOutcome::Done);
             }
-            return self.fail("worker did not exit successfully", events);
+            self.fail("worker did not exit successfully", events)?;
+            return Ok(CompleteOutcome::Done);
         }
         if self.awaiting_approval() {
             if let Some(pending) = pending {
                 let _ = pending.cancel().await;
             }
             if self.verify_cmd.is_none() {
-                return Ok(());
+                return Ok(CompleteOutcome::Done);
             }
-            return self.fail("worker exited with an unanswered approval", events);
+            self.fail("worker exited with an unanswered approval", events)?;
+            return Ok(CompleteOutcome::Done);
         }
-        tokio::pin!(shutdown);
+        tokio::pin!(cancel);
         if let Some(pending) = pending {
-            return match await_or_cancel(pending, &mut shutdown).await {
-                Some(report) => self.finish_verification(report, events),
-                None => self.fail("verification cancelled by daemon shutdown", events),
+            return match await_or_cancel(pending, &mut cancel).await {
+                Ok(report) => self.handle_complete_report(report, abort_requested, events),
+                Err(reason) => {
+                    self.fail_cancelled(reason, events)?;
+                    Ok(CompleteOutcome::Done)
+                }
             };
         }
         let artifact_root = events.artifact_root();
@@ -880,16 +1122,23 @@ impl Lanes {
                 let scan_input = self.stop_scan_input(artifact_root.clone());
                 let scan = tokio::select! {
                     biased;
-                    () = &mut shutdown => {
+                    reason = &mut cancel => {
                         if self.verify_cmd.is_none() {
-                            return Ok(());
+                            return Ok(CompleteOutcome::Done);
                         }
-                        return self.fail("verification cancelled by daemon shutdown", events);
+                        self.fail_cancelled(reason, events)?;
+                        return Ok(CompleteOutcome::Done);
                     }
                     result = tokio::task::spawn_blocking(move || scan_input.scan()) => match result {
                         Ok(Ok(scan)) => scan,
-                        Ok(Err(error)) => return self.fail(&error.to_string(), events),
-                        Err(error) => return self.fail(&error.to_string(), events),
+                        Ok(Err(error)) => {
+                            self.fail(&error.to_string(), events)?;
+                            return Ok(CompleteOutcome::Done);
+                        }
+                        Err(error) => {
+                            self.fail(&error.to_string(), events)?;
+                            return Ok(CompleteOutcome::Done);
+                        }
                     },
                 };
                 self.ticket.diff = scan.snapshot.ticket_diff();
@@ -904,7 +1153,8 @@ impl Lanes {
                         .lifecycle
                         .plan(&event)
                         .ok_or_else(|| io::Error::other("invalid lane for empty exit"))?;
-                    return self.apply_lifecycle_transition(&event, decision, events);
+                    self.apply_lifecycle_transition(&event, decision, events)?;
+                    return Ok(CompleteOutcome::Done);
                 }
 
                 self.lifecycle
@@ -932,18 +1182,25 @@ impl Lanes {
                     };
                     let published = tokio::select! {
                         biased;
-                        () = &mut shutdown => {
+                        reason = &mut cancel => {
                             if self.verify_cmd.is_none() {
-                                return Ok(());
+                                return Ok(CompleteOutcome::Done);
                             }
-                            return self.fail("verification cancelled by daemon shutdown", events);
+                            self.fail_cancelled(reason, events)?;
+                            return Ok(CompleteOutcome::Done);
                         }
                         result = tokio::task::spawn_blocking(move || {
                             artifact_writer::publish_diff_snapshot(&root, &ticket_id, &patch, &metadata)
                         }) => match result {
                             Ok(Ok(published)) => published,
-                            Ok(Err(error)) => return self.fail(&error.to_string(), events),
-                            Err(error) => return self.fail(&error.to_string(), events),
+                            Ok(Err(error)) => {
+                                self.fail(&error.to_string(), events)?;
+                                return Ok(CompleteOutcome::Done);
+                            }
+                            Err(error) => {
+                                self.fail(&error.to_string(), events)?;
+                                return Ok(CompleteOutcome::Done);
+                            }
                         },
                     };
                     for warning in published.cleanup_warnings {
@@ -958,21 +1215,36 @@ impl Lanes {
             }
             TicketLane::InReview { .. } => {
                 if self.verify_cmd.is_none() {
-                    return Ok(());
+                    return Ok(CompleteOutcome::Done);
                 }
             }
-            _ => return Ok(()),
+            _ => return Ok(CompleteOutcome::Done),
         }
         if self.verify_cmd.is_none() {
-            return Ok(());
+            return Ok(CompleteOutcome::Done);
         }
         let Some(pending) = self.start_verification(events.artifact_root()) else {
-            return Ok(());
+            return Ok(CompleteOutcome::Done);
         };
-        match await_or_cancel(pending, &mut shutdown).await {
-            Some(report) => self.finish_verification(report, events),
-            None => self.fail("verification cancelled by daemon shutdown", events),
+        match await_or_cancel(pending, &mut cancel).await {
+            Ok(report) => self.handle_complete_report(report, abort_requested, events),
+            Err(reason) => {
+                self.fail_cancelled(reason, events)?;
+                Ok(CompleteOutcome::Done)
+            }
         }
+    }
+
+    fn fail_cancelled(
+        &mut self,
+        reason: PostExitCancel,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
+        let msg = match reason {
+            PostExitCancel::Abort => "verification cancelled by abort",
+            PostExitCancel::Shutdown => "verification cancelled by daemon shutdown",
+        };
+        self.fail(msg, events)
     }
 
     fn fail(&mut self, message: &str, events: &EventPublisher) -> io::Result<()> {
@@ -1094,6 +1366,7 @@ mod tests {
             CreateTicketMode::Interactive,
             false,
             None,
+            None,
         )
         .err()
         .expect("zero verify_timeout_secs must fail");
@@ -1112,6 +1385,7 @@ mod tests {
             None,
             CreateTicketMode::Interactive,
             false,
+            None,
             None,
         )
         .err()
@@ -1132,9 +1406,84 @@ mod tests {
             CreateTicketMode::Interactive,
             false,
             None,
+            None,
         )
         .unwrap()
         .unwrap();
         assert_eq!(lanes.verify_timeout, Duration::from_secs(45));
+    }
+
+    #[tokio::test]
+    async fn tc_46_23_shared_loopback_hook_retries_and_exhausts() {
+        let mut lanes = Lanes::fixture();
+        lanes.max_retries = 2;
+        lanes.ticket.lane = TicketLane::InReview {
+            verifier: "goldfish-review".into(),
+            attempt: 1,
+        };
+        lanes.lifecycle = Lifecycle::from_state(lanes.ticket.lane.clone(), 1);
+        lanes.verification_attempt = Some(1);
+
+        #[cfg(unix)]
+        let dir = {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            dir
+        };
+        #[cfg(unix)]
+        let endpoint = dir.path().join("lanes-test.sock").into_os_string();
+        #[cfg(windows)]
+        let endpoint =
+            std::ffi::OsString::from(format!(r"\\.\pipe\afm46-lanes-test-{}", std::process::id()));
+        let server = crate::local_ipc::IpcServer::bind(&endpoint).unwrap();
+        let events = server.publisher();
+
+        // Attempt 1 < 2 -> plans Retry with bracketed-paste frame.
+        let decision = lanes
+            .plan_loopback_or_fail(
+                LoopbackRequest {
+                    attempt: 1,
+                    retryable: true,
+                    prompt: "Goldfish finding: fix src/lib.rs:10".into(),
+                    exhaustion_error: "goldfish exhausted at 1/2".into(),
+                },
+                &events,
+            )
+            .unwrap();
+        let LoopbackDecision::Retry(plan) = decision else {
+            panic!("expected Retry at attempt 1/2");
+        };
+        assert!(plan.pty_frame.starts_with(b"\x1b[200~"));
+        assert!(plan.pty_frame.ends_with(b"\x1b[201~\r"));
+        lanes.commit_loopback(*plan, &events).unwrap();
+        assert!(matches!(lanes.ticket.lane, TicketLane::Working { .. }));
+        assert_eq!(lanes.verification_attempt, None);
+        assert!(lanes.review_snapshot.is_none());
+
+        // Attempt 2 >= 2 -> transitions directly to Failed.
+        lanes.ticket.lane = TicketLane::InReview {
+            verifier: "goldfish-review".into(),
+            attempt: 2,
+        };
+        lanes.lifecycle = Lifecycle::from_state(lanes.ticket.lane.clone(), 2);
+        let decision = lanes
+            .plan_loopback_or_fail(
+                LoopbackRequest {
+                    attempt: 2,
+                    retryable: true,
+                    prompt: "Goldfish finding 2".into(),
+                    exhaustion_error: "goldfish exhausted at 2/2".into(),
+                },
+                &events,
+            )
+            .unwrap();
+        assert!(matches!(decision, LoopbackDecision::Exhausted));
+        assert_eq!(
+            lanes.ticket.lane,
+            TicketLane::Failed {
+                error: "goldfish exhausted at 2/2".into(),
+            }
+        );
     }
 }

@@ -288,6 +288,12 @@ fn handle_tools_list(id: Value, params: Option<Value>) -> Value {
                             "goldfish_review": {
                                 "type": "boolean",
                                 "description": "Run a zero-context Goldfish reviewer after verify_cmd passes."
+                            },
+                            "max_retries": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 255,
+                                "description": "Optional auto-fix retry budget (0..=255; defaults to project config or 3)."
                             }
                         },
                         "required": ["harness", "title"],
@@ -410,6 +416,7 @@ struct SpawnWorkerArgs {
     parent_id: Option<String>,
     #[serde(default)]
     goldfish_review: bool,
+    max_retries: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -503,6 +510,9 @@ fn handle_tools_call(
                 Ok(parsed) => parsed,
                 Err(msg) => return error_response(id, -32602, msg),
             };
+            if args.max_retries.is_some_and(|v| v > u32::from(u8::MAX)) {
+                return error_response(id, -32602, "max_retries must be between 0 and 255");
+            }
             let req = SpawnRequest {
                 harness_id: args.harness,
                 title: args.title,
@@ -515,6 +525,7 @@ fn handle_tools_call(
                     .unwrap_or(CreateTicketMode::Interactive),
                 parent_id: args.parent_id,
                 goldfish_review: args.goldfish_review,
+                max_retries: args.max_retries,
             };
             let res = runtime.block_on(commands::exec_spawn(
                 endpoint,
