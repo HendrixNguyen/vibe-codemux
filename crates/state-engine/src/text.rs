@@ -11,23 +11,11 @@ pub(crate) fn strip_terminal_noise(raw: &str) -> String {
             match chars.peek().copied() {
                 Some('[') => {
                     chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
+                    skip_csi_sequence(&mut chars);
                 }
                 Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
                     chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
+                    skip_string_sequence(&mut chars);
                 }
                 Some(_) => {
                     chars.next();
@@ -37,11 +25,11 @@ pub(crate) fn strip_terminal_noise(raw: &str) -> String {
             continue;
         }
         if ch == '\u{9b}' {
-            for c in chars.by_ref() {
-                if ('@'..='~').contains(&c) {
-                    break;
-                }
-            }
+            skip_csi_sequence(&mut chars);
+            continue;
+        }
+        if matches!(ch, '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}') {
+            skip_string_sequence(&mut chars);
             continue;
         }
         no_ansi.push(ch);
@@ -61,6 +49,26 @@ pub(crate) fn strip_terminal_noise(raw: &str) -> String {
         }
     }
     out
+}
+
+fn skip_csi_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for c in chars.by_ref() {
+        if ('@'..='~').contains(&c) {
+            break;
+        }
+    }
+}
+
+fn skip_string_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        if c == '\x07' || c == '\u{9c}' {
+            break;
+        }
+        if c == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
 }
 
 /// Sanitizes untrusted text for bracketed-paste PTY delivery, ensuring no escape,

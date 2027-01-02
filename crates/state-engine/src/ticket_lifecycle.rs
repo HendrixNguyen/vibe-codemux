@@ -22,6 +22,9 @@ pub enum Event {
     AgentFinished {
         verifier: String,
     },
+    ReviewStarted {
+        verifier: String,
+    },
     VerificationFailed {
         feedback: String,
         max_retries: u8,
@@ -185,6 +188,13 @@ pub fn transition(lane: Option<&TicketLane>, event: &Event) -> Option<Transition
                 attempt: 1,
             },
             Effect::StartVerification,
+        ),
+        (Some(L::InReview { attempt, .. }), Event::ReviewStarted { verifier }) => (
+            L::InReview {
+                verifier: verifier.clone(),
+                attempt: *attempt,
+            },
+            Effect::None,
         ),
         (
             Some(L::InReview { attempt, .. }),
