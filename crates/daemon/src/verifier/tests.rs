@@ -165,6 +165,7 @@ fn sample_report(status: VerifyStatus, after: Option<DiffSnapshot>) -> VerifyRep
             after: Ok(snap),
             candidate: Ok(()),
         }),
+        review_rejection: None,
     }
 }
 
@@ -753,6 +754,7 @@ fn tc_45_32_gate_rejects_each_drift_dimension_and_post_errors() {
             after: Err("snapshot failed".into()),
             candidate: Ok(()),
         }),
+        review_rejection: None,
     };
     assert!(gate(&before, &after_err).is_err());
 
@@ -769,6 +771,7 @@ fn tc_45_32_gate_rejects_each_drift_dimension_and_post_errors() {
             after: Ok(before.clone()),
             candidate: Err("not on branch".into()),
         }),
+        review_rejection: None,
     };
     assert!(gate(&before, &cand_err).is_err());
 }

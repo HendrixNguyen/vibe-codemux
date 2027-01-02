@@ -16,7 +16,7 @@ use core_protocol::{
 };
 use git2::{BranchType, Oid, Repository};
 use state_engine::{Event, Lifecycle, PtyPromptDetector, Transition, transition};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 static PROMPT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -25,7 +25,7 @@ const EMPTY_EXIT_REASON: &str = "No changes detected — verification skipped";
 
 pub(super) struct PendingVerify {
     pub(super) attempt: u8,
-    cancel: Option<oneshot::Sender<()>>,
+    cancel: Option<tokio::sync::watch::Sender<bool>>,
     pub(super) handle: tokio::task::JoinHandle<VerifyReport>,
 }
 
@@ -37,7 +37,9 @@ async fn await_or_cancel(
     tokio::select! {
         biased;
         () = shutdown => {
-            drop(pending.cancel.take());
+            if let Some(tx) = pending.cancel.take() {
+                let _ = tx.send(true);
+            }
             handle.await.ok()
         }
         res = &mut handle => res.ok(),
@@ -46,7 +48,9 @@ async fn await_or_cancel(
 
 impl PendingVerify {
     pub(super) async fn cancel(mut self) -> Option<VerifyReport> {
-        drop(self.cancel.take());
+        if let Some(tx) = self.cancel.take() {
+            let _ = tx.send(true);
+        }
         self.handle.await.ok()
     }
 }
@@ -92,6 +96,7 @@ pub(super) struct Lanes {
     delivered_row: Option<usize>,
     hook_pending: bool,
     hook_prompt: Option<(usize, String)>,
+    goldfish: Option<crate::goldfish_review::ReviewPlan>,
 }
 
 pub(super) struct StopScanInput {
@@ -177,9 +182,11 @@ impl Lanes {
             delivered_row: None,
             hook_pending: false,
             hook_prompt: None,
+            goldfish: None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn load(
         workspace: &Path,
         ticket: &str,
@@ -187,6 +194,10 @@ impl Lanes {
         prompt_patterns: Option<&[String]>,
         verify_cmd_override: Option<&str>,
         mode: CreateTicketMode,
+        goldfish_review: bool,
+        probed_harnesses: Option<
+            &std::collections::BTreeMap<String, core_protocol::ProjectHarness>,
+        >,
     ) -> io::Result<Option<Self>> {
         let config = ProjectConfig::load_with_reader(
             workspace,
@@ -213,6 +224,16 @@ impl Lanes {
                 format!("invalid prompt_patterns for {harness}: {error}"),
             )
         })?;
+        let goldfish = (goldfish_review || config.goldfish_review)
+            .then(|| {
+                crate::goldfish_review::ReviewPlan::resolve(
+                    workspace,
+                    harness,
+                    config.reviewer_harness.as_deref(),
+                    probed_harnesses,
+                )
+            })
+            .transpose()?;
         let ticket = initial_ticket(ticket, harness, branch_name, ticket, None);
         let lifecycle = Lifecycle::from_state(ticket.lane.clone(), 0);
         Ok(Some(Self {
@@ -233,6 +254,7 @@ impl Lanes {
             delivered_row: None,
             hook_pending: false,
             hook_prompt: None,
+            goldfish,
         }))
     }
 
@@ -675,6 +697,7 @@ impl Lanes {
             return None;
         }
         self.verification_attempt = Some(attempt);
+        let review_artifact_root = artifact_root.clone();
         let req = VerifyRequest {
             command,
             cwd: self.workspace.clone(),
@@ -683,11 +706,19 @@ impl Lanes {
             timeout: self.verify_timeout,
             artifact_root,
         };
+        let before = self.review_snapshot.clone();
+        let goldfish = self.goldfish.take();
+        let ticket_id = self.ticket.id.clone();
         let source = self.snapshot_source();
-        let (tx, rx) = oneshot::channel::<()>();
+        let (tx, mut rx) = watch::channel(false);
         let handle = tokio::spawn(async move {
+            let mut verify_rx = rx.clone();
             let outcome = verifier::run(req, async move {
-                let _ = rx.await;
+                while !*verify_rx.borrow() {
+                    if verify_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
             })
             .await;
             let post = if outcome.status == VerifyStatus::Passed {
@@ -714,7 +745,34 @@ impl Lanes {
             } else {
                 None
             };
-            VerifyReport { outcome, post }
+            let mut report = VerifyReport {
+                outcome,
+                post,
+                review_rejection: None,
+            };
+            if let (Some(before), Some(review)) = (before.as_ref(), goldfish)
+                && verifier::gate(before, &report).is_ok()
+            {
+                let mut review_cancel = std::pin::pin!(async move {
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                if let Err(rejection) = review
+                    .run(
+                        &ticket_id,
+                        attempt,
+                        review_artifact_root.as_deref(),
+                        &mut review_cancel,
+                    )
+                    .await
+                {
+                    report.review_rejection = Some(rejection);
+                }
+            }
+            report
         });
         Some(PendingVerify {
             attempt,
@@ -754,6 +812,9 @@ impl Lanes {
         };
         match verifier::gate(before, &report) {
             Ok(()) => {
+                if let Some(rejection) = report.review_rejection.as_deref() {
+                    return self.fail(rejection, events);
+                }
                 let event = Event::VerificationPassed {
                     clean: true,
                     non_empty: true,
@@ -1031,6 +1092,8 @@ mod tests {
             None,
             None,
             CreateTicketMode::Interactive,
+            false,
+            None,
         )
         .err()
         .expect("zero verify_timeout_secs must fail");
@@ -1048,6 +1111,8 @@ mod tests {
             None,
             None,
             CreateTicketMode::Interactive,
+            false,
+            None,
         )
         .err()
         .expect("blank verify_cmd must fail");
@@ -1065,6 +1130,8 @@ mod tests {
             None,
             None,
             CreateTicketMode::Interactive,
+            false,
+            None,
         )
         .unwrap()
         .unwrap();

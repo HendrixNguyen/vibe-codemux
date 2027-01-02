@@ -397,6 +397,7 @@ impl TestSession {
                 root: Some(root.path()),
                 parent_id: None,
                 verify_cmd,
+                goldfish_review: false,
             },
             (viewport.registry(), &publisher, &endpoint),
         )

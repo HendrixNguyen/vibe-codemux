@@ -216,6 +216,7 @@ fn create_request(mode: CreateTicketMode, prompt: &str, key: Option<&str>) -> Cl
         client_request_key: key.map(str::to_owned),
         expected_project_revision: None,
         verify_cmd: None,
+        goldfish_review: false,
     }
 }
 

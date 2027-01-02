@@ -924,6 +924,7 @@ impl Dispatcher {
             parent_id,
             client_request_key: key,
             verify_cmd,
+            goldfish_review,
             ..
         } = request
         else {
@@ -966,6 +967,7 @@ impl Dispatcher {
                         root: Some(&root),
                         parent_id: parent_id.as_deref(),
                         verify_cmd: verify_cmd.as_deref(),
+                        goldfish_review,
                     },
                     (registry, &events, &endpoint),
                     Some(&probed_harnesses),

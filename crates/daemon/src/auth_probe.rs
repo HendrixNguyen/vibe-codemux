@@ -629,13 +629,13 @@ async fn blocking_before<T: Send + 'static>(
     timeout_at(deadline, receive).await.ok()?.ok()
 }
 
-struct LaunchedProbe {
-    tree: process_tree::ProbeTree,
-    child: Option<Child>,
+pub(crate) struct LaunchedProbe {
+    pub(crate) tree: process_tree::ProbeTree,
+    pub(crate) child: Option<Child>,
 }
 
 impl LaunchedProbe {
-    async fn wait(&mut self) -> io::Result<ExitStatus> {
+    pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
         #[cfg(unix)]
         use rustix::{
             io::Errno,
@@ -717,7 +717,13 @@ fn launch_probe(
             ("TERM", "dumb"),
             ("GIT_TERMINAL_PROMPT", "0"),
         ]);
-    let spawned = process_tree::spawn(&mut command);
+    spawn_contained(&mut command)
+}
+
+/// Spawns `command` inside an isolated OS process-tree container (Unix process
+/// group or Windows kill-on-close Job Object).
+pub(crate) fn spawn_contained(command: &mut Command) -> io::Result<LaunchedProbe> {
+    let spawned = process_tree::spawn(command);
     #[cfg(all(test, unix))]
     let spawned = {
         // A concurrent fork can briefly inherit the fixture's writable descriptor.
@@ -727,7 +733,7 @@ fn launch_probe(
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
-            spawned = process_tree::spawn(&mut command);
+            spawned = process_tree::spawn(command);
         }
         spawned
     };
@@ -752,7 +758,7 @@ pub(crate) fn apply_auth_updates(
 }
 
 #[cfg(unix)]
-mod process_tree {
+pub(crate) mod process_tree {
     use rustix::process::{Pid, Signal, kill_process_group};
     use std::os::unix::process::CommandExt;
 
@@ -760,20 +766,20 @@ mod process_tree {
 
     const TERMINATION_GRACE: Duration = Duration::from_millis(25);
 
-    pub(super) struct ProbeTree(Option<Pid>);
+    pub(crate) struct ProbeTree(Option<Pid>);
 
-    pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, ProbeTree)> {
+    pub(crate) fn spawn(command: &mut Command) -> io::Result<(Child, ProbeTree)> {
         let child = command.process_group(0).spawn()?;
         let pid = child.id() as i32;
         Ok((child, ProbeTree(Pid::from_raw(pid))))
     }
 
     impl ProbeTree {
-        pub(super) fn finish(&mut self) {
+        pub(crate) fn finish(&mut self) {
             self.0 = None;
         }
 
-        pub(super) async fn terminate(&mut self) {
+        pub(crate) async fn terminate(&mut self) {
             if let Some(group) = self.0
                 && kill_process_group(group, Signal::TERM).is_ok()
             {
@@ -782,7 +788,7 @@ mod process_tree {
             self.kill();
         }
 
-        pub(super) fn kill(&mut self) {
+        pub(crate) fn kill(&mut self) {
             if let Some(group) = self.0.take() {
                 let _ = kill_process_group(group, Signal::KILL);
             }
@@ -800,7 +806,7 @@ mod process_tree {
 pub(crate) use process_tree::{contain_suspended, create_kill_on_close_job, resume_initial_thread};
 
 #[cfg(windows)]
-mod process_tree {
+pub(crate) mod process_tree {
     use std::os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
         process::CommandExt,
@@ -826,7 +832,7 @@ mod process_tree {
 
     use super::*;
 
-    pub(super) struct ProbeTree(Option<OwnedHandle>);
+    pub(crate) struct ProbeTree(Option<OwnedHandle>);
 
     pub(crate) fn contain_suspended(
         job: &OwnedHandle,
@@ -840,7 +846,7 @@ mod process_tree {
         initial_thread(pid).and_then(|thread| resume_initial_thread(&thread))
     }
 
-    pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, ProbeTree)> {
+    pub(crate) fn spawn(command: &mut Command) -> io::Result<(Child, ProbeTree)> {
         let job = create_kill_on_close_job()?;
         // Suspend the first thread so a shim cannot spawn a descendant before assignment.
         let mut child = command
@@ -920,15 +926,15 @@ mod process_tree {
     }
 
     impl ProbeTree {
-        pub(super) fn finish(&mut self) {
+        pub(crate) fn finish(&mut self) {
             self.kill();
         }
 
-        pub(super) fn kill(&mut self) {
+        pub(crate) fn kill(&mut self) {
             drop(self.0.take());
         }
 
-        pub(super) fn terminate(&mut self) -> std::future::Ready<()> {
+        pub(crate) fn terminate(&mut self) -> std::future::Ready<()> {
             self.finish();
             std::future::ready(())
         }

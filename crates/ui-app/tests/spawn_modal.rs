@@ -691,6 +691,7 @@ fn request(key: String, expected_project_revision: Option<u64>) -> ClientRequest
         client_request_key: Some(key),
         expected_project_revision,
         verify_cmd: None,
+        goldfish_review: false,
     }
 }
 

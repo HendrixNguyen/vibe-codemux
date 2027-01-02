@@ -216,6 +216,7 @@ impl NoticeHarness {
                 client_request_key: None,
                 expected_project_revision: None,
                 verify_cmd,
+                goldfish_review: false,
             },
         ))
         .await;

@@ -24,7 +24,7 @@ commands:
   list-harnesses [--json]
   status [--ticket <ID>] [--json]
   inspect-diff --ticket <ID> [--json]
-  spawn --harness <ID> --title <TITLE> [--prompt-file <PATH>] [--verify-cmd <CMD>] [--base-branch <BRANCH>] [--mode interactive|headless] [--parent-id <ID>] [--json]
+  spawn --harness <ID> --title <TITLE> [--prompt-file <PATH>] [--verify-cmd <CMD>] [--base-branch <BRANCH>] [--mode interactive|headless] [--parent-id <ID>] [--goldfish-review] [--json]
   send --ticket <ID> <MESSAGE> [--json]
   merge --ticket <ID> [--json]
   abort --ticket <ID> [--json]
@@ -34,7 +34,7 @@ commands:
 const LIST_HARNESSES_USAGE: &str = "usage: fleet-ctl list-harnesses [--json]";
 const STATUS_USAGE: &str = "usage: fleet-ctl status [--ticket <ID>] [--json]";
 const INSPECT_DIFF_USAGE: &str = "usage: fleet-ctl inspect-diff --ticket <ID> [--json]";
-const SPAWN_USAGE: &str = "usage: fleet-ctl spawn --harness <ID> --title <TITLE> [--prompt-file <PATH>] [--verify-cmd <CMD>] [--base-branch <BRANCH>] [--mode interactive|headless] [--parent-id <ID>] [--json]";
+const SPAWN_USAGE: &str = "usage: fleet-ctl spawn --harness <ID> --title <TITLE> [--prompt-file <PATH>] [--verify-cmd <CMD>] [--base-branch <BRANCH>] [--mode interactive|headless] [--parent-id <ID>] [--goldfish-review] [--json]";
 const SEND_USAGE: &str =
     "usage: fleet-ctl send (--ticket <ID> | <ID>) (--message <MSG> | [--] <MSG>) [--json]";
 const MERGE_USAGE: &str = "usage: fleet-ctl merge (--ticket <ID> | <ID>) [--json]";
@@ -252,6 +252,7 @@ pub(crate) struct SpawnRequest {
     pub(crate) base_branch: Option<String>,
     pub(crate) mode: CreateTicketMode,
     pub(crate) parent_id: Option<String>,
+    pub(crate) goldfish_review: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -262,6 +263,8 @@ pub(crate) struct SpawnOutput {
     pub(crate) mode: CreateTicketMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) parent_id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) goldfish_review: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -421,6 +424,7 @@ pub(crate) async fn exec_spawn(
             client_request_key: None,
             expected_project_revision: None,
             verify_cmd: req.verify_cmd,
+            goldfish_review: req.goldfish_review,
         },
         ipc::LIFECYCLE_IPC_DEADLINE,
     )
@@ -436,6 +440,7 @@ pub(crate) async fn exec_spawn(
             title: req.title,
             mode: req.mode,
             parent_id,
+            goldfish_review: req.goldfish_review,
         }),
         ControlReply::Error { code } => Err(CliError::from_request_error_for(
             false,
@@ -857,6 +862,7 @@ fn run_spawn(args: &[OsString], json: bool) -> Result<(), CliError> {
     let mut base_branch: Option<String> = None;
     let mut mode: Option<CreateTicketMode> = None;
     let mut parent_id: Option<String> = None;
+    let mut goldfish_review = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -866,6 +872,13 @@ fn run_spawn(args: &[OsString], json: bool) -> Result<(), CliError> {
                 return Ok(());
             }
             Some("--json") => {
+                i += 1;
+            }
+            Some("--goldfish-review") => {
+                if goldfish_review {
+                    return Err(CliError::invalid_args(json, SPAWN_USAGE));
+                }
+                goldfish_review = true;
                 i += 1;
             }
             Some("--harness") => {
@@ -1071,6 +1084,7 @@ fn run_spawn(args: &[OsString], json: bool) -> Result<(), CliError> {
                 base_branch,
                 mode,
                 parent_id,
+                goldfish_review,
             },
             env::var_os("FLEET_TICKET_ID"),
         ))
