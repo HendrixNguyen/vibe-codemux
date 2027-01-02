@@ -729,7 +729,8 @@ impl TicketSession {
                                 terminal_event = Some(event);
                                 break;
                             }
-                            let respawned = self.try_respawn_headless(&mut lanes, *plan, &events)?;
+                            let respawned =
+                                self.try_respawn_headless(&mut lanes, *plan, &events)?;
                             self.lanes = Some(lanes);
                             if respawned {
                                 continue;
