@@ -129,6 +129,14 @@ max_concurrent_workers = 3
     ] {
         let bad = tempfile::tempdir().unwrap();
         write_config(bad.path(), &format!("{invalid}\n"));
+        assert!(matches!(
+            ProjectConfig::load(bad.path()),
+            Err(ProjectConfigError::Toml { .. })
+        ));
+    }
+}
+
+#[test]
 fn tc_47_10_project_config_goldfish_fields_default_and_reject_typos() {
     let defaults = ProjectConfig::default();
     assert!(!defaults.goldfish_review);

@@ -16,7 +16,7 @@ use core_protocol::{
 };
 use git2::{BranchType, Oid, Repository};
 use state_engine::{Event, Lifecycle, PtyPromptDetector, Transition, transition};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 static PROMPT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -697,6 +697,7 @@ impl Lanes {
             return None;
         }
         self.verification_attempt = Some(attempt);
+        let review_artifact_root = artifact_root.clone();
         let req = VerifyRequest {
             command,
             cwd: self.workspace.clone(),
@@ -708,9 +709,8 @@ impl Lanes {
         let before = self.review_snapshot.clone();
         let goldfish = self.goldfish.take();
         let ticket_id = self.ticket.id.clone();
-        let review_artifact_root = artifact_root.clone();
         let source = self.snapshot_source();
-        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let (tx, mut rx) = watch::channel(false);
         let handle = tokio::spawn(async move {
             let mut verify_rx = rx.clone();
             let outcome = verifier::run(req, async move {
@@ -1092,6 +1092,8 @@ mod tests {
             None,
             None,
             CreateTicketMode::Interactive,
+            false,
+            None,
         )
         .err()
         .expect("zero verify_timeout_secs must fail");
@@ -1109,6 +1111,8 @@ mod tests {
             None,
             None,
             CreateTicketMode::Interactive,
+            false,
+            None,
         )
         .err()
         .expect("blank verify_cmd must fail");
@@ -1126,6 +1130,8 @@ mod tests {
             None,
             None,
             CreateTicketMode::Interactive,
+            false,
+            None,
         )
         .unwrap()
         .unwrap();
