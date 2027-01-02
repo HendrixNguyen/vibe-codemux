@@ -776,6 +776,7 @@ impl SessionFixture {
                 parent_id: None,
                 verify_cmd: None,
                 goldfish_review: false,
+                max_retries: None,
             },
             (viewport.registry(), &publisher, &endpoint),
         )

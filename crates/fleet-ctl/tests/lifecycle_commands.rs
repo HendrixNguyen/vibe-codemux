@@ -353,6 +353,7 @@ fn tc_39_11_spawn_flags_and_prompt_file_validation() {
             expected_project_revision: None,
             verify_cmd: Some("cargo test --locked".into()),
             goldfish_review: false,
+            max_retries: None,
         }
     );
 
@@ -801,6 +802,136 @@ fn tc_47_12_spawn_goldfish_review_flag() {
         &reqs[1],
         ClientRequest::CreateTicket {
             goldfish_review: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn tc_46_08_spawn_max_retries_flag() {
+    let server = MockServer::start(3, |_| ControlReply::Ok {
+        ticket_id: Some("T-46".into()),
+    });
+
+    let help = run_str(server.endpoint(), &[], &["spawn", "--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--max-retries"));
+
+    let with_flag = run_str(
+        server.endpoint(),
+        &[],
+        &[
+            "spawn",
+            "--harness",
+            "codex",
+            "--title",
+            "Retry two",
+            "--max-retries",
+            "2",
+            "--json",
+        ],
+    );
+    assert!(
+        with_flag.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&with_flag.stderr)
+    );
+    let out_with: Value = serde_json::from_slice(&with_flag.stdout).unwrap();
+    assert_eq!(out_with["max_retries"], 2);
+
+    let with_eq_zero = run_str(
+        server.endpoint(),
+        &[],
+        &[
+            "spawn",
+            "--harness",
+            "codex",
+            "--title",
+            "Retry zero",
+            "--max-retries=0",
+            "--json",
+        ],
+    );
+    assert!(with_eq_zero.status.success());
+    let out_zero: Value = serde_json::from_slice(&with_eq_zero.stdout).unwrap();
+    assert_eq!(out_zero["max_retries"], 0);
+
+    let without_flag = run_str(
+        server.endpoint(),
+        &[],
+        &[
+            "spawn",
+            "--harness",
+            "codex",
+            "--title",
+            "Default retries",
+            "--json",
+        ],
+    );
+    assert!(without_flag.status.success());
+    let out_without: Value = serde_json::from_slice(&without_flag.stdout).unwrap();
+    assert!(out_without.get("max_retries").is_none());
+
+    for bad_args in [
+        vec![
+            "spawn",
+            "--harness",
+            "codex",
+            "--title",
+            "TooHigh",
+            "--max-retries",
+            "256",
+            "--json",
+        ],
+        vec![
+            "spawn",
+            "--harness",
+            "codex",
+            "--title",
+            "Neg",
+            "--max-retries=-1",
+            "--json",
+        ],
+        vec![
+            "spawn",
+            "--harness",
+            "codex",
+            "--title",
+            "Dup",
+            "--max-retries",
+            "1",
+            "--max-retries",
+            "2",
+            "--json",
+        ],
+    ] {
+        let bad = run_str(server.endpoint(), &[], &bad_args);
+        assert!(!bad.status.success());
+        assert!(bad.stdout.is_empty());
+        let err: Value = serde_json::from_slice(&bad.stderr).unwrap();
+        assert_eq!(err["error"], "invalid_args");
+    }
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 3);
+    assert!(matches!(
+        &reqs[0],
+        ClientRequest::CreateTicket {
+            max_retries: Some(2),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &reqs[1],
+        ClientRequest::CreateTicket {
+            max_retries: Some(0),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &reqs[2],
+        ClientRequest::CreateTicket {
+            max_retries: None,
             ..
         }
     ));

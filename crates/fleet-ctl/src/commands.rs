@@ -24,7 +24,7 @@ commands:
   list-harnesses [--json]
   status [--ticket <ID>] [--json]
   inspect-diff --ticket <ID> [--json]
-  spawn --harness <ID> --title <TITLE> [--prompt-file <PATH>] [--verify-cmd <CMD>] [--base-branch <BRANCH>] [--mode interactive|headless] [--parent-id <ID>] [--goldfish-review] [--json]
+  spawn --harness <ID> --title <TITLE> [--prompt-file <PATH>] [--verify-cmd <CMD>] [--base-branch <BRANCH>] [--mode interactive|headless] [--parent-id <ID>] [--goldfish-review] [--max-retries <N>] [--json]
   send --ticket <ID> <MESSAGE> [--json]
   merge --ticket <ID> [--json]
   abort --ticket <ID> [--json]
@@ -34,7 +34,7 @@ commands:
 const LIST_HARNESSES_USAGE: &str = "usage: fleet-ctl list-harnesses [--json]";
 const STATUS_USAGE: &str = "usage: fleet-ctl status [--ticket <ID>] [--json]";
 const INSPECT_DIFF_USAGE: &str = "usage: fleet-ctl inspect-diff --ticket <ID> [--json]";
-const SPAWN_USAGE: &str = "usage: fleet-ctl spawn --harness <ID> --title <TITLE> [--prompt-file <PATH>] [--verify-cmd <CMD>] [--base-branch <BRANCH>] [--mode interactive|headless] [--parent-id <ID>] [--goldfish-review] [--json]";
+const SPAWN_USAGE: &str = "usage: fleet-ctl spawn --harness <ID> --title <TITLE> [--prompt-file <PATH>] [--verify-cmd <CMD>] [--base-branch <BRANCH>] [--mode interactive|headless] [--parent-id <ID>] [--goldfish-review] [--max-retries <N>] [--json]";
 const SEND_USAGE: &str =
     "usage: fleet-ctl send (--ticket <ID> | <ID>) (--message <MSG> | [--] <MSG>) [--json]";
 const MERGE_USAGE: &str = "usage: fleet-ctl merge (--ticket <ID> | <ID>) [--json]";
@@ -253,6 +253,7 @@ pub(crate) struct SpawnRequest {
     pub(crate) mode: CreateTicketMode,
     pub(crate) parent_id: Option<String>,
     pub(crate) goldfish_review: bool,
+    pub(crate) max_retries: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -265,6 +266,8 @@ pub(crate) struct SpawnOutput {
     pub(crate) parent_id: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) goldfish_review: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_retries: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -412,6 +415,10 @@ pub(crate) async fn exec_spawn(
     }
     let parent_id = resolve_parent_id(req.parent_id, env_ticket_id, false)?;
 
+    if req.max_retries.is_some_and(|v| v > u32::from(u8::MAX)) {
+        return Err(CliError::invalid_args(false, "invalid --max-retries"));
+    }
+
     let reply = ipc::send_request_with_timeout(
         endpoint,
         ClientRequest::CreateTicket {
@@ -425,6 +432,7 @@ pub(crate) async fn exec_spawn(
             expected_project_revision: None,
             verify_cmd: req.verify_cmd,
             goldfish_review: req.goldfish_review,
+            max_retries: req.max_retries,
         },
         ipc::LIFECYCLE_IPC_DEADLINE,
     )
@@ -441,6 +449,7 @@ pub(crate) async fn exec_spawn(
             mode: req.mode,
             parent_id,
             goldfish_review: req.goldfish_review,
+            max_retries: req.max_retries,
         }),
         ControlReply::Error { code } => Err(CliError::from_request_error_for(
             false,
@@ -765,6 +774,16 @@ fn valid_verify_cmd(val: &str) -> bool {
     !val.trim().is_empty() && val.len() <= 1024 && !val.chars().any(char::is_control)
 }
 
+fn parse_max_retries(val: &str, json: bool) -> Result<u32, CliError> {
+    let parsed = val
+        .parse::<u32>()
+        .map_err(|_| CliError::invalid_args(json, "invalid --max-retries"))?;
+    if parsed > u32::from(u8::MAX) {
+        return Err(CliError::invalid_args(json, "invalid --max-retries"));
+    }
+    Ok(parsed)
+}
+
 fn valid_base_branch(val: &str) -> bool {
     !val.trim().is_empty() && val.len() <= 256 && !val.chars().any(char::is_control)
 }
@@ -863,6 +882,7 @@ fn run_spawn(args: &[OsString], json: bool) -> Result<(), CliError> {
     let mut mode: Option<CreateTicketMode> = None;
     let mut parent_id: Option<String> = None;
     let mut goldfish_review = false;
+    let mut max_retries: Option<u32> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1054,6 +1074,26 @@ fn run_spawn(args: &[OsString], json: bool) -> Result<(), CliError> {
                 parent_id = Some(val.to_owned());
                 i += 1;
             }
+            Some("--max-retries") => {
+                if max_retries.is_some() || i + 1 >= args.len() {
+                    return Err(CliError::invalid_args(json, SPAWN_USAGE));
+                }
+                let val = args[i + 1]
+                    .to_str()
+                    .ok_or_else(|| CliError::invalid_args(json, "invalid --max-retries"))?;
+                let parsed = parse_max_retries(val, json)?;
+                max_retries = Some(parsed);
+                i += 2;
+            }
+            Some(arg) if arg.starts_with("--max-retries=") => {
+                if max_retries.is_some() {
+                    return Err(CliError::invalid_args(json, SPAWN_USAGE));
+                }
+                let val = &arg["--max-retries=".len()..];
+                let parsed = parse_max_retries(val, json)?;
+                max_retries = Some(parsed);
+                i += 1;
+            }
             _ => return Err(CliError::invalid_args(json, SPAWN_USAGE)),
         }
     }
@@ -1085,6 +1125,7 @@ fn run_spawn(args: &[OsString], json: bool) -> Result<(), CliError> {
                 mode,
                 parent_id,
                 goldfish_review,
+                max_retries,
             },
             env::var_os("FLEET_TICKET_ID"),
         ))

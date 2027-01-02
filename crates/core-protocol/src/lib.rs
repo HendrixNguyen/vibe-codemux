@@ -39,7 +39,7 @@ pub use layout_config::{
     load_layout_config_with_reader, parse_layout_config_toml, save_layout_config,
     save_layout_config_to_path,
 };
-pub use project_config::{ProjectConfig, ProjectConfigError};
+pub use project_config::{DEFAULT_MAX_RETRIES, ProjectConfig, ProjectConfigError};
 pub use ticket::{
     CostTier, DiffFile, HarnessProfile, TaskTicket, TicketDiff, TicketLane, TicketTelemetry,
 };

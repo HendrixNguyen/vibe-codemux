@@ -188,6 +188,7 @@ fn create_request(
         expected_project_revision: None,
         verify_cmd: verify_cmd.map(str::to_owned),
         goldfish_review: false,
+        max_retries: None,
     }
 }
 

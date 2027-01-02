@@ -357,6 +357,7 @@ async fn tc_39_03_parent_id_and_default_base_branch_propagation() {
                 expected_project_revision: None,
                 verify_cmd: None,
                 goldfish_review: false,
+            max_retries: None,
             })
             .await;
         assert_eq!(
@@ -381,6 +382,7 @@ async fn tc_39_03_parent_id_and_default_base_branch_propagation() {
             expected_project_revision: None,
             verify_cmd: None,
             goldfish_review: false,
+            max_retries: None,
         })
         .await;
     let ControlReply::Ok {
@@ -427,7 +429,7 @@ async fn tc_39_03_parent_id_and_default_base_branch_propagation() {
 #[tokio::test]
 async fn tc_39_04_verify_cmd_override_no_shell_expansion_and_lanes() {
     // Repo has a failing config verify_cmd; CreateTicket overrides it with a passing one.
-    let failing_cfg = format!("verify_cmd = {:?}\n", verifier_cmd_str(&["fail"]));
+    let failing_cfg = format!("verify_cmd = {:?}\nmax_retries = 0\n", verifier_cmd_str(&["fail"]));
     let fixture = Fixture::start(Some(&failing_cfg));
     let mut events = fixture.events().await;
 
@@ -446,6 +448,7 @@ async fn tc_39_04_verify_cmd_override_no_shell_expansion_and_lanes() {
                 expected_project_revision: None,
                 verify_cmd: Some("echo \"unterminated".into()),
                 goldfish_review: false,
+            max_retries: None,
             })
             .await;
         assert_eq!(
@@ -475,6 +478,7 @@ async fn tc_39_04_verify_cmd_override_no_shell_expansion_and_lanes() {
             expected_project_revision: None,
             verify_cmd: Some(pass_cmd),
             goldfish_review: false,
+            max_retries: None,
         })
         .await;
     let ControlReply::Ok {
@@ -512,6 +516,7 @@ async fn tc_39_04_verify_cmd_override_no_shell_expansion_and_lanes() {
             expected_project_revision: None,
             verify_cmd: Some(fail_cmd),
             goldfish_review: false,
+            max_retries: None,
         })
         .await;
     let ControlReply::Ok {
@@ -547,6 +552,7 @@ async fn tc_39_05_send_reply_on_working_ticket_and_validation() {
             expected_project_revision: None,
             verify_cmd: None,
             goldfish_review: false,
+            max_retries: None,
         })
         .await;
     let ControlReply::Ok {
@@ -642,6 +648,7 @@ async fn tc_39_06_send_reply_on_needs_you_and_not_found() {
             expected_project_revision: None,
             verify_cmd: Some(verifier_cmd_str(&[])),
             goldfish_review: false,
+            max_retries: Some(0),
         })
         .await;
     let ControlReply::Ok {
@@ -715,6 +722,7 @@ async fn tc_39_07_trigger_merge_happy_path_and_alternate_head() {
             expected_project_revision: None,
             verify_cmd: Some(verify_cmd.clone()),
             goldfish_review: false,
+            max_retries: None,
         })
         .await;
     let ControlReply::Ok {
@@ -771,6 +779,7 @@ async fn tc_39_07_trigger_merge_happy_path_and_alternate_head() {
             expected_project_revision: None,
             verify_cmd: Some(verify_cmd),
             goldfish_review: false,
+            max_retries: None,
         })
         .await;
     let ControlReply::Ok {
@@ -855,6 +864,7 @@ async fn tc_39_08_trigger_merge_safety_refusals() {
             expected_project_revision: None,
             verify_cmd: None,
             goldfish_review: false,
+            max_retries: None,
         })
         .await
     else {
@@ -893,6 +903,7 @@ async fn tc_39_08_trigger_merge_safety_refusals() {
             expected_project_revision: None,
             verify_cmd: Some(verify_cmd),
             goldfish_review: false,
+            max_retries: None,
         })
         .await
     else {
@@ -994,6 +1005,7 @@ async fn tc_39_09_abort_ticket_reaps_pty_and_returns_not_found_after_exit() {
             expected_project_revision: None,
             verify_cmd: None,
             goldfish_review: false,
+            max_retries: None,
         })
         .await
     else {

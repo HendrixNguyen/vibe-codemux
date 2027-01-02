@@ -14,8 +14,8 @@ use verifier_scripts::{
 };
 
 use super::{
-    PostCheck, TAIL_CAP, TailBuffer, VerifyOutcome, VerifyReport, VerifyRequest, VerifyStatus,
-    gate, run,
+    GateFailure, HEAD_CAP, HeadBuffer, PostCheck, TAIL_CAP, TailBuffer, VerifyOutcome,
+    VerifyReport, VerifyRequest, VerifyStatus, gate, run,
 };
 use crate::{
     artifact_writer::{TRUNCATION_MARKER, VERIFICATION_LOG_CAP},
@@ -158,7 +158,9 @@ fn sample_report(status: VerifyStatus, after: Option<DiffSnapshot>) -> VerifyRep
             attempt: 1,
             log_path: None,
             log_truncated: false,
+            head: HeadBuffer::default(),
             tail: TailBuffer::default(),
+            total_output_bytes: 0,
             elapsed: Duration::from_millis(10),
         },
         post: after.map(|snap| PostCheck {
@@ -673,7 +675,7 @@ fn tc_45_30_gate_rejects_every_non_passed_status() {
         let report = sample_report(status.clone(), Some(snap.clone()));
         let err = gate(&snap, &report).unwrap_err();
         if let VerifyStatus::Failed { exit_code: Some(1) } = status {
-            assert!(err.contains("1"), "err={err}");
+            assert_eq!(err, GateFailure::CommandFailed { exit_code: Some(1) });
         }
     }
 }
@@ -684,7 +686,7 @@ fn tc_45_31_gate_rejects_dirty_review_snapshot() {
     snap.dirty = true;
     let report = sample_report(VerifyStatus::Passed, Some(snap.clone()));
     let err = gate(&snap, &report).unwrap_err();
-    assert!(err.contains("uncommitted"), "err={err}");
+    assert_eq!(err, GateFailure::DirtyWorktree);
 }
 
 #[test]
@@ -747,7 +749,9 @@ fn tc_45_32_gate_rejects_each_drift_dimension_and_post_errors() {
             attempt: 1,
             log_path: None,
             log_truncated: false,
+            head: HeadBuffer::default(),
             tail: TailBuffer::default(),
+            total_output_bytes: 0,
             elapsed: Duration::from_millis(10),
         },
         post: Some(PostCheck {
@@ -764,7 +768,9 @@ fn tc_45_32_gate_rejects_each_drift_dimension_and_post_errors() {
             attempt: 1,
             log_path: None,
             log_truncated: false,
+            head: HeadBuffer::default(),
             tail: TailBuffer::default(),
+            total_output_bytes: 0,
             elapsed: Duration::from_millis(10),
         },
         post: Some(PostCheck {
@@ -774,4 +780,103 @@ fn tc_45_32_gate_rejects_each_drift_dimension_and_post_errors() {
         review_rejection: None,
     };
     assert!(gate(&before, &cand_err).is_err());
+}
+
+#[test]
+fn tc_46_11_head_and_tail_buffer_capture() {
+    let mut head = HeadBuffer::default();
+    let mut tail = TailBuffer::default();
+    let mut total_bytes = 0usize;
+
+    let mut payload = Vec::with_capacity(128 * 1024);
+    payload.extend_from_slice(b"HEAD_MARKER:");
+    // Fill up to 128 KiB with multibyte UTF-8 at boundary and a distinct tail marker.
+    while payload.len() < 128 * 1024 - 16 {
+        payload.extend_from_slice("é".as_bytes());
+    }
+    payload.extend_from_slice(b":TAIL_MARKER");
+
+    for chunk in payload.chunks(4096) {
+        head.push(chunk);
+        tail.push(chunk);
+        total_bytes += chunk.len();
+    }
+
+    assert_eq!(total_bytes, payload.len());
+    let head_text = head.text();
+    let tail_text = tail.text();
+    assert!(head_text.starts_with("HEAD_MARKER:"));
+    assert!(head_text.len() <= HEAD_CAP);
+    assert!(std::str::from_utf8(head_text.as_bytes()).is_ok());
+
+    assert!(tail_text.ends_with(":TAIL_MARKER"));
+    assert!(tail_text.len() <= TAIL_CAP);
+    assert!(std::str::from_utf8(tail_text.as_bytes()).is_ok());
+}
+
+#[test]
+fn tc_46_12_structured_gate_failure_classification() {
+    let clean = sample_snapshot();
+
+    let cmd_fail = sample_report(VerifyStatus::Failed { exit_code: Some(7) }, None);
+    let err = gate(&clean, &cmd_fail).unwrap_err();
+    assert_eq!(err, GateFailure::CommandFailed { exit_code: Some(7) });
+    assert!(err.is_retryable());
+    assert_eq!(
+        err.to_failure_kind(30),
+        Some(state_engine::FailureKind::CommandFailed { exit_code: Some(7) })
+    );
+
+    let timed_out = sample_report(VerifyStatus::TimedOut, None);
+    let err = gate(&clean, &timed_out).unwrap_err();
+    assert_eq!(err, GateFailure::TimedOut);
+    assert!(err.is_retryable());
+    assert_eq!(
+        err.to_failure_kind(45),
+        Some(state_engine::FailureKind::TimedOut { timeout_secs: 45 })
+    );
+
+    let mut dirty = clean.clone();
+    dirty.dirty = true;
+    let err = gate(&dirty, &sample_report(VerifyStatus::Passed, Some(dirty.clone()))).unwrap_err();
+    assert_eq!(err, GateFailure::DirtyWorktree);
+    assert!(err.is_retryable());
+
+    let mut drifted = clean.clone();
+    drifted.stats.added = 1;
+    let err = gate(&clean, &sample_report(VerifyStatus::Passed, Some(drifted))).unwrap_err();
+    assert_eq!(err, GateFailure::PostSnapshotDrift);
+    assert!(err.is_retryable());
+
+    let cand_err = VerifyReport {
+        outcome: VerifyOutcome {
+            status: VerifyStatus::Passed,
+            attempt: 1,
+            log_path: None,
+            log_truncated: false,
+            head: HeadBuffer::default(),
+            tail: TailBuffer::default(),
+            total_output_bytes: 0,
+            elapsed: Duration::from_millis(1),
+        },
+        post: Some(PostCheck {
+            after: Ok(clean.clone()),
+            candidate: Err("no commits".into()),
+        }),
+        review_rejection: None,
+    };
+    let err = gate(&clean, &cand_err).unwrap_err();
+    assert!(matches!(err, GateFailure::BranchNotReady(_)));
+    assert!(err.is_retryable());
+
+    for non_retry in [
+        sample_report(VerifyStatus::Cancelled, None),
+        sample_report(VerifyStatus::SpawnFailed("enoent".into()), None),
+        sample_report(VerifyStatus::LogFailed("eacces".into()), None),
+        sample_report(VerifyStatus::Passed, None),
+    ] {
+        let err = gate(&clean, &non_retry).unwrap_err();
+        assert!(!err.is_retryable(), "expected non-retryable: {err:?}");
+        assert_eq!(err.to_failure_kind(30), None);
+    }
 }

@@ -265,6 +265,7 @@ impl ValidatedCreateTicket {
             expected_project_revision: Some(project_revision),
             verify_cmd: None,
             goldfish_review: false,
+            max_retries: None,
         };
         let pending = PendingSubmission {
             client_request_key,

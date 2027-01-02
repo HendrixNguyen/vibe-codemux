@@ -298,6 +298,7 @@ impl HarnessRepo {
                 expected_project_revision: None,
                 verify_cmd: None,
                 goldfish_review: false,
+                max_retries: None,
             },
         )
         .await;

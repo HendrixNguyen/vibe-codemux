@@ -217,6 +217,7 @@ fn create_request(mode: CreateTicketMode, prompt: &str, key: Option<&str>) -> Cl
         expected_project_revision: None,
         verify_cmd: None,
         goldfish_review: false,
+        max_retries: None,
     }
 }
 

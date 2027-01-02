@@ -281,3 +281,121 @@ fn tc_44_03_lifecycle_attempt_monotonicity_overflow_and_clean_commit_guard() {
         .is_none()
     );
 }
+
+#[test]
+fn tc_46_09_lifecycle_retry_progression_survives_prompts() {
+    let mut model = Lifecycle::default();
+    let step = |model: &mut Lifecycle, event: Event| {
+        let decision = model.plan(&event).expect("planned transition");
+        assert!(model.commit(&event, decision));
+    };
+
+    step(&mut model, Event::Create);
+    for expected_attempt in 1..=3_u8 {
+        step(
+            &mut model,
+            Event::AgentFinished {
+                verifier: "verify_cmd".into(),
+            },
+        );
+        assert_eq!(
+            model.lane(),
+            Some(&TicketLane::InReview {
+                verifier: "verify_cmd".into(),
+                attempt: expected_attempt,
+            })
+        );
+        if expected_attempt < 3 {
+            let retry = Event::VerificationFailed {
+                feedback: format!("retry {expected_attempt}"),
+                max_retries: 3,
+            };
+            let planned = model.plan(&retry).expect("retry should be planned");
+            assert_eq!(
+                planned.effect,
+                Effect::WritePty(format!("retry {expected_attempt}").into_bytes())
+            );
+            assert!(model.commit(&retry, planned));
+            assert!(matches!(model.lane(), Some(TicketLane::Working { .. })));
+
+            step(
+                &mut model,
+                Event::Permission {
+                    reason: "Allow edit?".into(),
+                    pending_command: None,
+                },
+            );
+            step(&mut model, Event::Approve);
+        }
+    }
+}
+
+#[test]
+fn tc_46_10_lifecycle_exhaustion_guard() {
+    // max_retries = 0 disables auto-fix immediately at attempt 1.
+    let mut zero = Lifecycle::from_state(
+        TicketLane::InReview {
+            verifier: "verify_cmd".into(),
+            attempt: 1,
+        },
+        1,
+    );
+    let fail_zero = Event::VerificationFailed {
+        feedback: "fix".into(),
+        max_retries: 0,
+    };
+    assert!(zero.plan(&fail_zero).is_none());
+    let exhaust_zero = Event::VerificationExhausted {
+        error: "exhausted at 1/0".into(),
+        max_retries: 0,
+    };
+    let decision = zero.plan(&exhaust_zero).expect("exhaustion transitions");
+    assert_eq!(
+        decision.lane,
+        TicketLane::Failed {
+            error: "exhausted at 1/0".into(),
+        }
+    );
+    assert!(zero.commit(&exhaust_zero, decision));
+
+    // When attempt < max_retries, VerificationExhausted must be rejected.
+    let under_budget = Lifecycle::from_state(
+        TicketLane::InReview {
+            verifier: "verify_cmd".into(),
+            attempt: 2,
+        },
+        2,
+    );
+    assert!(
+        under_budget
+            .plan(&Event::VerificationExhausted {
+                error: "too early".into(),
+                max_retries: 3,
+            })
+            .is_none()
+    );
+
+    // At attempt == max_retries, VerificationFailed is rejected and VerificationExhausted succeeds.
+    let mut at_budget = Lifecycle::from_state(
+        TicketLane::InReview {
+            verifier: "verify_cmd".into(),
+            attempt: 3,
+        },
+        3,
+    );
+    assert!(
+        at_budget
+            .plan(&Event::VerificationFailed {
+                feedback: "fix".into(),
+                max_retries: 3,
+            })
+            .is_none()
+    );
+    let exhaust = Event::VerificationExhausted {
+        error: "exhausted at 3/3".into(),
+        max_retries: 3,
+    };
+    let planned = at_budget.plan(&exhaust).expect("exhaustion at budget");
+    assert!(matches!(planned.lane, TicketLane::Failed { .. }));
+    assert!(at_budget.commit(&exhaust, planned));
+}

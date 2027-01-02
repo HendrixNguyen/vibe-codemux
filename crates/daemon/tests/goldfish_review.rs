@@ -376,6 +376,7 @@ impl TestSession {
                 parent_id: None,
                 verify_cmd,
                 goldfish_review,
+                max_retries: None,
             },
             (viewport.registry(), &publisher, &endpoint),
         )
@@ -610,7 +611,12 @@ async fn tc_47_34_disabled_by_default_never_invokes_reviewer() {
 
 #[tokio::test]
 async fn tc_47_35_failing_verify_cmd_never_invokes_reviewer() {
-    let mut s = TestSession::start(true, Some("git definitely-not-a-subcommand"), None).await;
+    let mut s = TestSession::start(
+        true,
+        Some("git definitely-not-a-subcommand"),
+        Some("max_retries = 0\n"),
+    )
+    .await;
     s.commit_feature();
     s.signal_exit();
 
@@ -727,6 +733,7 @@ async fn tc_47_38_no_ready_reviewer_harness_rejects_admission_cleanly() {
             parent_id: None,
             verify_cmd: None,
             goldfish_review: true,
+            max_retries: None,
         },
         (viewport.registry(), &publisher, &endpoint),
     );

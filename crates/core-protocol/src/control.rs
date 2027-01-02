@@ -77,6 +77,8 @@ pub enum ClientRequest {
         verify_cmd: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         goldfish_review: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_retries: Option<u32>,
     },
     SelectProject {
         path: String,
