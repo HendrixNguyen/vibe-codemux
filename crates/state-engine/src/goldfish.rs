@@ -422,4 +422,15 @@ mod tests {
         let invalid_utf8 = String::from_utf8_lossy(b"\xff\xfe\x1b[31mhello");
         assert!(parse_goldfish_verdict(&invalid_utf8).is_err());
     }
+
+    #[test]
+    fn tc_48_22_strip_terminal_noise_handles_c1_sequences() {
+        assert_eq!(strip_terminal_noise("\u{9b}31mred\u{9b}0m"), "red");
+        assert_eq!(strip_terminal_noise("a\u{9d}0;title\u{9c}b"), "ab");
+        assert_eq!(strip_terminal_noise("a\u{9d}0;title\x07b"), "ab");
+        assert_eq!(strip_terminal_noise("a\u{90}dcs\x1b\\b"), "ab");
+        assert_eq!(strip_terminal_noise("a\u{9b}31;2"), "a");
+        assert_eq!(strip_terminal_noise("a\u{9d}unterminated"), "a");
+        assert_eq!(strip_terminal_noise("a\u{90}unterminated"), "a");
+    }
 }

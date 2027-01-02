@@ -774,11 +774,11 @@ impl TicketSession {
         let abort_requested = self.abort_requested;
         if (abort_requested || !matches!(&run_result, Ok(true)))
             && let Some(pending) = pending_verify.take()
-            && let Some(report) = pending.cancel().await
+            && let Some(result) = pending.cancel().await
             && abort_requested
             && let Some(lanes) = &mut lanes
         {
-            let _ = lanes.finish_verification(report, &events);
+            let _ = lanes.finish_pending(result, &events);
         }
 
         let reaped = match terminal_event {
@@ -1180,55 +1180,66 @@ impl TicketSession {
                 }, if self.pending_verify.is_some() => {
                     let attempt = self.pending_verify.as_ref().map_or(1, |p| p.attempt);
                     self.pending_verify = None;
-                    let report = match report {
-                        Ok(report) => report,
-                        Err(err) => crate::verifier::VerifyReport {
-                            outcome: crate::verifier::VerifyOutcome {
-                                status: crate::verifier::VerifyStatus::SpawnFailed(format!(
-                                    "verification task failed: {err}"
-                                )),
-                                attempt,
-                                log_path: None,
-                                log_truncated: false,
-                                head: crate::verifier::HeadBuffer::default(),
-                                tail: crate::verifier::TailBuffer::default(),
-                                total_output_bytes: 0,
-                                elapsed: std::time::Duration::ZERO,
+                    let result = match report {
+                        Ok(result) => result,
+                        Err(err) => lanes::PendingResult::Verify(Box::new(
+                            crate::verifier::VerifyReport {
+                                outcome: crate::verifier::VerifyOutcome {
+                                    status: crate::verifier::VerifyStatus::SpawnFailed(format!(
+                                        "verification task failed: {err}"
+                                    )),
+                                    attempt,
+                                    log_path: None,
+                                    log_truncated: false,
+                                    head: crate::verifier::HeadBuffer::default(),
+                                    tail: crate::verifier::TailBuffer::default(),
+                                    total_output_bytes: 0,
+                                    elapsed: std::time::Duration::ZERO,
+                                },
+                                post: None,
                             },
-                            post: None,
-                            review_rejection: None,
-                        },
+                        )),
                     };
-                    if let Some(lanes) = &mut self.lanes
-                        && let lanes::VerificationOutcome::Retry(plan) =
-                            lanes.finish_verification(report, events)?
-                    {
-                        if self.abort_requested {
-                            lanes.fail_loopback_delivery("verification cancelled", events)?;
-                        } else if self.exit.is_none() && !eof && !lanes.awaiting_approval() {
-                            match self.write(&plan.pty_frame).await {
-                                Ok(()) => {
-                                    self.lanes.as_mut().unwrap().commit_loopback(*plan, events)?;
-                                }
-                                Err(err) => {
+                    if let Some(lanes) = &mut self.lanes {
+                        match lanes.finish_pending(result, events)? {
+                            lanes::VerificationOutcome::Next(next) => {
+                                self.pending_verify = Some(next);
+                            }
+                            lanes::VerificationOutcome::Retry(plan) => {
+                                if self.abort_requested {
+                                    lanes.fail_loopback_delivery("verification cancelled", events)?;
+                                } else if self.exit.is_none() && !eof && !lanes.awaiting_approval()
+                                {
+                                    match self.write(&plan.pty_frame).await {
+                                        Ok(()) => {
+                                            self.lanes
+                                                .as_mut()
+                                                .unwrap()
+                                                .commit_loopback(*plan, events)?;
+                                        }
+                                        Err(err) => {
+                                            let msg = format!(
+                                                "{}: auto-fix PTY delivery failed ({err:?})",
+                                                plan.exhaustion_error
+                                            );
+                                            self.lanes
+                                                .as_mut()
+                                                .unwrap()
+                                                .fail_loopback_delivery(&msg, events)?;
+                                        }
+                                    }
+                                } else if lanes.mode() == CreateTicketMode::Headless {
+                                    self.pending_loopback = Some(*plan);
+                                } else {
                                     let msg = format!(
-                                        "{}: auto-fix PTY delivery failed ({err:?})",
+                                        "{} (interactive PTY exited before auto-fix delivery)",
                                         plan.exhaustion_error
                                     );
-                                    self.lanes
-                                        .as_mut()
-                                        .unwrap()
-                                        .fail_loopback_delivery(&msg, events)?;
+                                    lanes.fail_loopback_delivery(&msg, events)?;
                                 }
                             }
-                        } else if lanes.mode() == CreateTicketMode::Headless {
-                            self.pending_loopback = Some(*plan);
-                        } else {
-                            let msg = format!(
-                                "{} (interactive PTY exited before auto-fix delivery)",
-                                plan.exhaustion_error
-                            );
-                            lanes.fail_loopback_delivery(&msg, events)?;
+                            lanes::VerificationOutcome::Passed
+                            | lanes::VerificationOutcome::Failed => {}
                         }
                     }
                 }

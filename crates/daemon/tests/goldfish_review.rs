@@ -75,8 +75,35 @@ fn init_repo() -> TempDir {
 #[test]
 #[ignore = "subprocess fixture"]
 fn afm47_session_worker() {
-    let signals = PathBuf::from(std::env::var_os("FLEET_CREATE_PROMPT").expect("fixture signals"));
-    wait_for_signal(&signals, EXIT_WORKER);
+    let prompt = std::env::var("FLEET_CREATE_PROMPT").expect("fixture prompt");
+    if Path::new(&prompt).is_dir() {
+        wait_for_signal(Path::new(&prompt), EXIT_WORKER);
+    } else if let Ok(root) = fs::read_to_string(".fleet-verify-signals") {
+        let signals = PathBuf::from(root.trim());
+        let mut n = 1usize;
+        let out = loop {
+            let candidate = signals.join(format!("received-critique-{n}.txt"));
+            if !candidate.exists() {
+                break candidate;
+            }
+            n += 1;
+        };
+        fs::write(out, prompt.as_bytes()).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "subprocess fixture"]
+fn afm48_verify_fail_once() {
+    let root = fs::read_to_string(".fleet-verify-signals").expect("verify signals path");
+    let signals = PathBuf::from(root.trim());
+    let marker = signals.join("verify-failed-once");
+    if !marker.exists() {
+        fs::write(&marker, b"1").unwrap();
+        eprintln!("verify_fail_once: failing attempt 1");
+        std::process::exit(1);
+    }
+    fs::write(signals.join("verified"), b"ok").unwrap();
 }
 
 #[test]
@@ -154,10 +181,23 @@ fn run_fake_reviewer(reviewer_id: &str) {
         "approve" => {
             println!(r#"{{"verdict":"APPROVE","summary":"clean diff","findings":[]}}"#);
         }
-        "request_changes" => {
+        "request_changes" | "request_changes_always" => {
             println!(
                 r#"{{"verdict":"REQUEST_CHANGES","summary":"needs fixes","findings":[{{"file":"feat.txt","line":1,"severity":"major","message":"missing header","suggestion":"add header"}},{{"file":"feat.txt","line":null,"severity":"nit","message":"trailing space"}}]}}"#
             );
+        }
+        "request_changes_then_approve" => {
+            if idx == 1 {
+                println!(
+                    r#"{{"verdict":"REQUEST_CHANGES","summary":"needs fixes","findings":[{{"file":"feat.txt","line":1,"severity":"major","message":"missing header","suggestion":"add header"}},{{"file":"feat.txt","line":null,"severity":"nit","message":"trailing space"}}]}}"#
+                );
+            } else {
+                println!(r#"{{"verdict":"APPROVE","summary":"clean diff","findings":[]}}"#);
+            }
+        }
+        "sleep_for_cancel" => {
+            fs::write(signals.join("reviewer-started"), b"1").unwrap();
+            std::thread::sleep(Duration::from_secs(30));
         }
         "malformed" => {
             println!("totally not json");
@@ -230,14 +270,18 @@ fn configure_harnesses(primary: &Path, config_toml: Option<&str>) {
     git(primary, &["commit", "-qm", "fixture harness"]);
 }
 
-fn verify_marker_cmd() -> String {
+fn verify_cmd_for(test_name: &str) -> String {
     let exe = std::env::current_exe().unwrap();
     let exe_str = exe.to_str().unwrap();
     #[cfg(unix)]
     let quoted = shell_words::quote(exe_str);
     #[cfg(windows)]
     let quoted = format!("\"{exe_str}\"");
-    format!("{quoted} --ignored --exact afm47_verify_marker")
+    format!("{quoted} --ignored --exact {test_name}")
+}
+
+fn verify_marker_cmd() -> String {
+    verify_cmd_for("afm47_verify_marker")
 }
 
 fn private_root() -> TempDir {
@@ -337,6 +381,7 @@ struct TestSession {
     state_dir: TempDir,
     signals: TempDir,
     session: JoinHandle<io::Result<()>>,
+    session_shutdown: Option<oneshot::Sender<()>>,
     stop: oneshot::Sender<()>,
     server: JoinHandle<io::Result<()>>,
     primary: TempDir,
@@ -389,11 +434,10 @@ impl TestSession {
         )
         .unwrap();
         let (commands, requests) = mpsc::channel(16);
-        let session = tokio::spawn(admission.session.run(
-            requests,
-            publisher,
-            std::future::pending(),
-        ));
+        let (session_shutdown, session_shutdown_rx) = oneshot::channel::<()>();
+        let session = tokio::spawn(admission.session.run(requests, publisher, async move {
+            let _ = session_shutdown_rx.await;
+        }));
         let started = wait_for_lane(&mut events, &ticket, |lane| {
             matches!(lane, TicketLane::Working { .. })
         })
@@ -407,6 +451,7 @@ impl TestSession {
             state_dir,
             signals,
             session,
+            session_shutdown: Some(session_shutdown),
             stop,
             server,
             primary,
@@ -498,7 +543,7 @@ async fn tc_47_30_approve_runs_after_verify_and_reaches_ready_to_merge() {
 #[tokio::test]
 async fn tc_47_31_request_changes_fails_ticket_and_persists_findings() {
     let verify = verify_marker_cmd();
-    let mut s = TestSession::start(true, Some(&verify), None).await;
+    let mut s = TestSession::start(true, Some(&verify), Some("max_retries = 0\n")).await;
     s.commit_feature();
     s.set_reviewer_mode("request_changes");
     s.signal_exit();
@@ -777,5 +822,275 @@ async fn tc_47_39_stop_then_exit_reviews_lane_attempt() {
     .await;
     assert_eq!(s.evidence_count(), 1);
     assert!(s.review_artifact_path(1).is_file());
+    s.finish().await;
+}
+
+async fn collect_lanes_until(
+    events: &mut BufReader<SessionClient>,
+    ticket_id: &str,
+    pred: impl Fn(&TicketLane) -> bool,
+) -> (Vec<TicketLane>, TaskTicket) {
+    let deadline = tokio::time::Instant::now() + SESSION_DEADLINE;
+    let mut seen = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let mut line = String::new();
+        let read = tokio::time::timeout(remaining, events.read_line(&mut line))
+            .await
+            .expect("timed out waiting for expected lane")
+            .unwrap();
+        assert_ne!(read, 0, "session IPC closed");
+        if let ServerEvent::TicketUpdated { ticket } =
+            serde_json::from_str::<ControlMessage<_>>(&line)
+                .unwrap()
+                .payload
+            && ticket.id == ticket_id
+        {
+            if seen.last() != Some(&ticket.lane) {
+                seen.push(ticket.lane.clone());
+            }
+            if pred(&ticket.lane) {
+                return (seen, ticket);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn tc_48_25_request_changes_loopback_relabels_and_approves() {
+    let verify = verify_marker_cmd();
+    let mut s = TestSession::start(true, Some(&verify), None).await;
+    s.commit_feature();
+    s.set_reviewer_mode("request_changes_then_approve");
+    s.signal_exit();
+
+    let (lanes, final_ticket) = collect_lanes_until(&mut s.events, &s.ticket, |lane| {
+        matches!(lane, TicketLane::ReadyToMerge | TicketLane::Failed { .. })
+    })
+    .await;
+    assert_eq!(final_ticket.lane, TicketLane::ReadyToMerge);
+    let lanes: Vec<_> = lanes
+        .into_iter()
+        .skip_while(|l| matches!(l, TicketLane::Working { .. }))
+        .collect();
+    assert_eq!(
+        lanes,
+        vec![
+            TicketLane::InReview {
+                verifier: "project verify_cmd".into(),
+                attempt: 1,
+            },
+            TicketLane::InReview {
+                verifier: "goldfish-review".into(),
+                attempt: 1,
+            },
+            TicketLane::Working {
+                activity_summary: None,
+            },
+            TicketLane::InReview {
+                verifier: "project verify_cmd".into(),
+                attempt: 2,
+            },
+            TicketLane::InReview {
+                verifier: "goldfish-review".into(),
+                attempt: 2,
+            },
+            TicketLane::ReadyToMerge,
+        ]
+    );
+
+    let received = fs::read_to_string(s.signals.path().join("received-critique-1.txt"))
+        .expect("worker must receive formatted critique");
+    let verdict1: GoldfishVerdict =
+        serde_json::from_slice(&fs::read(s.review_artifact_path(1)).unwrap()).unwrap();
+    let patch1 = fs::read_to_string(
+        s.state_dir
+            .path()
+            .join(".fleet/artifacts")
+            .join(&s.ticket)
+            .join("diff-attempt-1.patch"),
+    )
+    .unwrap();
+    let expected = state_engine::format_critique(
+        &verdict1,
+        &patch1,
+        1,
+        state_engine::MAX_AUTOFIX_PROMPT_BYTES,
+    );
+    assert_eq!(received, expected);
+    assert_eq!(s.evidence_count(), 2);
+    assert!(s.review_artifact_path(1).is_file());
+    assert!(s.review_artifact_path(2).is_file());
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn tc_48_26_shared_max_retries_across_verify_failure_and_review() {
+    let verify = verify_cmd_for("afm48_verify_fail_once");
+    let mut s = TestSession::start(true, Some(&verify), Some("max_retries = 3\n")).await;
+    s.commit_feature();
+    s.set_reviewer_mode("request_changes_always");
+    s.signal_exit();
+
+    let (lanes, final_ticket) = collect_lanes_until(&mut s.events, &s.ticket, |lane| {
+        matches!(lane, TicketLane::Failed { .. } | TicketLane::ReadyToMerge)
+    })
+    .await;
+    let TicketLane::Failed { error } = final_ticket.lane else {
+        panic!("expected Failed, got {:?}", final_ticket.lane);
+    };
+    assert!(
+        error.starts_with("goldfish review requested changes (2 findings)"),
+        "error: {error}"
+    );
+    assert!(error.contains("review-attempt-3.json"), "error: {error}");
+    assert!(
+        !s.review_artifact_path(1).exists(),
+        "attempt 1 failed verify_cmd so reviewer must not run"
+    );
+    assert_eq!(s.evidence_count(), 2);
+    assert!(lanes.contains(&TicketLane::InReview {
+        verifier: "goldfish-review".into(),
+        attempt: 2,
+    }));
+    assert!(lanes.contains(&TicketLane::InReview {
+        verifier: "goldfish-review".into(),
+        attempt: 3,
+    }));
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn tc_48_27_request_changes_exhaustion_transitions_to_failed_with_summary() {
+    let verify = verify_marker_cmd();
+    let mut s = TestSession::start(true, Some(&verify), Some("max_retries = 2\n")).await;
+    s.commit_feature();
+    s.set_reviewer_mode("request_changes_always");
+    s.signal_exit();
+
+    let final_ticket = wait_for_lane(&mut s.events, &s.ticket, |lane| {
+        matches!(lane, TicketLane::Failed { .. })
+    })
+    .await;
+    let TicketLane::Failed { error } = final_ticket.lane else {
+        unreachable!();
+    };
+    assert!(
+        error.starts_with("goldfish review requested changes (2 findings)"),
+        "error: {error}"
+    );
+    assert!(error.contains("review-attempt-2.json"), "error: {error}");
+    assert!(error.len() <= 512);
+    assert_eq!(s.evidence_count(), 2);
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn tc_48_28_max_retries_zero_fails_immediately_without_loopback() {
+    let verify = verify_marker_cmd();
+    let mut s = TestSession::start(true, Some(&verify), Some("max_retries = 0\n")).await;
+    s.commit_feature();
+    s.set_reviewer_mode("request_changes_always");
+    s.signal_exit();
+
+    let final_ticket = wait_for_lane(&mut s.events, &s.ticket, |lane| {
+        matches!(lane, TicketLane::Failed { .. })
+    })
+    .await;
+    assert!(matches!(final_ticket.lane, TicketLane::Failed { .. }));
+    assert!(!s.signals.path().join("received-critique-1.txt").exists());
+    assert!(s.review_artifact_path(1).is_file());
+    assert_eq!(s.evidence_count(), 1);
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn tc_48_29_fail_closed_and_shutdown_during_review_do_not_loopback() {
+    let verify = verify_marker_cmd();
+    let mut s = TestSession::start(true, Some(&verify), Some("max_retries = 3\n")).await;
+    s.commit_feature();
+    s.set_reviewer_mode("malformed");
+    s.signal_exit();
+
+    let final_ticket = wait_for_lane(&mut s.events, &s.ticket, |lane| {
+        matches!(lane, TicketLane::Failed { .. })
+    })
+    .await;
+    let TicketLane::Failed { error } = final_ticket.lane else {
+        unreachable!();
+    };
+    assert!(
+        error.starts_with("goldfish review failed closed"),
+        "error: {error}"
+    );
+    assert!(!s.signals.path().join("received-critique-1.txt").exists());
+    assert_eq!(s.evidence_count(), 2);
+    s.finish().await;
+
+    let mut s2 = TestSession::start(true, Some(&verify), Some("max_retries = 3\n")).await;
+    s2.commit_feature();
+    s2.set_reviewer_mode("sleep_for_cancel");
+    s2.signal_exit();
+
+    let _ = wait_for_lane(&mut s2.events, &s2.ticket, |lane| {
+        matches!(
+            lane,
+            TicketLane::InReview {
+                verifier,
+                attempt: 1,
+            } if verifier == "goldfish-review"
+        )
+    })
+    .await;
+    let deadline = tokio::time::Instant::now() + SESSION_DEADLINE;
+    while !s2.signals.path().join("reviewer-started").is_file() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "missing fixture signal reviewer-started"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if let Some(tx) = s2.session_shutdown.take() {
+        let _ = tx.send(());
+    }
+    let cancelled = wait_for_lane(&mut s2.events, &s2.ticket, |lane| {
+        matches!(lane, TicketLane::Failed { .. })
+    })
+    .await;
+    let TicketLane::Failed { error } = cancelled.lane else {
+        unreachable!();
+    };
+    // Note: 600s REVIEW_DEADLINE timeout fail-closed no-loopback is covered by
+    // `lanes::tests::tc_48_29_review_timeout_fails_closed_without_loopback`.
+    assert!(
+        error.starts_with("verification cancelled")
+            || error.starts_with("goldfish review cancelled"),
+        "error: {error}"
+    );
+    assert!(!s2.signals.path().join("received-critique-1.txt").exists());
+    s2.finish().await;
+}
+
+#[tokio::test]
+async fn tc_48_30_goldfish_disabled_never_relabels_goldfish_review() {
+    let verify = verify_cmd_for("afm48_verify_fail_once");
+    let mut s = TestSession::start(false, Some(&verify), Some("max_retries = 2\n")).await;
+    s.commit_feature();
+    s.signal_exit();
+
+    let (lanes, final_ticket) = collect_lanes_until(&mut s.events, &s.ticket, |lane| {
+        matches!(lane, TicketLane::ReadyToMerge | TicketLane::Failed { .. })
+    })
+    .await;
+    assert_eq!(final_ticket.lane, TicketLane::ReadyToMerge);
+    let lanes: Vec<_> = lanes
+        .into_iter()
+        .skip_while(|l| matches!(l, TicketLane::Working { .. }))
+        .collect();
+    assert_eq!(s.evidence_count(), 0);
+    assert!(!lanes.iter().any(|l| matches!(
+        l,
+        TicketLane::InReview { verifier, .. } if verifier == "goldfish-review"
+    )));
     s.finish().await;
 }

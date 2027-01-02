@@ -399,3 +399,33 @@ fn tc_46_10_lifecycle_exhaustion_guard() {
     assert!(matches!(planned.lane, TicketLane::Failed { .. }));
     assert!(at_budget.commit(&exhaust, planned));
 }
+
+#[test]
+fn tc_48_23_review_started_relabels_in_review_without_changing_attempt() {
+    let mut model = Lifecycle::from_state(
+        TicketLane::InReview {
+            verifier: "project verify_cmd".into(),
+            attempt: 2,
+        },
+        2,
+    );
+    let event = Event::ReviewStarted {
+        verifier: "goldfish-review".into(),
+    };
+    let decision = model.plan(&event).expect("InReview -> ReviewStarted valid");
+    assert_eq!(decision.effect, Effect::None);
+    assert_eq!(
+        decision.lane,
+        TicketLane::InReview {
+            verifier: "goldfish-review".into(),
+            attempt: 2,
+        }
+    );
+    assert!(model.commit(&event, decision));
+    assert_eq!(model.attempts(), 2);
+
+    for non_review in [working(), needs(), TicketLane::ReadyToMerge] {
+        assert!(transition(Some(&non_review), &event).is_none());
+    }
+    assert!(transition(None, &event).is_none());
+}

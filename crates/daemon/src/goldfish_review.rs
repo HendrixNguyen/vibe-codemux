@@ -13,7 +13,8 @@ use core_protocol::{
     load_harnesses_with_reader, resolve_executable,
 };
 use state_engine::{
-    GOLDFISH_MAX_PARSE_ATTEMPTS, GoldfishDecision, GoldfishParseError, parse_goldfish_verdict,
+    GOLDFISH_MAX_PARSE_ATTEMPTS, GoldfishDecision, GoldfishParseError, GoldfishVerdict,
+    parse_goldfish_verdict,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -29,6 +30,7 @@ use crate::lead_context::{HarnessCapability, collect_capabilities_from};
 use crate::project_state::read_regular_config_file;
 use crate::ticket_session::resolve_launch_args;
 
+pub(crate) const GOLDFISH_REVIEW_LABEL: &str = "goldfish-review";
 pub(crate) const REVIEW_DEADLINE: Duration = Duration::from_secs(600);
 pub(crate) const MAX_REVIEW_OUTPUT_BYTES: usize = 1 << 20;
 const TERMINATION_WAIT_BUDGET: Duration = Duration::from_secs(2);
@@ -69,6 +71,16 @@ impl Default for ReviewRunner {
             injected_env: Vec::new(),
         }
     }
+}
+
+/// Outcome of a validated Goldfish review invocation.
+#[derive(Debug, Clone)]
+pub(crate) enum ReviewOutcome {
+    Approved,
+    ChangesRequested {
+        verdict: Box<GoldfishVerdict>,
+        patch: Vec<u8>,
+    },
 }
 
 /// Resolved zero-context Goldfish reviewer plan ready to execute after `verify_cmd` passes.
@@ -120,15 +132,13 @@ impl ReviewPlan {
     }
 
     /// Runs the isolated Goldfish review and persists `review-attempt-<n>.json`.
-    ///
-    /// Returns `Ok(())` only on a persisted `APPROVE` verdict.
     pub(crate) async fn run(
-        self,
+        &self,
         ticket_id: &str,
         attempt: u8,
         artifact_root: Option<&Path>,
         shutdown: &mut (impl Future<Output = ()> + Unpin),
-    ) -> Result<(), String> {
+    ) -> Result<ReviewOutcome, String> {
         let Some(root) = artifact_root else {
             return Err("goldfish review failed closed: artifact root is unavailable".into());
         };
@@ -184,12 +194,11 @@ impl ReviewPlan {
                     .map_err(|error| format!("goldfish review failed closed: {error}"))?;
 
                     return match verdict.verdict {
-                        GoldfishDecision::Approve => Ok(()),
-                        GoldfishDecision::RequestChanges => Err(format!(
-                            "goldfish review requested changes ({} findings): {}",
-                            verdict.findings.len(),
-                            verdict.summary
-                        )),
+                        GoldfishDecision::Approve => Ok(ReviewOutcome::Approved),
+                        GoldfishDecision::RequestChanges => Ok(ReviewOutcome::ChangesRequested {
+                            verdict: Box::new(verdict),
+                            patch: inputs.patch,
+                        }),
                     };
                 }
                 Err(parse_err) => {
