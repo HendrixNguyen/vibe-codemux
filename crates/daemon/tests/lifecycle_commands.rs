@@ -357,7 +357,7 @@ async fn tc_39_03_parent_id_and_default_base_branch_propagation() {
                 expected_project_revision: None,
                 verify_cmd: None,
                 goldfish_review: false,
-            max_retries: None,
+                max_retries: None,
             })
             .await;
         assert_eq!(
@@ -429,7 +429,10 @@ async fn tc_39_03_parent_id_and_default_base_branch_propagation() {
 #[tokio::test]
 async fn tc_39_04_verify_cmd_override_no_shell_expansion_and_lanes() {
     // Repo has a failing config verify_cmd; CreateTicket overrides it with a passing one.
-    let failing_cfg = format!("verify_cmd = {:?}\nmax_retries = 0\n", verifier_cmd_str(&["fail"]));
+    let failing_cfg = format!(
+        "verify_cmd = {:?}\nmax_retries = 0\n",
+        verifier_cmd_str(&["fail"])
+    );
     let fixture = Fixture::start(Some(&failing_cfg));
     let mut events = fixture.events().await;
 
@@ -448,7 +451,7 @@ async fn tc_39_04_verify_cmd_override_no_shell_expansion_and_lanes() {
                 expected_project_revision: None,
                 verify_cmd: Some("echo \"unterminated".into()),
                 goldfish_review: false,
-            max_retries: None,
+                max_retries: None,
             })
             .await;
         assert_eq!(

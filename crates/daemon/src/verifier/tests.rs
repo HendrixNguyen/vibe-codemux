@@ -838,7 +838,11 @@ fn tc_46_12_structured_gate_failure_classification() {
 
     let mut dirty = clean.clone();
     dirty.dirty = true;
-    let err = gate(&dirty, &sample_report(VerifyStatus::Passed, Some(dirty.clone()))).unwrap_err();
+    let err = gate(
+        &dirty,
+        &sample_report(VerifyStatus::Passed, Some(dirty.clone())),
+    )
+    .unwrap_err();
     assert_eq!(err, GateFailure::DirtyWorktree);
     assert!(err.is_retryable());
 

@@ -480,16 +480,15 @@ pub(crate) fn gate(before: &DiffSnapshot, report: &VerifyReport) -> Result<(), G
             "post-verification worktree check did not run".into(),
         ));
     };
-    let after = post
-        .after
-        .as_ref()
-        .map_err(|err| GateFailure::InfraError(format!("post-verification snapshot failed: {err}")))?;
+    let after = post.after.as_ref().map_err(|err| {
+        GateFailure::InfraError(format!("post-verification snapshot failed: {err}"))
+    })?;
     if after != before {
         return Err(GateFailure::PostSnapshotDrift);
     }
-    post.candidate
-        .as_ref()
-        .map_err(|err| GateFailure::BranchNotReady(format!("ticket branch is not ready to merge: {err}")))?;
+    post.candidate.as_ref().map_err(|err| {
+        GateFailure::BranchNotReady(format!("ticket branch is not ready to merge: {err}"))
+    })?;
     Ok(())
 }
 

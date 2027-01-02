@@ -642,7 +642,9 @@ impl TicketSession {
                     .as_ref()
                     .is_some_and(|l| l.mode() == CreateTicketMode::Headless && l.has_verify_cmd());
 
-                if !can_respawn || event.outcome != (core_protocol::PtyExitOutcome::Exited { code: 0 }) {
+                if !can_respawn
+                    || event.outcome != (core_protocol::PtyExitOutcome::Exited { code: 0 })
+                {
                     self.stop_watcher_and_scan_final(&events).await?;
                     self.retire_and_publish_exit(&event, &events)?;
                     pty_exited_published = true;
@@ -650,16 +652,10 @@ impl TicketSession {
                     let pending_verify = self.pending_verify.take();
                     if let Some(lanes) = &mut self.lanes {
                         let _ = lanes
-                            .complete_step(
-                                &event.outcome,
-                                pending_verify,
-                                false,
-                                &events,
-                                async {
-                                    (&mut shutdown).await;
-                                    lanes::PostExitCancel::Shutdown
-                                },
-                            )
+                            .complete_step(&event.outcome, pending_verify, false, &events, async {
+                                (&mut shutdown).await;
+                                lanes::PostExitCancel::Shutdown
+                            })
                             .await?;
                     }
                     terminal_event = Some(event);
@@ -719,13 +715,7 @@ impl TicketSession {
                         }
                     };
                     let step_res = lanes
-                        .complete_step(
-                            &event.outcome,
-                            pending_verify,
-                            false,
-                            &events,
-                            cancel_fut,
-                        )
+                        .complete_step(&event.outcome, pending_verify, false, &events, cancel_fut)
                         .await;
                     if aborted.load(Ordering::Acquire) {
                         self.abort_requested = true;
@@ -733,10 +723,8 @@ impl TicketSession {
                     match step_res {
                         Ok(lanes::CompleteOutcome::Retry(plan)) => {
                             if self.abort_requested {
-                                let _ = lanes.fail_loopback_delivery(
-                                    "verification cancelled",
-                                    &events,
-                                );
+                                let _ =
+                                    lanes.fail_loopback_delivery("verification cancelled", &events);
                                 self.lanes = Some(lanes);
                                 terminal_event = Some(event);
                                 break;
@@ -1983,10 +1971,13 @@ mod tests {
         while tokio::time::Instant::now() < deadline {
             line.clear();
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let n = tokio::time::timeout(remaining, tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line))
-                .await
-                .expect("timed out waiting for Failed event")
-                .unwrap();
+            let n = tokio::time::timeout(
+                remaining,
+                tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line),
+            )
+            .await
+            .expect("timed out waiting for Failed event")
+            .unwrap();
             assert_ne!(n, 0, "IPC stream closed before Failed");
             let msg: core_protocol::ControlMessage<ServerEvent> =
                 serde_json::from_str(&line).unwrap();

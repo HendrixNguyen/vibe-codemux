@@ -21,8 +21,7 @@ use daemon::{
     ticket_session::{CreateSessionParams, TicketSession},
 };
 use session_fixture::{
-    SESSION_DEADLINE, connect_events, git, init_repo, private_root, session_endpoint,
-    wait_for_lane,
+    SESSION_DEADLINE, connect_events, git, init_repo, private_root, session_endpoint, wait_for_lane,
 };
 use tempfile::TempDir;
 #[cfg(unix)]
@@ -71,7 +70,10 @@ fn afm46_interactive_worker() {
     let deadline = Instant::now() + SESSION_DEADLINE * 2;
     let exit_marker = signals.join("exit-worker");
     while !exit_marker.is_file() {
-        assert!(Instant::now() < deadline, "timed out waiting for exit-worker");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for exit-worker"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -94,8 +96,7 @@ fn afm46_headless_worker() {
     let prompt = std::env::var("FLEET_CREATE_PROMPT").unwrap_or_default();
     let cwd = std::env::current_dir().unwrap();
     let marker_link = git_dir(&cwd).join("afm46-marker-dir");
-    let marker_dir = if !prompt.contains("[fleet auto-fix attempt") && Path::new(&prompt).is_dir()
-    {
+    let marker_dir = if !prompt.contains("[fleet auto-fix attempt") && Path::new(&prompt).is_dir() {
         fs::write(&marker_link, &prompt).unwrap();
         PathBuf::from(&prompt)
     } else {
@@ -213,7 +214,11 @@ fn afm46_goldfish_reviewer() {
 }
 
 fn test_exe() -> String {
-    std::env::current_exe().unwrap().to_str().unwrap().to_owned()
+    std::env::current_exe()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned()
 }
 
 fn verifier_cmd(test_name: &str) -> String {
@@ -430,7 +435,8 @@ impl LoopbackHarness {
 #[tokio::test]
 async fn tc_46_13_interactive_live_pty_loopback_fail_then_pass() {
     let cmd = verifier_cmd("afm46_verify_fail_ansi_inject");
-    let mut h = LoopbackHarness::start(CreateTicketMode::Interactive, Some(&cmd), None, None, false).await;
+    let mut h =
+        LoopbackHarness::start(CreateTicketMode::Interactive, Some(&cmd), None, None, false).await;
     h.wait_signal("ready").await;
 
     fs::write(h.worktree.join("broken.txt"), "broken\n").unwrap();
@@ -486,7 +492,8 @@ async fn tc_46_13_interactive_live_pty_loopback_fail_then_pass() {
 #[tokio::test]
 async fn tc_46_14_dirty_worktree_commit_reminder_loopback() {
     let cmd = verifier_cmd("afm46_verify_check_fixed");
-    let mut h = LoopbackHarness::start(CreateTicketMode::Interactive, Some(&cmd), None, None, false).await;
+    let mut h =
+        LoopbackHarness::start(CreateTicketMode::Interactive, Some(&cmd), None, None, false).await;
     h.wait_signal("ready").await;
 
     // Committed fixed.txt so verify_cmd exits 0, plus an uncommitted file -> dirty == true.
@@ -502,7 +509,8 @@ async fn tc_46_14_dirty_worktree_commit_reminder_loopback() {
     .await;
     h.wait_signal("autofix_received_1").await;
 
-    let text = String::from_utf8(fs::read(h.signals.path().join("pty_received.bin")).unwrap()).unwrap();
+    let text =
+        String::from_utf8(fs::read(h.signals.path().join("pty_received.bin")).unwrap()).unwrap();
     assert!(text.contains("uncommitted"));
     assert!(text.contains("commit"));
 
@@ -542,7 +550,8 @@ async fn tc_46_15_timeout_loopback_then_pass() {
     .await;
     h.wait_signal("autofix_received_1").await;
 
-    let text = String::from_utf8(fs::read(h.signals.path().join("pty_received.bin")).unwrap()).unwrap();
+    let text =
+        String::from_utf8(fs::read(h.signals.path().join("pty_received.bin")).unwrap()).unwrap();
     assert!(text.contains("timed out after 1s"));
 
     fs::write(h.worktree.join("fixed.txt"), "fixed\n").unwrap();
@@ -561,7 +570,8 @@ async fn tc_46_15_timeout_loopback_then_pass() {
 #[tokio::test]
 async fn tc_46_16_post_snapshot_drift_loopback_then_pass() {
     let cmd = verifier_cmd("afm46_verify_drift_until_fixed");
-    let mut h = LoopbackHarness::start(CreateTicketMode::Interactive, Some(&cmd), None, None, false).await;
+    let mut h =
+        LoopbackHarness::start(CreateTicketMode::Interactive, Some(&cmd), None, None, false).await;
     h.wait_signal("ready").await;
 
     fs::write(h.worktree.join("base.txt"), "base\n").unwrap();
@@ -575,7 +585,8 @@ async fn tc_46_16_post_snapshot_drift_loopback_then_pass() {
     .await;
     h.wait_signal("autofix_received_1").await;
 
-    let text = String::from_utf8(fs::read(h.signals.path().join("pty_received.bin")).unwrap()).unwrap();
+    let text =
+        String::from_utf8(fs::read(h.signals.path().join("pty_received.bin")).unwrap()).unwrap();
     assert!(text.contains("modified the worktree"));
 
     let _ = fs::remove_file(h.worktree.join("drift_untracked.txt"));
@@ -595,7 +606,8 @@ async fn tc_46_16_post_snapshot_drift_loopback_then_pass() {
 #[tokio::test]
 async fn tc_46_18_headless_respawn_in_same_worktree_preserves_commits() {
     let cmd = verifier_cmd("afm46_verify_check_fixed");
-    let mut h = LoopbackHarness::start(CreateTicketMode::Headless, Some(&cmd), None, None, false).await;
+    let mut h =
+        LoopbackHarness::start(CreateTicketMode::Headless, Some(&cmd), None, None, false).await;
     fs::write(h.signals.path().join("fix_on_retry"), "1").unwrap();
 
     let done = wait_for_lane(&mut h.events, &h.ticket, |lane| {
@@ -690,8 +702,14 @@ async fn tc_46_19_retry_exhaustion_and_per_ticket_zero_override() {
 async fn tc_46_20_abort_race_cancels_live_and_headless_loopback() {
     // (a) Interactive AbortTicket mid-verifier -> immediate Failed, zero PTY auto-fix writes.
     let cmd = verifier_cmd("afm46_verify_timeout_until_fixed");
-    let mut h_int =
-        LoopbackHarness::start(CreateTicketMode::Interactive, Some(&cmd), None, Some(3), false).await;
+    let mut h_int = LoopbackHarness::start(
+        CreateTicketMode::Interactive,
+        Some(&cmd),
+        None,
+        Some(3),
+        false,
+    )
+    .await;
     h_int.wait_signal("ready").await;
     fs::write(h_int.worktree.join("hang.txt"), "hang\n").unwrap();
     git(&h_int.worktree, &["add", "hang.txt"]);
@@ -742,7 +760,14 @@ async fn tc_46_20_abort_race_cancels_live_and_headless_loopback() {
 #[tokio::test]
 async fn tc_46_21_exited_interactive_worker_fails_cleanly_without_headless_respawn() {
     let cmd = verifier_cmd("afm46_verify_check_fixed");
-    let mut h = LoopbackHarness::start(CreateTicketMode::Interactive, Some(&cmd), None, Some(3), false).await;
+    let mut h = LoopbackHarness::start(
+        CreateTicketMode::Interactive,
+        Some(&cmd),
+        None,
+        Some(3),
+        false,
+    )
+    .await;
     h.wait_signal("ready").await;
 
     fs::write(h.worktree.join("broken.txt"), "broken\n").unwrap();
@@ -792,7 +817,10 @@ async fn tc_46_24_goldfish_review_plan_preserved_across_retry() {
         .join(".fleet/artifacts")
         .join(&h.ticket)
         .join("review-attempt-1.json");
-    assert!(!review_attempt_1.exists(), "attempt 1 must not invoke reviewer");
+    assert!(
+        !review_attempt_1.exists(),
+        "attempt 1 must not invoke reviewer"
+    );
     let review_attempt_2 = h
         .state_dir
         .path()

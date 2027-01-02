@@ -139,7 +139,8 @@ pub fn format_autofix_prompt(input: &AutoFixInput<'_>) -> String {
         return header_prefix.to_owned();
     }
 
-    let mut out = String::with_capacity(MAX_AUTOFIX_PROMPT_BYTES.min(header_prefix.len() + remaining));
+    let mut out =
+        String::with_capacity(MAX_AUTOFIX_PROMPT_BYTES.min(header_prefix.len() + remaining));
     out.push_str(header_prefix);
 
     let single_block = (input.total_output_bytes <= SHORT_OUTPUT_THRESHOLD
@@ -193,8 +194,9 @@ pub fn format_autofix_prompt(input: &AutoFixInput<'_>) -> String {
 pub fn frame_bracketed_paste(prompt: &str) -> Vec<u8> {
     let clean = sanitize_paste_payload(prompt);
     let bounded = truncate_utf8_prefix(&clean, MAX_AUTOFIX_PROMPT_BYTES);
-    let mut framed =
-        String::with_capacity(BRACKETED_PASTE_START.len() + bounded.len() + BRACKETED_PASTE_END.len());
+    let mut framed = String::with_capacity(
+        BRACKETED_PASTE_START.len() + bounded.len() + BRACKETED_PASTE_END.len(),
+    );
     framed.push_str(BRACKETED_PASTE_START);
     framed.push_str(bounded);
     framed.push_str(BRACKETED_PASTE_END);
@@ -211,14 +213,18 @@ pub fn format_exhaustion_error(
     tail_line: Option<&str>,
 ) -> String {
     let mut msg = match kind {
-        FailureKind::CommandFailed { exit_code: Some(code) } => {
+        FailureKind::CommandFailed {
+            exit_code: Some(code),
+        } => {
             format!("verification failed (exit code {code}) at attempt {attempt}/{max_retries}")
         }
         FailureKind::CommandFailed { exit_code: None } => {
             format!("verification terminated by signal at attempt {attempt}/{max_retries}")
         }
         FailureKind::TimedOut { timeout_secs } => {
-            format!("verification timed out after {timeout_secs}s at attempt {attempt}/{max_retries}")
+            format!(
+                "verification timed out after {timeout_secs}s at attempt {attempt}/{max_retries}"
+            )
         }
         FailureKind::DirtyWorktree => {
             format!("worktree has uncommitted changes at attempt {attempt}/{max_retries}")
@@ -256,10 +262,7 @@ pub fn format_exhaustion_error(
 
 fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
     let cleaned = sanitize_paste_payload(raw);
-    let collapsed: String = cleaned
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_utf8_prefix(&collapsed, max_bytes).to_owned()
 }
 

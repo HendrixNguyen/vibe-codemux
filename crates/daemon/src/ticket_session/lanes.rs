@@ -266,7 +266,8 @@ impl Lanes {
         if config.verify_timeout_secs == 0 {
             return Err(invalid("verify_timeout_secs must be at least 1"));
         }
-        let effective_max_retries = max_retries_override.unwrap_or_else(|| config.effective_max_retries());
+        let effective_max_retries =
+            max_retries_override.unwrap_or_else(|| config.effective_max_retries());
         let max_retries = u8::try_from(effective_max_retries)
             .map_err(|_| invalid("max_retries must be at most 255"))?;
         let effective_verify_cmd = verify_cmd_override.or(config.verify_cmd.as_deref());
@@ -988,7 +989,9 @@ impl Lanes {
                 Ok(VerificationOutcome::Passed)
             }
             Err(gate_failure) => {
-                let req = if let Some(kind) = gate_failure.to_failure_kind(self.verify_timeout.as_secs()) {
+                let req = if let Some(kind) =
+                    gate_failure.to_failure_kind(self.verify_timeout.as_secs())
+                {
                     let head_output = report.outcome.head.text();
                     let tail_output = report.outcome.tail.text();
                     let log_path_str = report
@@ -1232,7 +1235,11 @@ impl Lanes {
         }
     }
 
-    fn fail_cancelled(&mut self, reason: PostExitCancel, events: &EventPublisher) -> io::Result<()> {
+    fn fail_cancelled(
+        &mut self,
+        reason: PostExitCancel,
+        events: &EventPublisher,
+    ) -> io::Result<()> {
         let msg = match reason {
             PostExitCancel::Abort => "verification cancelled by abort",
             PostExitCancel::Shutdown => "verification cancelled by daemon shutdown",
@@ -1426,10 +1433,8 @@ mod tests {
         #[cfg(unix)]
         let endpoint = dir.path().join("lanes-test.sock").into_os_string();
         #[cfg(windows)]
-        let endpoint = std::ffi::OsString::from(format!(
-            r"\\.\pipe\afm46-lanes-test-{}",
-            std::process::id()
-        ));
+        let endpoint =
+            std::ffi::OsString::from(format!(r"\\.\pipe\afm46-lanes-test-{}", std::process::id()));
         let server = crate::local_ipc::IpcServer::bind(&endpoint).unwrap();
         let events = server.publisher();
 

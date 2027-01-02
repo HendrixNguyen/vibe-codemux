@@ -191,7 +191,8 @@ fn tc_46_04_bracketed_paste_framing_and_sanitization() {
     assert!(!framed_str.contains('\u{9b}'));
     assert!(!framed_str.contains('\0'));
 
-    let inner = &framed_str[BRACKETED_PASTE_START.len()..framed_str.len() - BRACKETED_PASTE_END.len()];
+    let inner =
+        &framed_str[BRACKETED_PASTE_START.len()..framed_str.len() - BRACKETED_PASTE_END.len()];
     assert!(!inner.contains('\x1b'));
 }
 
@@ -220,7 +221,10 @@ fn tc_46_05_long_path_and_long_command_stay_within_bounds() {
 
 #[test]
 fn tc_46_06_actionable_exhaustion_error_formatting() {
-    let long_log = format!("/repo/.fleet/artifacts/T-46/{}verification.log", "sub/".repeat(20));
+    let long_log = format!(
+        "/repo/.fleet/artifacts/T-46/{}verification.log",
+        "sub/".repeat(20)
+    );
     let long_tail = "error[E0308]: mismatched types ".repeat(30);
 
     let cmd_err = format_exhaustion_error(
